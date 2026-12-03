@@ -497,8 +497,10 @@ services:
       .to_string()
   };
   checks.check(
-    "Periphery refuses a secret whose file is not there, is outside its mount, or is the sync's own, and its log gives each cause",
-    why("no-file").contains("there is no file at \"NOT_THERE\"")
+    "Periphery refuses a secret that its environments do not have, a file outside its mount, and a file of the sync's own, and its log gives each cause",
+    why("no-file").contains(
+      "the environments app/prod have no secret \"NOT_THERE\"",
+    )
       && why("outside").contains("is not a plain path")
       && why("internal").contains("keeps for its own use"),
     || service_logs(&swarm, PERIPHERY),

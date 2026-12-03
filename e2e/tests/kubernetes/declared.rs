@@ -41,9 +41,9 @@ const PERIPHERY_USER: &str =
 /// the cluster. With an event of Cicada, it is there in one second.
 const GRANT_DEADLINE: Duration = Duration::from_secs(30);
 
-/// While the mount of an object did not start, Periphery reads its
-/// list of workloads again after this time (`RETRY_UNRESOLVED` in
-/// Periphery).
+/// While the mount of an object did not start, Periphery tries it
+/// again after this time, with no list of the workloads
+/// (`RETRY_UNRESOLVED` in Periphery).
 const RETRY_PERIOD: Duration = Duration::from_secs(15);
 
 /// The time `hook_debounce_ms` of the pods of Periphery that come
@@ -1269,6 +1269,8 @@ fn audited_requests(
 ///   After the object that Periphery did not make is deleted,
 ///   Periphery makes the object of the spec.
 /// * A new spec, a new name, and no annotation change the mounts.
+///   An object that no workload declares any more goes: Periphery
+///   deletes it, and its workload stays.
 /// * An object with a source that the device cannot read is not
 ///   there. Periphery makes it after Cicada gives access, and
 ///   deletes it when Cicada stops the access.
@@ -1947,6 +1949,14 @@ fn workloads_that_declare_their_objects() {
     "rival",
     &[("environments", "app/staging|secret=app")],
   );
+  // A second rival with a name before `app`. The name and the type
+  // of a workload do not decide which spec an object gets: the spec
+  // of `app` stays while a workload declares it.
+  let first_rival = plain(
+    NAMESPACE,
+    "a-rival",
+    &[("environments", "app/staging|secret=app")],
+  );
   let bad = plain(
     NAMESPACE,
     "bad",
@@ -1964,7 +1974,7 @@ fn workloads_that_declare_their_objects() {
   );
   cluster
     .apply(&format!(
-      "{TWIN}---\n{}---\n{rival}---\n{bad}",
+      "{TWIN}---\n{}---\n{rival}---\n{first_rival}---\n{bad}",
       forms("forms-staging")
     ))
     .unwrap();
@@ -1988,15 +1998,24 @@ fn workloads_that_declare_their_objects() {
       )
     },
   );
-  let conflict = logged(
-    "The Secret cicada-e2e/app has different specs in the annotations of its workloads",
-  );
+  // The warning comes again when the second rival comes: the last
+  // line names the two rivals.
+  let conflict = wait::until(30 * SECS, SECS / 4, || {
+    logs()
+      .lines()
+      .find(|line| {
+        line.contains(
+          "The Secret cicada-e2e/app has different specs in the annotations of its workloads",
+        ) && line.contains("cicada-e2e/a-rival")
+      })
+      .map(String::from)
+  });
   checks.check(
-    "a workload that declares the object with a different spec gets a warning: the object keeps the spec and the owners of the first workloads",
+    "workloads that declare the object later with a different spec get a warning, also a workload with a name before the name of the first: the object keeps the spec and the owners of the workloads that declared it first",
     conflict.as_ref().is_some_and(|line| {
       line.contains(" WARN ")
         && line.contains(
-          "Periphery uses the spec of the deployment cicada-e2e/app, and not the spec of the deployment cicada-e2e/rival",
+          "Periphery uses the spec of the deployment cicada-e2e/app, and not the spec of the deployment cicada-e2e/a-rival, deployment cicada-e2e/rival",
         )
     }) && owned_by("secret/app", &["deployment/app", "deployment/twin"])
       && secret_data(&cluster, "app") == Some(prod("pw2")),
@@ -2162,16 +2181,25 @@ fn workloads_that_declare_their_objects() {
   let stopped = logged(
     "[DECLARED] Stopping kubernetes secret app/staging | kubernetes:secret:cicada-e2e/forms-staging",
   );
+  // The workload is in the cluster and stays the owner of the
+  // previous object: Kubernetes does not delete it, and Periphery
+  // does.
+  let previous_gone = wait::until(30 * SECS, SECS / 4, || {
+    (!exists(&cluster, "secret/forms-staging")).then_some(())
+  });
+  let told_delete = logged(
+    "[K8S] Deleted the Secret cicada-e2e/forms-staging: no workload declares it any more",
+  );
   checks.check(
-    "a new name in a spec makes a new object: the previous object stays in the cluster with its owner and its keys, and its mount stops",
+    "a new name in a spec makes a new object, and Periphery deletes the previous object: its mount stops, and no workload declares it any more",
     renamed.is_some()
       && stopped.is_some()
-      && secret_data(&cluster, "forms-staging") == Some(staging("s2"))
-      && owned_by("secret/forms-staging", &["deployment/forms"])
+      && previous_gone.is_some()
+      && told_delete.is_some()
       && owned_by("secret/forms-renamed", &["deployment/forms"]),
     || {
       format!(
-        "{:?}\n{:?}\n{:?}\n{stopped:?}",
+        "{:?}\n{:?}\n{:?}\n{stopped:?}\n{told_delete:?}",
         secret_data(&cluster, "forms-renamed"),
         secret_data(&cluster, "forms-staging"),
         owners(&cluster, "secret/forms-staging")
@@ -2192,14 +2220,14 @@ fn workloads_that_declare_their_objects() {
   });
   let rolled = rolled_out(&cluster, "deployment/web", 120 * SECS);
   // The restart came after the writes of the change, and after the
-  // time `hook_debounce_ms`: a write to the previous object would be
+  // time `hook_debounce_ms`: a write of the previous object would be
   // there by this time.
   checks.check(
-    "a change comes into the new object, and not into the previous object, which has no mount",
+    "a change comes into the new object, and Periphery does not make the previous object again",
     landed.is_some()
       && restarted.is_some()
       && rolled
-      && secret_data(&cluster, "forms-staging") == Some(staging("s2")),
+      && !exists(&cluster, "secret/forms-staging"),
     || {
       format!(
         "{:?}\n{:?}\nrestarted: {restarted:?}, rolled out: {rolled}",
@@ -2237,20 +2265,41 @@ fn workloads_that_declare_their_objects() {
       })
       .then_some(())
   });
-  checks.check(
-    "a workload with no annotation any more has no mount, and its objects stay in the cluster",
-    stopped.is_some()
-      && [
-        "secret/app-staging-app-prod",
-        "secret/forms-renamed",
-        "secret/forms-file",
-      ]
+  let undeclared = [
+    "secret/app-staging-app-prod",
+    "secret/forms-renamed",
+    "secret/forms-file",
+  ];
+  let all_gone = wait::until(30 * SECS, SECS / 4, || {
+    undeclared
       .iter()
-      .all(|object| exists(&cluster, object)),
+      .all(|object| !exists(&cluster, object))
+      .then_some(())
+  });
+  let told_deletes = [
+    "Secret cicada-e2e/app-staging-app-prod",
+    "Secret cicada-e2e/forms-renamed",
+    "Secret cicada-e2e/forms-file",
+  ]
+  .iter()
+  .all(|object| {
+    logs().contains(&format!(
+      "[K8S] Deleted the {object}: no workload declares it any more"
+    ))
+  });
+  checks.check(
+    "a workload with no annotation any more has no mount, and Periphery deletes its objects: the workload stays, and no workload declares them any more",
+    stopped.is_some()
+      && all_gone.is_some()
+      && told_deletes
+      && exists(&cluster, "deployment/forms"),
     || {
       logs()
         .lines()
-        .filter(|line| line.contains("[DECLARED] Stopping"))
+        .filter(|line| {
+          line.contains("[DECLARED] Stopping")
+            || line.contains("no workload declares it any more")
+        })
         .collect::<Vec<_>>()
         .join("\n")
     },
@@ -2395,9 +2444,8 @@ fn workloads_that_declare_their_objects() {
     },
   );
   checks.check(
-    "Periphery does not write the objects of a workload that has no annotation any more",
-    secret_data(&cluster, "app-staging-app-prod")
-      == Some(merged("pw2", "s3")),
+    "Periphery does not make the objects of a workload that has no annotation any more again",
+    !exists(&cluster, "secret/app-staging-app-prod"),
     || format!("{:?}", secret_data(&cluster, "app-staging-app-prod")),
   );
   checks.check(
@@ -2676,27 +2724,22 @@ fn workloads_that_declare_their_objects() {
       )
     },
   );
-  // Periphery also reads its list of workloads again each 15
-  // seconds while a mount did not start. The access comes
-  // immediately after one of these lists: the ConfigMap then comes
-  // from the event of Cicada, and not from the next list.
-  let lists = || {
-    audited_requests(&cluster)
-      .map(|requests| {
-        requests
-          .iter()
-          .filter(|request| {
-            request.verb == "list"
-              && request.resource == "deployments"
-          })
-          .count()
+  // Periphery also tries the mounts that did not start again each
+  // 15 seconds, with no list (a debug line for each try). The access
+  // comes immediately after one of these tries: the ConfigMap then
+  // comes from the event of Cicada, and not from the next try.
+  let tries = || {
+    logs()
+      .lines()
+      .filter(|line| {
+        line.contains("[K8S] Periphery tries the mounts of ")
       })
-      .unwrap_or_default()
+      .count()
   };
-  let before = lists();
+  let before = tries();
   let listed =
     wait::until(RETRY_PERIOD + 10 * SECS, SECS / 4, || {
-      (lists() > before).then_some(())
+      (tries() > before).then_some(())
     });
   let late_waiting = pod_of(&cluster, "late").unwrap_or_default();
   let granted = now();
@@ -2726,11 +2769,11 @@ fn workloads_that_declare_their_objects() {
     },
   );
   checks.check(
-    "the ConfigMap comes from the event of Cicada, before the next time that Periphery reads its list",
+    "the ConfigMap comes from the event of Cicada, before the next time that Periphery tries the mounts that did not start",
     listed.is_some()
       && configmap
         .is_some_and(|after| after + 5 * SECS < RETRY_PERIOD),
-    || format!("a list before the access: {listed:?}, the ConfigMap after {configmap:?}"),
+    || format!("a try before the access: {listed:?}, the ConfigMap after {configmap:?}"),
   );
   // The pod waited for the ConfigMap in its volume for a long time.
   // The new pod has the volume, and waits only for the Secret.
@@ -3092,10 +3135,6 @@ fn workloads_that_declare_their_objects() {
     "secret/bad-ok",
     "secret/late",
     "configmap/late-config",
-    "secret/app-staging-app-prod",
-    "secret/forms-staging",
-    "secret/forms-renamed",
-    "secret/forms-file",
     "configmap/foreign",
     "secret/theirs",
   ];
@@ -3107,6 +3146,7 @@ fn workloads_that_declare_their_objects() {
     "deployment/late",
     "deployment/forms",
     "deployment/rival",
+    "deployment/a-rival",
     "deployment/bad",
   ];
   let state = || {
@@ -3416,6 +3456,7 @@ fn workloads_that_declare_their_objects() {
     ("deployment/late", 2),
     ("deployment/forms", 1),
     ("deployment/rival", 1),
+    ("deployment/a-rival", 1),
     ("deployment/bad", 1),
   ]
   .map(|(workload, want)| {
@@ -3616,11 +3657,14 @@ fn workloads_that_declare_their_objects() {
     })
     .map(Request::to_string)
     .collect::<BTreeSet<_>>();
-  // Periphery deletes an object in two conditions. Cicada rejects
-  // the source of the object: the two objects of `late`. The object
-  // has only owners that do not declare it: the objects of the
-  // previous Deployment `web`, if Kubernetes did not delete them
-  // before Periphery read them.
+  // Periphery deletes an object in three conditions. Cicada rejects
+  // the source of the object: the two objects of `late`. No workload
+  // declares the object any more, and its workload stays: the
+  // previous object of the renamed spec of `forms`, and the three
+  // objects of `forms` after its annotations went. The object has
+  // only owners that do not declare it: the objects of the previous
+  // Deployment `web`, if Kubernetes did not delete them before
+  // Periphery read them.
   let deletes_of = |name: &str| {
     requests
       .iter()
@@ -3633,16 +3677,24 @@ fn workloads_that_declare_their_objects() {
   };
   let made_again = (deletes_of("web"), deletes_of("web-config"));
   checks.check(
-    "Periphery made each object one time, and one time again after each deletion of it. It deleted only the two objects with a source that Cicada rejected, and the objects of the workload that was deleted and applied again immediately",
+    "Periphery made each object one time, and one time again after each deletion of it. It deleted only the two objects with a source that Cicada rejected, the four objects that no workload declared any more, and the objects of the workload that was deleted and applied again immediately",
     made
       .iter()
       .all(|(_, _, least, most, got)| (least..=most).contains(&got))
       && creates == made.iter().map(|made| made.4).sum::<usize>()
       && count("delete", "secrets", "late") == 1
       && count("delete", "configmaps", "late-config") == 1
+      && [
+        "forms-staging",
+        "app-staging-app-prod",
+        "forms-renamed",
+        "forms-file",
+      ]
+      .iter()
+      .all(|name| count("delete", "secrets", name) == 1)
       && made_again.0 <= 1
       && made_again.1 <= 1
-      && deletes.len() == 2 + made_again.0 + made_again.1,
+      && deletes.len() == 6 + made_again.0 + made_again.1,
     || format!("made {made:?}, all: {creates}\ndeleted {deletes:?}"),
   );
   // Periphery deleted the pods that waited for a volume for a long
@@ -3993,11 +4045,12 @@ fn force_sync(core: &Core, name: &str) -> bool {
 ///   objects, and its pod completes.
 /// * Kubernetes deletes the objects of the Job with the Job, and
 ///   Periphery does not make them again.
-/// * The rule goes away. After a forced sync, Periphery tells this
-///   and stops the mounts of the objects of the CronJob. The objects
-///   stay, and a change in Cicada does not change them.
-/// * The rule comes back. A new pod of Periphery writes the change
-///   to the objects of the CronJob.
+/// * The rule goes away. After a forced sync, Periphery tells this,
+///   stops the mounts of the objects of the CronJob, and deletes the
+///   objects: it cannot read the CronJob, which is still there. A
+///   change in Cicada does not make them again.
+/// * The rule comes back. A new pod of Periphery makes the objects of
+///   the CronJob again, with the change.
 /// * A workload declares an object, and the only owner of the object
 ///   is in its deletion. Periphery deletes the object and makes it
 ///   again. A quota of the namespace rejects the new object until
@@ -4549,33 +4602,41 @@ fn cronjobs_and_jobs_declare_their_objects() {
     })
     .then_some(())
   });
+  // Periphery cannot read the CronJob, which is still there: no
+  // workload declares its objects for Periphery, and Periphery
+  // deletes them.
+  let of_cronjob_deleted = wait::until(30 * SECS, SECS / 4, || {
+    (!exists(&cluster, "secret/report")
+      && !exists(&cluster, "configmap/report-config"))
+    .then_some(())
+  });
   update_secret(&core, &fx.db_password, "pw4");
   let fourth = wait::until(GRANT_DEADLINE, SECS / 10, || {
     (secret_data(&cluster, "plain")? == prod("pw4")).then_some(())
   });
   std::thread::sleep(3 * SECS);
-  let stay = of_cronjob("pw3");
+  let not_again = !exists(&cluster, "secret/report")
+    && !exists(&cluster, "configmap/report-config");
   checks.check(
-    "the rule goes away while Periphery operates: after a forced sync, Periphery tells for each of the two types that it does not read their annotations, and stops the mounts of the objects of the CronJob",
+    "the rule goes away while Periphery operates: after a forced sync, Periphery tells for each of the two types that it does not read their annotations, stops the mounts of the objects of the CronJob, and deletes these objects",
     rule_gone.is_some()
       && forced
       && told.is_some()
       && stopped.is_some()
+      && of_cronjob_deleted.is_some()
+      && exists(&cluster, "cronjob/report")
       && running_pod(&cluster, "periphery").as_ref()
         == Some(&first_pod),
     || {
       format!(
-        "the rule is gone: {rule_gone:?}, forced sync delivered: {forced}, told: {told:?}, stopped: {stopped:?}\n{}",
+        "the rule is gone: {rule_gone:?}, forced sync delivered: {forced}, told: {told:?}, stopped: {stopped:?}, deleted: {of_cronjob_deleted:?}\n{}",
         tail(&logs(), 20)
       )
     },
   );
   checks.check(
-    "the objects of the CronJob stay with their owner and their keys. A change in Cicada changes the Secret of the Deployment, and not the objects of the CronJob",
-    fourth.is_some()
-      && stay
-      && owned_by("secret/report", "cronjob/report")
-      && owned_by("configmap/report-config", "cronjob/report"),
+    "a change in Cicada changes the Secret of the Deployment, and Periphery does not make the objects of the CronJob again",
+    fourth.is_some() && not_again,
     || {
       format!(
         "the change: {fourth:?}\n{:?}\n{:?}",
@@ -4603,7 +4664,7 @@ fn cronjobs_and_jobs_declare_their_objects() {
   let second_pod =
     running_pod(&cluster, "periphery").unwrap_or_default();
   checks.check(
-    "the rule comes back: a new pod of Periphery reads the CronJob, and writes the change to its Secret and its ConfigMap",
+    "the rule comes back: a new pod of Periphery reads the CronJob, and makes its Secret and its ConfigMap again with the change, with the CronJob as their owner",
     permitted.is_some()
       && restarted.is_ok()
       && again
@@ -4654,40 +4715,22 @@ fn cronjobs_and_jobs_declare_their_objects() {
     },
   );
   // ==== the owner of an object is in its deletion ====
-  // The Deployment `plain` does not declare its Secret from this
-  // time. The mount stops, and the Secret stays with the Deployment
-  // as its owner. The Deployment then goes into its deletion, and a
-  // finalizer of the test holds it there: Kubernetes did not delete
-  // the Secret yet. A workload that is deleted and made again gives
-  // this condition for a short time. A second Deployment declares
-  // the Secret. Periphery does not add an owner to an object that
-  // has no owner in the cluster: it deletes the object, and makes it
-  // again.
+  // The Deployment `plain` goes into its deletion, and a finalizer of
+  // the test holds it there: Kubernetes does not delete its Secret
+  // yet. A workload that is deleted and made again gives this
+  // condition for a short time. From this time, the Deployment does
+  // not declare its Secret: the mount stops. Periphery does not
+  // delete the object of a workload in its deletion (Kubernetes
+  // decides for it), and the Secret stays with the Deployment as its
+  // owner. A second Deployment declares the Secret. Periphery does
+  // not add an owner to an object that has no owner in the cluster:
+  // it deletes the object, and makes it again.
   //
   // The namespace has a quota for its Secrets, with a limit that is
   // one below their number. The quota rejects each create of a
   // Secret: Periphery tries the create of the new Secret again,
   // until the test removes the quota.
   let before = uid(&cluster, "secret/plain");
-  let undeclared = cluster.kubectl_in(
-    NAMESPACE,
-    &[
-      "annotate",
-      "deployment",
-      "plain",
-      "cicada.moghtech.com/environments-",
-    ],
-  );
-  let stopped = wait::until(30 * SECS, SECS / 4, || {
-    lines(&logs(), "[DECLARED] Stopping ")
-      .iter()
-      .any(|line| {
-        line.ends_with("kubernetes:secret:cicada-e2e/plain")
-      })
-      .then_some(())
-  });
-  let stays = uid(&cluster, "secret/plain") == before
-    && owned_by("secret/plain", "deployment/plain");
   let finalizers = |value: &str| {
     cluster.kubectl_in(
       NAMESPACE,
@@ -4723,8 +4766,27 @@ fn cronjobs_and_jobs_declare_their_objects() {
       .is_empty())
     .then_some(())
   });
+  let undeclared = cluster.kubectl_in(
+    NAMESPACE,
+    &[
+      "annotate",
+      "deployment",
+      "plain",
+      "cicada.moghtech.com/environments-",
+    ],
+  );
+  let stopped = wait::until(30 * SECS, SECS / 4, || {
+    lines(&logs(), "[DECLARED] Stopping ")
+      .iter()
+      .any(|line| {
+        line.ends_with("kubernetes:secret:cicada-e2e/plain")
+      })
+      .then_some(())
+  });
+  let stays = uid(&cluster, "secret/plain") == before
+    && owned_by("secret/plain", "deployment/plain");
   // Kubernetes does not delete the Secret while the Deployment is
-  // there.
+  // there, and Periphery does not delete it either.
   std::thread::sleep(5 * SECS);
   let kept = uid(&cluster, "secret/plain") == before
     && owned_by("secret/plain", "deployment/plain");
@@ -5326,15 +5388,16 @@ fn cronjobs_and_jobs_declare_their_objects() {
   // its deletion, and Periphery made it one more time. The Job
   // `migrate` came again one time with two commands and then with
   // one command: Periphery made its objects one more time for each
-  // of these times.
+  // of these times. The objects of the CronJob went with the rule
+  // for its type, and came again with the rule.
   let came_again = 1 + REPLACE_ROUNDS;
   let creates = [
     ("secrets", "plain", 2usize),
     // The Secret of the workload with `keys=`, after its second
     // secret came.
     ("secrets", "picked", 1),
-    ("secrets", "report", 1),
-    ("configmaps", "report-config", 1),
+    ("secrets", "report", 2),
+    ("configmaps", "report-config", 2),
     ("secrets", "migrate", 1 + came_again),
     ("configmaps", "migrate-config", 1 + came_again),
   ]
@@ -5342,7 +5405,7 @@ fn cronjobs_and_jobs_declare_their_objects() {
     (resource, name, want, made(resource, name))
   });
   checks.check(
-    "Periphery made each object one time, and one more time for a new workload with no first owner in the cluster: the new pod of Periphery made no object again, and a second owner of the Secret gave no new object",
+    "Periphery made each object one time, one more time for a new workload with no first owner in the cluster, and one more time for each object of the CronJob after the rule came back: a second owner of the Secret gave no new object",
     creates.iter().all(|(_, _, want, made)| want == made)
       && requests
         .iter()
@@ -5354,10 +5417,12 @@ fn cronjobs_and_jobs_declare_their_objects() {
         == creates.iter().map(|made| made.3).sum::<usize>(),
     || format!("{creates:?}"),
   );
-  // Periphery deletes an object only to make it again: the Secret
-  // with an owner in its deletion, and an object of the Job that was
-  // deleted and applied again, if Kubernetes did not delete it
-  // before Periphery read it.
+  // Periphery deletes an object to make it again: the Secret with an
+  // owner in its deletion, and an object of the Job that was deleted
+  // and applied again, if Kubernetes did not delete it before
+  // Periphery read it. It also deletes the objects of the CronJob
+  // when the rule for its type goes: no workload that it can read
+  // declares them.
   let object_deletes = requests
     .iter()
     .filter(|request| {
@@ -5372,12 +5437,14 @@ fn cronjobs_and_jobs_declare_their_objects() {
   };
   let of_job = (deletes_of("migrate"), deletes_of("migrate-config"));
   checks.check(
-    "Periphery deleted an object to make it again (the Secret with an owner in its deletion, and no other object but the objects of the Job that came again), and it deleted the Secret of the workload with keys= after its secret was deleted in Cicada",
+    "Periphery deleted an object to make it again (the Secret with an owner in its deletion, and no other object but the objects of the Job that came again), the objects of the CronJob when the rule went, and the Secret of the workload with keys= after its secret was deleted in Cicada",
     deletes_of("plain") == 1
       && deletes_of("picked") == 1
+      && deletes_of("report") == 1
+      && deletes_of("report-config") == 1
       && of_job.0 <= came_again
       && of_job.1 <= came_again
-      && object_deletes.len() == 2 + of_job.0 + of_job.1
+      && object_deletes.len() == 4 + of_job.0 + of_job.1
       && object_deletes
         .iter()
         .all(|request| matches!(request.code, 200 | 404)),

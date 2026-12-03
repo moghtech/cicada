@@ -894,7 +894,10 @@ fn loads_and_follows_changes() {
     .unwrap();
   let reloaded = wait::until(60 * SECS, SECS / 2, || {
     let hashes = keyed.hashes();
-    hashes.get(".env").is_some_and(|h| h.len() >= 2).then_some(hashes)
+    hashes
+      .get(".env")
+      .is_some_and(|h| h.len() >= 2)
+      .then_some(hashes)
   });
   let log = keyed.log();
   checks.check(

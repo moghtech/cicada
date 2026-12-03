@@ -3,8 +3,10 @@
 //! file mount, a secret directory mount and a read-only tmpfs mount
 //! (interpolated), changes pushed within seconds, change hooks
 //! (`exec=` with its environment, `http=` against a webhook) running
-//! once per change wave and never on the first sync, key rotation on
-//! an interval, the shutdown clearing the mounts, and the refill on
+//! once per change wave and never on the first sync, their runs
+//! reported to Core (none with `CICADA_DISABLE_HOOK_REPORTS`), key
+//! rotation on an interval, the shutdown clearing the mounts, and
+//! the refill on
 //! the next start running no hook. Ported from the scratchpad recipes
 //! (memory "Periphery testing", "Periphery hooks", "Secret dir
 //! mounts"). Plus a device granted one folder of a filesystem by a
@@ -58,6 +60,9 @@ const SHM_STUCK: &str = "/dev/shm/cicada-e2e-periphery-stuck";
 /// The targets that are not in the mount root of a Periphery that
 /// does not connect to Cicada.
 const SHM_OFFLINE: &str = "/dev/shm/cicada-e2e-periphery-offline";
+/// The tmpfs mount of a filesystem whose template does not resolve
+/// in its second start.
+const SHM_TEMPLATE: &str = "/dev/shm/cicada-e2e-periphery-template";
 
 /// A webhook target on a port of its own: answers 204 and keeps the
 /// request lines it saw.
@@ -702,6 +707,71 @@ fn mounts_hooks_and_rotation() {
   periphery.stop();
   remove_shm();
 
+  // ==== reports off: the hook runs, and Core records no run ====
+  // `CICADA_DISABLE_HOOK_REPORTS=true` is what the docs give against
+  // an `exec=` script that prints secrets: the hook runs as before,
+  // and its output does not go to the device page. The Periphery
+  // above is stopped, so the change below runs no other hook.
+  let unreported_log = core.scratch.join("unreported-hooks.log");
+  let unreported_sh = core.scratch.join("unreported-hook.sh");
+  std::fs::write(
+    &unreported_sh,
+    format!("#!/bin/sh\necho ran >> {}\n", unreported_log.display()),
+  )
+  .unwrap();
+  std::fs::set_permissions(
+    &unreported_sh,
+    std::fs::Permissions::from_mode(0o755),
+  )
+  .unwrap();
+  let unreported = Periphery::start(PeripheryOptions {
+    name: String::from("host-unreported"),
+    scratch: core.scratch.clone(),
+    address: core.address.clone(),
+    config: format!(
+      "onboarding_key = {onboarding_key:?}\nhook_debounce_ms = 200\n\
+       environments = [\"app/prod|kind=file\"]\n\
+       hooks = [\"*|exec={}\"]\n",
+      unreported_sh.display()
+    ),
+    env: vec![(
+      String::from("CICADA_DISABLE_HOOK_REPORTS"),
+      String::from("true"),
+    )],
+  })
+  .unwrap();
+  let unreported_ready = unreported.wait_ready(60 * SECS);
+  update_secret(&core, &db_password, "pw6");
+  let unreported_ran = wait::until(15 * SECS, SECS / 4, || {
+    unreported.log().contains("done in").then_some(())
+  });
+  // A report goes out fire and forget after the run: the time it
+  // would take to land, as above.
+  std::thread::sleep(3 * SECS);
+  let unreported_runs = core
+    .device_named("host-unreported")
+    .and_then(|d| {
+      core
+        .read_raw("ListHookRuns", json!({ "device": d["id"] }))
+        .ok()
+    })
+    .and_then(|runs| runs.as_array().cloned());
+  checks.check(
+    "CICADA_DISABLE_HOOK_REPORTS=true: the exec hook runs once for a change, and Core records no run of it",
+    unreported_ready
+      && unreported_ran.is_some()
+      && lines(&unreported_log) == ["ran"]
+      && unreported_runs.as_ref().is_some_and(Vec::is_empty),
+    || {
+      format!(
+        "{unreported_ready} {unreported_ran:?} {:?} {unreported_runs:?}\n{}",
+        lines(&unreported_log),
+        tail(unreported.log())
+      )
+    },
+  );
+  unreported.stop();
+
   // ==== a tmpfs filesystem mount on the directory of something else ====
   // A directory on a tmpfs that is not in the mount root, with the
   // file of an application in it. A sync of a filesystem mount
@@ -757,9 +827,9 @@ fn mounts_hooks_and_rotation() {
 
   // ==== a filesystem mount that completes no sync is cleared when Periphery stops ====
   // The files of a previous start have their contents (clear=false).
-  // Two mounts that complete no sync in the next start follow: one
-  // gives up before its first fetch, and one cannot set the owner
-  // of the mount.
+  // Two mounts that give up in the next start follow, before their
+  // first fetch and after it: Periphery ends by itself. Then a mount
+  // that completes no sync while Periphery operates, until its stop.
   let stuck_dir = PathBuf::from(SHM_STUCK);
   remove_tmpfs_dir(&stuck_dir);
   let stuck = |name: &str, options: &str| {
@@ -809,9 +879,11 @@ fn mounts_hooks_and_rotation() {
   drop(gave_up);
   // The files get their contents again. The next start has `uid=`
   // of a different user. Periphery is not root and cannot give the
-  // mount to that user: each sync stops with an error before it
-  // writes a file, the mount completes no sync, and it does not get
-  // ready. The stop clears the files of the previous start.
+  // mount to that user, and a new try does not change that: the
+  // first sync gives up at once, with the cause and the way out, and
+  // the mount does not get ready. It is the only mount: Periphery
+  // ends by itself, and the files of the previous start are empty
+  // after that.
   let stuck_again = stuck("host-stuck-again", "|clear=false");
   let stuck_filled = stuck_again.wait_ready(60 * SECS);
   stuck_again.stop();
@@ -819,36 +891,33 @@ fn mounts_hooks_and_rotation() {
   let own_uid = unsafe { libc::getuid() };
   if own_uid == 0 {
     checks.note(
-      "skipped the filesystem mount that completes no sync: the test runs as root, and root can give a file to each user",
+      "skipped the filesystem mount whose uid= Periphery cannot give: the test runs as root, and root can give a file to each user",
     );
   } else {
-    let stuck_second =
+    let mut stuck_second =
       stuck("host-stuck-second", &format!("|uid={}", own_uid + 1));
-    let failing = wait::until(30 * SECS, SECS / 10, || {
-      stuck_second
-        .log()
-        .contains("Failed to set owner")
-        .then_some(())
-    });
-    let while_failing = read(&plain);
-    let never_ready = !stuck_second.ready();
-    let stuck_log = stuck_second.scratch.join("periphery.log");
-    stuck_second.stop();
-    let log = read(&stuck_log);
+    let exited = stuck_second.wait_exit(30 * SECS);
+    let log = read(&stuck_second.scratch.join("periphery.log"));
     checks.check(
-      "a tmpfs filesystem mount that completes no sync is cleared at the stop: Periphery cannot set the owner of the mount, the files keep the contents of the previous start while it operates, and the stop clears them",
+      "a tmpfs filesystem mount whose uid= Periphery cannot give (it is not root) gives up at once, with the cause and the way out in the log and the refused marker, and does not get ready: Periphery ends by itself, and the files of the previous start are empty after that",
       stuck_filled
         && left == "plain\n"
-        && failing.is_some()
-        && while_failing == "plain\n"
-        && never_ready
+        && exited.is_some_and(|status| !status.success())
+        && log.contains("Giving up on filesystem app-config")
+        && log.contains(&format!(
+          "giving the files of a mount to uid {}",
+          own_uid + 1
+        ))
+        && log.contains("run Periphery as root, or remove uid= / gid=")
+        && log.contains("Wrote refused marker")
+        && !log.contains("wrote ready marker")
+        && log.contains("ended with no cleanup")
         && plain.exists()
         && read(&plain).is_empty()
-        && read(&stuck_dir.join("config.yaml")).is_empty()
-        && log.contains("ended with no cleanup"),
+        && read(&stuck_dir.join("config.yaml")).is_empty(),
       || {
         format!(
-          "{stuck_filled} {left:?} {failing:?} {while_failing:?} {never_ready} {:?}\n{}",
+          "{stuck_filled} {left:?} {exited:?} {:?}\n{}",
           read(&plain),
           tail(log.clone())
         )
@@ -856,6 +925,118 @@ fn mounts_hooks_and_rotation() {
     );
   }
   remove_tmpfs_dir(&stuck_dir);
+
+  // A filesystem whose template does not resolve in the second
+  // start: Cicada answers the read of the file with an error that
+  // is no refusal, and a new try can pass (once the secret is
+  // there). The mount completes no sync, does not get ready, and
+  // tries again while Periphery operates. The files of the previous
+  // start keep their contents meanwhile, and the stop clears them.
+  let template_dir = PathBuf::from(SHM_TEMPLATE);
+  remove_tmpfs_dir(&template_dir);
+  let template_fs = core
+    .write_raw(
+      "CreateFilesystem",
+      json!({ "name": "template-config", "checkpointing": null, "interpolation": null, "encryption_key": null,
+              "provider": null, "repo": null, "git_ref": null, "subpath": null, "source_environments": null }),
+    )
+    .unwrap();
+  let template_node = |name: &str, data: &str| {
+    core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": template_fs["id"], "parent": 1, "name": name, "perm": null, "kind": "File",
+                "checkpointing": null, "interpolation": null, "data": data, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap();
+  };
+  template_node("config.yaml", "db: [[DB_PASSWORD]]\n");
+  template_node("plain.txt", "plain\n");
+  let template_policy = core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "template", "enabled": true, "groups": ["host"], "filesystems": [template_fs["id"]],
+              "roles": ["reader"], "environments": [] }),
+    )
+    .unwrap();
+  let template_start = |name: &str, options: &str| {
+    Periphery::start(PeripheryOptions {
+      name: name.to_string(),
+      scratch: core.scratch.clone(),
+      address: core.address.clone(),
+      config: format!(
+        "onboarding_key = {onboarding_key:?}\n\
+         filesystems = [\"template-config|kind=tmpfs|rw=false|env=app/prod|mount={SHM_TEMPLATE}{options}\"]\n"
+      ),
+      env: Vec::new(),
+    })
+    .unwrap()
+  };
+  let template_first =
+    template_start("host-template-first", "|clear=false");
+  let template_filled = template_first.wait_ready(60 * SECS);
+  template_first.stop();
+  let template_plain = template_dir.join("plain.txt");
+  let template_left = read(&template_plain);
+  // A file that names a secret which app/prod does not have.
+  template_node("missing.yaml", "token: [[NO_SUCH_SECRET]]\n");
+  let mut template_second =
+    template_start("host-template-second", "");
+  let template_failing = wait::until(30 * SECS, SECS / 10, || {
+    template_second
+      .log()
+      .contains("Failed to get node data for \"missing.yaml\"")
+      .then_some(())
+  });
+  let template_while_failing = read(&template_plain);
+  let template_config_while_failing =
+    read(&template_dir.join("config.yaml"));
+  let template_never_ready = !template_second.ready();
+  // The second try fails the same way, and the mount waits for its
+  // third: the stop comes in that wait, while the mount is in
+  // operation with no sync completed.
+  let template_tries_again =
+    wait::until(30 * SECS, SECS / 10, || {
+      template_second
+        .log()
+        .contains("Remounting filesystem template-config in 2s")
+        .then_some(())
+    });
+  let template_operating = template_tries_again.is_some()
+    && template_second.wait_exit(SECS / 10).is_none();
+  let template_log = template_second.scratch.join("periphery.log");
+  template_second.stop();
+  let template_second_log = read(&template_log);
+  checks.check(
+    "a tmpfs filesystem mount that completes no sync while Periphery operates is cleared at the stop: a template names a missing secret, the mount tries again and does not get ready, the files of the previous start keep their contents meanwhile, and the stop clears them",
+    template_filled
+      && template_left == "plain\n"
+      && template_failing.is_some()
+      && template_while_failing == "plain\n"
+      && template_config_while_failing.starts_with("db: ")
+      && template_never_ready
+      && template_operating
+      && template_second_log.contains("ended with no cleanup")
+      && template_plain.exists()
+      && read(&template_plain).is_empty()
+      && read(&template_dir.join("config.yaml")).is_empty(),
+    || {
+      format!(
+        "{template_filled} {template_left:?} {template_failing:?} {template_while_failing:?} {template_config_while_failing:?} {template_never_ready} {template_operating} {:?}\n{}",
+        read(&template_plain),
+        tail(template_second_log.clone())
+      )
+    },
+  );
+  // Nothing of it for the checks that follow.
+  core
+    .write_raw(
+      "UpdatePolicy",
+      json!({ "id": template_policy["id"], "enabled": false }),
+    )
+    .unwrap();
+  remove_tmpfs_dir(&template_dir);
 
   // ==== a filesystem that Cicada does not list in this start ====
   // A previous start left the files of the filesystem gone-config
@@ -1019,7 +1200,11 @@ fn mounts_hooks_and_rotation() {
   std::fs::create_dir_all(declared.join("stale")).unwrap();
   std::fs::write(declared.join("stale/db_password"), "hunter2")
     .unwrap();
-  let plugins = core.scratch.join("host-offline-plugins");
+  // The socket of the driver goes beside the mount roots, not in
+  // the scratch directory: a socket path has at most 107 bytes, and
+  // the scratch directory is as long as the path of the checkout.
+  let plugins = cicada_e2e::periphery::mount_roots(&core.scratch)
+    .join("host-offline-plugins");
   std::fs::create_dir_all(&plugins).unwrap();
   let driver = format!(
     "swarm_secret_driver = \"cicada-e2e-offline\"\nswarm_plugin_directory = {:?}\n",
@@ -2966,14 +3151,16 @@ fn resilience_and_transports() {
     disk.stop();
   }
 
-  // ==== a mount that completes no sync is cleared at the stop ====
+  // ==== a mount that gives up after a pass wrote a secret is cleared ====
   // The env file of a previous start has its secrets (clear=false).
   // A secret gets a new value while Periphery is down. The next
   // start has `uid=` of a different user. Periphery is not root and
-  // cannot give the file to that user: each sync writes the new
-  // value into the file and then stops with an error. The mount
-  // completes no sync, and it does not get ready. The stop clears
-  // the file all the same.
+  // cannot give the file to that user: the first sync writes the new
+  // value into the file and then stops with an error that a new try
+  // does not change. The mount gives up at once, with the cause and
+  // the way out, and does not get ready. It is the only mount:
+  // Periphery ends by itself, and the file is cleared at that end,
+  // also of the value that the sync wrote.
   let stuck = outside.join("stuck.env");
   let stuck_first = start(
     "stuck-first",
@@ -2989,10 +3176,10 @@ fn resilience_and_transports() {
   let own_uid = unsafe { libc::getuid() };
   if own_uid == 0 {
     checks.note(
-      "skipped the mount that completes no sync: the test runs as root, and root can give a file to each user",
+      "skipped the env file whose uid= Periphery cannot give: the test runs as root, and root can give a file to each user",
     );
   } else {
-    let stuck_second = start(
+    let mut stuck_second = start(
       "stuck-second",
       &format!(
         "environments = [\"app/prod|kind=file|local={}|uid={}\"]\n",
@@ -3000,34 +3187,27 @@ fn resilience_and_transports() {
         own_uid + 1
       ),
     );
-    let failing = wait::until(30 * SECS, SECS / 10, || {
-      stuck_second
-        .log()
-        .contains("Failed to set owner")
-        .then_some(())
-    });
-    let while_failing = wait::until(10 * SECS, SECS / 10, || {
-      env_file(&stuck)
-        .get("DB_PASSWORD")
-        .cloned()
-        .filter(|value| value == "pw6")
-    });
-    let never_ready = !stuck_second.ready();
-    let stuck_log = stuck_second.scratch.join("periphery.log");
-    stuck_second.stop();
-    let log = read(&stuck_log);
+    let exited = stuck_second.wait_exit(30 * SECS);
+    let log = read(&stuck_second.scratch.join("periphery.log"));
     checks.check(
-      "a mount that completes no sync is cleared at the stop: each sync writes the new secret into the env file and then cannot set the owner of the file, the file has the secret while Periphery operates, and the stop clears it",
+      "an env file whose uid= Periphery cannot give (it is not root) gives up at once: the sync writes the new secret into the file and then cannot set its owner, the log and the refused marker have the cause and the way out, the mount does not get ready, Periphery ends by itself, and the file is cleared at that end",
       stuck_filled
         && left.as_deref() == Some("pw5")
-        && failing.is_some()
-        && while_failing.is_some()
-        && never_ready
-        && std::fs::metadata(&stuck).is_ok_and(|file| file.len() == 0)
-        && log.contains("ended with no cleanup"),
+        && exited.is_some_and(|status| !status.success())
+        && log.contains("Giving up on environment file app/prod")
+        && log.contains("Failed to set owner / mode of \"stuck.env\"")
+        && log.contains(&format!(
+          "giving the files of a mount to uid {}",
+          own_uid + 1
+        ))
+        && log.contains("run Periphery as root, or remove uid= / gid=")
+        && log.contains("Wrote refused marker")
+        && !log.contains("wrote ready marker")
+        && log.contains("ended with no cleanup")
+        && std::fs::metadata(&stuck).is_ok_and(|file| file.len() == 0),
       || {
         format!(
-          "{stuck_filled} {left:?} {failing:?} {while_failing:?} {never_ready} {:?}\n{}",
+          "{stuck_filled} {left:?} {exited:?} {:?}\n{}",
           std::fs::metadata(&stuck).map(|file| file.len()),
           tail(log.clone())
         )

@@ -1605,7 +1605,8 @@ fn device_keys_through_a_rotation() {
   );
 
   // ==== the Periphery rotates its key pair ====
-  let rotated = rotate_key(&core, "tf-host", &[first_key.clone()]);
+  let rotated =
+    rotate_key(&core, "tf-host", std::slice::from_ref(&first_key));
   let rotated_keys =
     rotated.as_ref().map(device_keys).unwrap_or_default();
   checks.check(

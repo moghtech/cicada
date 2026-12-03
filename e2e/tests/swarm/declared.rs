@@ -40,6 +40,10 @@
 //!   change of a different secret of the environment does not
 //!   restart the service, and a change of that secret restarts it
 //!   one time.
+//! * A stack deploy that changes the labels of a secret with the
+//!   label `cicada.restart` restarts its service one time, after the
+//!   mount of the new source completed its first sync. The new task
+//!   gets the value of the new source.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -1740,17 +1744,63 @@ services:
     },
   );
 
+  // ==== a deploy that changes the labels of a secret ====
+  // The deploy changes the labels of the secret in place: Swarm keeps
+  // the secret and the service, and replaces no task. The new labels
+  // name one more secret of the environment, and the secret has the
+  // label for a restart. The driver restarts the service one time,
+  // after the mount of the new source completed its first sync, and
+  // the new task gets the value of the new source.
+  let picker_task = swarm.running(PICKER);
+  let before_labels = newest(&swarm);
+  let redeployed = deploy(
+    &swarm,
+    "picks",
+    &PICKS.replace("keys=PICKED", "keys=PICKED,API_KEY"),
+  );
+  let replaced = new_task(&swarm, PICKER, &picker_task, 120 * SECS);
+  let rolled = swarm.restarted(PICKER, 1, &picker_task, 60 * SECS);
+  let third_read = reads(&swarm.worker, PICKER, "API_KEY=key2")
+    && read_by(&swarm.worker, PICKER).contains("PICKED=p2");
+  let new_mount = started_since(&swarm, &before_labels);
+  let follows = logged_since(
+    &swarm,
+    &before_labels,
+    &format!(
+      "labels of secret picks_picked_env changed | 'service restart {PICKER}' follows"
+    ),
+  );
+  checks.check(
+    "a deploy that changes the labels of a secret with the restart label restarts its service one time, after the first sync of the new source, and the new task gets the value of the new source",
+    redeployed.is_ok()
+      && replaced.is_some()
+      && rolled.is_some()
+      && third_read
+      && swarm.force_update(PICKER) == 2
+      && new_mount == ["swarm:env:app/prod|keys=API_KEY,PICKED"]
+      && follows.len() == 1,
+    || {
+      format!(
+        "{redeployed:?}\nForceUpdate {}\nstarted: {new_mount:?}\n{:?}\n{}\n{}",
+        swarm.force_update(PICKER),
+        read_by(&swarm.worker, PICKER),
+        service_ps(&swarm, PICKER),
+        log_tail(&swarm, 30)
+      )
+    },
+  );
+
   // ==== all the restarts of the test ====
   let runs = wait::until(20 * SECS, SECS / 4, || {
     let runs = restarts(&core);
-    (runs.len() >= 6).then_some(runs)
+    (runs.len() >= 7).then_some(runs)
   })
   .unwrap_or_else(|| restarts(&core));
   let counters =
     [APP, API, PLAIN, WEB, BILLING_ENV, BILLING_FS, PICKER]
       .map(|service| swarm.force_update(service));
   checks.check(
-    "the driver restarted a service one time for each of the six changes, and no other time: the forced update of the test is the one other restart",
+    "the driver restarted a service one time for each of the six changes and for the new labels, and no other time: the forced update of the test is the one other restart",
     runs
       .iter()
       .map(|run| run["action"].as_str().unwrap_or_default())
@@ -1762,9 +1812,11 @@ services:
         format!("service restart {APP}"),
         format!("service restart {APP}"),
         format!("service restart {PICKER}"),
+        format!("service restart {PICKER}"),
       ]
+      && runs[6]["hook"] == "restart for labels of secret picks_picked_env"
       && runs.iter().all(|run| run["error"].is_null())
-      && counters == [3, 1, 1, 1, 0, 0, 1],
+      && counters == [3, 1, 1, 1, 0, 0, 2],
     || format!("ForceUpdate {counters:?}, runs {runs:#?}"),
   );
   let errors = logged_since(&swarm, "", " ERROR ");
