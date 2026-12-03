@@ -641,9 +641,140 @@ pub fn short_hash(key: &str) -> String {
   data_encoding::HEXLOWER.encode(&digest[..10])
 }
 
+/// Reads the options of a mount spec that a Swarm secret or a
+/// Kubernetes workload declares. `rest` is the text after the first
+/// `|` of the spec, with `|` between the options. Each option is a
+/// name of `allowed`, `=`, and a value. `cause` tells why the
+/// declaration cannot give a name, if it has a cause for that name
+/// (refer to `not_for_a_secret` in [swarm]). The result has the
+/// options in the sequence of the spec. A name two times is an
+/// error.
+///
+/// The parsers of the two types of declarations read their options
+/// with this function. As a result, they have the same rules and the
+/// same messages. A message starts with `spec` (`the label
+/// cicada.environment`, `the spec of app/prod`), and `by` is what
+/// declares the spec (`a secret`, `a workload`). The text of an
+/// option that is not known is not in a message: it is possibly a
+/// secret value in the incorrect place. Only a text that reads as a
+/// name is shown ([crate::spec::reads_as_key]).
+pub fn read_options<'a>(
+  rest: &'a str,
+  allowed: &[&str],
+  cause: impl Fn(&str) -> Option<&'static str>,
+  spec: &str,
+  by: &str,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
+  let mut options = Vec::new();
+  for option in rest.split('|').map(str::trim) {
+    if option.is_empty() {
+      continue;
+    }
+    let name = option.split('=').next().unwrap_or_default().trim();
+    if let Some(why) = cause(name) {
+      return Err(format!(
+        "{spec} has the option '{name}', which {by} cannot give | {why}"
+      ));
+    }
+    if !allowed.contains(&name) {
+      return Err(format!(
+        "{spec} has an option that {by} cannot give{} | the options are: {}",
+        if crate::spec::reads_as_key(name) {
+          format!(" ('{name}')")
+        } else {
+          String::new()
+        },
+        allowed.join(", ")
+      ));
+    }
+    let Some((_, value)) = option.split_once('=') else {
+      return Err(format!(
+        "{spec} has the option '{name}' with no value | give it as {name}=<value>"
+      ));
+    };
+    options.push((name, value.trim()));
+  }
+  let mut names =
+    options.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+  names.sort_unstable();
+  if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1])
+  {
+    return Err(format!(
+      "{spec} has the option '{}' two times | give each option one time",
+      pair[0]
+    ));
+  }
+  Ok(options)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The parsers of the two types of declarations read the options
+  /// of a spec with one function: a mistake gets the same message in
+  /// a Swarm label and in the annotation of a Kubernetes workload. A
+  /// known option with no value is told as such, and not as an
+  /// option that the declaration cannot give.
+  #[test]
+  fn the_options_of_a_declaration_have_one_set_of_rules() {
+    let allowed = &["secret", "sync", "transport"];
+    let read = |rest: &'static str| {
+      read_options(
+        rest,
+        allowed,
+        |name| (name == "uid").then_some("set it in the service"),
+        "the spec of app/prod",
+        "a workload",
+      )
+    };
+    assert_eq!(
+      read(" sync = 30s |secret=app|"),
+      Ok(vec![("sync", "30s"), ("secret", "app")])
+    );
+    assert_eq!(read(""), Ok(Vec::new()));
+    for (rest, want) in [
+      (
+        "sync",
+        "the spec of app/prod has the option 'sync' with no value | give it as sync=<value>",
+      ),
+      (
+        "secret=a|sync=1s|secret=b",
+        "the spec of app/prod has the option 'secret' two times | give each option one time",
+      ),
+      (
+        "snyc=30s",
+        "the spec of app/prod has an option that a workload cannot give ('snyc') | the options are: secret, sync, transport",
+      ),
+      (
+        "Bearer s3cr3t=",
+        "the spec of app/prod has an option that a workload cannot give | the options are: secret, sync, transport",
+      ),
+      (
+        "uid=1000",
+        "the spec of app/prod has the option 'uid', which a workload cannot give | set it in the service",
+      ),
+    ] {
+      assert_eq!(read(rest).unwrap_err(), want, "{rest}");
+    }
+    // A Swarm label: the same rules, with its own words and causes.
+    let label = |spec: &str| {
+      let labels = HashMap::from([(
+        swarm::ENVIRONMENT_LABEL.to_string(),
+        spec.to_string(),
+      )]);
+      swarm::Source::of(&swarm::Asked::of(Some(&labels)).unwrap())
+        .unwrap_err()
+    };
+    assert_eq!(
+      label("app/prod|sync"),
+      "the label cicada.environment has the option 'sync' with no value | give it as sync=<value>"
+    );
+    assert_eq!(
+      label("app/prod|sync=1s|sync=2s"),
+      "the label cicada.environment has the option 'sync' two times | give each option one time"
+    );
+  }
 
   /// The hash of a key is a short name for a directory. It is the
   /// same for the same key, and different for different keys.

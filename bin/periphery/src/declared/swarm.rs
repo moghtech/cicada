@@ -13,9 +13,10 @@
 //!   (`app-config|env=app/prod`). The label [FILE_LABEL] gives the
 //!   path of a file in the mount.
 //! * [RESTART_LABEL] with the value `true` tells Periphery to restart
-//!   the services that use the secret each time its value changes.
-//!   The value can give the options of the restart after `true`
-//!   ([restart::Tuning]).
+//!   the services that use the secret each time its value changes,
+//!   also when a deploy gives the secret labels with a new source
+//!   ([Sources]). The value can give the options of the restart after
+//!   `true` ([restart::Tuning]).
 //!
 //! A spec in a label can give each option of a mount that is for the
 //! source or for the sync ([ENVIRONMENT_OPTIONS],
@@ -34,8 +35,9 @@
 //! engine tells an event of a secret, and at intervals. It starts the
 //! mounts of the secrets that no task asked for, and it stops the
 //! mounts that no secret declares. It gives a warning for each secret
-//! with labels that the driver rejects ([newly_rejected]). The API is
-//! necessary for the restarts.
+//! with labels that the driver rejects ([newly_rejected]). It finds
+//! the secrets that a deploy gave labels with a new source ([Sources]).
+//! The API is necessary for the restarts.
 
 use std::{
   collections::{HashMap, HashSet},
@@ -59,6 +61,10 @@ use zeroize::Zeroizing;
 use super::{Options, Planned, State, restart};
 use crate::{
   config::periphery_config,
+  filesystem::{
+    safe::{self, FileRead},
+    target::{self, Target},
+  },
   hooks::{ContainerHost, SyncChanges},
   options::{EnvironmentMountOptions, FilesystemMountOptions},
 };
@@ -76,8 +82,9 @@ pub const SECRET_LABEL: &str = "cicada.secret";
 /// its filesystem ([FILESYSTEM_LABEL]).
 pub const FILE_LABEL: &str = "cicada.file";
 /// The label of a Swarm secret that tells Periphery to restart the
-/// services that use it, each time its value changes. The value is
-/// `true` or `false`, and then the options of the restart
+/// services that use it, each time its value changes, also when its
+/// labels give a new source ([Sources]). The value is `true` or
+/// `false`, and then the options of the restart
 /// ([restart::Tuning::parse]).
 pub const RESTART_LABEL: &str = "cicada.restart";
 
@@ -141,13 +148,18 @@ fn not_for_a_secret(name: &str) -> Option<&'static str> {
   })
 }
 
-/// The longest time that a task waits for the first result of a new
-/// mount. The time is less than the time limit of a request of the
-/// engine ([crate::swarm]).
+/// The longest time that a task waits for the start of the mounts
+/// of this Periphery and for the first result of a new mount,
+/// together. The time is less than the time limit of a request of
+/// the engine ([crate::swarm]).
 const FIRST_RESULT_WAIT: Duration = Duration::from_secs(7);
 /// The time between two reads of the list of secrets, when no event
 /// of the engine tells a change ([Engine::secret_events]).
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+/// The time between two looks at the mounts of the new sources of
+/// secrets whose labels changed, while a restart waits for the first
+/// sync of such a mount ([Sources]).
+const SOURCE_CHECK: Duration = Duration::from_secs(1);
 /// The time limit of one stream of events of the engine. After this
 /// time, Periphery opens a new stream.
 const EVENTS_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -264,6 +276,9 @@ pub struct Source {
   /// target itself: the `.env` file, or the one file of a
   /// filesystem mount with a file as its `remote=`.
   file: Option<PathBuf>,
+  /// The name of the one secret of the environments that the value
+  /// is ([SECRET_LABEL]), as the label gives it.
+  secret: Option<String>,
 }
 
 /// The target of the mount in [Source::check]. No mount uses it.
@@ -349,39 +364,18 @@ impl Source {
         }
       ));
     }
-    let mut options = Vec::new();
-    for option in rest.split('|').map(str::trim) {
-      if option.is_empty() {
-        continue;
-      }
-      let name = option.split('=').next().unwrap_or_default().trim();
-      if let Some(why) = not_for_a_secret(name) {
-        return Err(format!(
-          "the label {label} has the option '{name}', which a secret cannot give | {why}"
-        ));
-      }
-      let known = allowed.contains(&name);
-      let Some((_, value)) = option.split_once('=').filter(|_| known)
-      else {
-        if known {
-          return Err(format!(
-            "the label {label} has the option '{name}' with no value | give it as {name}=<value>"
-          ));
-        }
-        // The text of the option is not in the message: it is
-        // possibly a secret value that is in the incorrect label.
-        return Err(format!(
-          "the label {label} has an option that a secret cannot give{} | the options are: {}",
-          if crate::options::reads_as_key(name) {
-            format!(" ('{name}')")
-          } else {
-            String::new()
-          },
-          allowed.join(", ")
-        ));
-      };
-      options.push((name.to_string(), value.trim().to_string()));
-    }
+    // The rules of the options are the same as for the annotations
+    // of a Kubernetes workload ([super::read_options]).
+    let mut options = super::read_options(
+      rest,
+      allowed,
+      not_for_a_secret,
+      &format!("the label {label}"),
+      "a secret",
+    )?
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect::<Vec<_>>();
     canonical_keys(kind == Kind::Directory, label, &mut options)?;
     options.sort();
     // A control character in a label can make a false line in the
@@ -399,22 +393,14 @@ impl Source {
     }
     let file = match kind {
       Kind::EnvFile => None,
-      // The directory of an environment has one file for each
-      // secret. The file has the name of the secret, and a name
-      // that cannot be a file name has `_` for each `/`.
-      Kind::Directory => asked
-        .secret
-        .as_deref()
-        .map(|name| {
-          crate::environment::file_name_of_secret(name)
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-              format!(
-                "the label {SECRET_LABEL} gives a name that the file of a secret cannot have"
-              )
-            })
-        })
-        .transpose()?,
+      // The directory of the secrets of the environments has one
+      // file for each secret, with a name that only that secret
+      // has ([crate::environment::exact_file_name]). Each name of a
+      // secret has such a file name: Swarm gives the value whole,
+      // so the name need not be a file name.
+      Kind::Directory => asked.secret.as_deref().map(|name| {
+        PathBuf::from(crate::environment::exact_file_name(name))
+      }),
       Kind::Filesystem => {
         asked.file.as_deref().map(relative_file).transpose()?
       }
@@ -424,6 +410,10 @@ impl Source {
       subject,
       options,
       file,
+      secret: match kind {
+        Kind::Directory => asked.secret.clone(),
+        Kind::EnvFile | Kind::Filesystem => None,
+      },
     };
     source.check(label)?;
     Ok(source)
@@ -443,7 +433,7 @@ impl Source {
         let kind = if self.kind == Kind::Directory {
           "dir"
         } else {
-          "env"
+          "file"
         };
         EnvironmentMountOptions::parse(&format!(
           "{}|kind={kind}|local={CHECK_TARGET}|clear=true",
@@ -528,14 +518,18 @@ impl Source {
         let kind = if self.kind == Kind::Directory {
           "dir"
         } else {
-          "env"
+          "file"
         };
-        Options::Environment(Box::new(
-          EnvironmentMountOptions::parse(&format!(
-            "{}|kind={kind}|local={target_text}|clear=true",
-            self.spec()
-          ))?,
-        ))
+        let mut options = EnvironmentMountOptions::parse(&format!(
+          "{}|kind={kind}|local={target_text}|clear=true",
+          self.spec()
+        ))?;
+        // The driver reads the file of a secret by the exact name
+        // of the secret ([Source::file]). With the folded names of
+        // a usual secret directory, a name could get the file of a
+        // different secret.
+        options.exact_names = self.kind == Kind::Directory;
+        Options::Environment(Box::new(options))
       }
       Kind::Filesystem => {
         let filesystems =
@@ -555,7 +549,7 @@ impl Source {
           {
             return Err(anyhow!(
               "Core lists no filesystem {:?} for this device | it is not there, or the device has no access to it",
-              crate::options::shown_name(&self.subject)
+              crate::spec::shown_name(&self.subject)
             ));
           }
           Err(e) => return Err(e),
@@ -579,19 +573,35 @@ impl Source {
     }
   }
 
+  /// The cause for a secret whose file `path` is not in its mount.
+  /// The directory of the secrets of the environments has a file
+  /// for each secret of the environments, and for no other name: the
+  /// environments do not have the secret that the label names.
+  fn absent(&self, path: &Path) -> String {
+    match &self.secret {
+      Some(name) => format!(
+        "the environments {} have no secret {name:?} | add the secret in Cicada, or correct the label {SECRET_LABEL}",
+        self.subject
+      ),
+      None => format!("there is no file at {path:?}"),
+    }
+  }
+
   /// Tells if a sync with the changes `changes` wrote a new value of
   /// the secret in the mount at `mountpoint`. This occurs if the sync
-  /// wrote or moved the file of the secret, and the file has
-  /// contents. A file that the sync removed, or that a clear emptied,
-  /// is not a new value. A restart cannot give such a secret to a
-  /// task, and the tasks in operation keep the value that they have.
+  /// wrote the file of the secret, or moved a file or a folder to its
+  /// path, and the file has contents. A rename of a different file
+  /// of a shared filesystem is no new value of this secret. A file
+  /// that the sync removed, or that a clear emptied, is not a new
+  /// value. A restart cannot give such a secret to a task, and the
+  /// tasks in operation keep the value that they have.
   fn changed_in(
     &self,
     changes: &SyncChanges,
     mountpoint: &Path,
   ) -> bool {
     let relative = self.file.clone().unwrap_or_default();
-    (changes.wrote(&relative) || changes.moved > 0)
+    (changes.wrote(&relative) || changes.moved_onto(&relative))
       && std::fs::symlink_metadata(self.path_in(mountpoint))
         .is_ok_and(|metadata| {
           metadata.is_file() && metadata.len() > 0
@@ -621,7 +631,7 @@ fn relative_file(label: &str) -> Result<PathBuf, String> {
     match component {
       Component::RootDir => {}
       Component::Normal(name)
-        if crate::swarm::internal(&name.to_string_lossy()) =>
+        if internal(&name.to_string_lossy()) =>
       {
         return Err(format!(
           "{label:?} is a file that Periphery keeps for its own use"
@@ -645,10 +655,37 @@ fn relative_file(label: &str) -> Result<PathBuf, String> {
 /// starts the mount of the source if it is not in operation. A mount
 /// that has no files tries again immediately: the cause of its error
 /// is possibly gone. Then the function waits for the next result of
-/// the mount, for the time [FIRST_RESULT_WAIT] at most. The result
-/// is the contents of the file, or a message with the cause if the
-/// driver rejects the secret. The caller is on a blocking thread.
+/// the mount. The result is the contents of the file, or a message
+/// with the cause if the driver rejects the secret. The caller is on
+/// a blocking thread.
+///
+/// The socket of the driver opens before the mounts of this
+/// Periphery start ([crate::mount::started]). A request that comes
+/// in that time waits for them. The engine takes an answer with an
+/// error as final for the task, and an update of a service stops
+/// when one of its tasks does not start. The engine waits only for a
+/// socket that is not there. The two waits together take the time
+/// [FIRST_RESULT_WAIT] at most.
 pub fn file(source: &Source) -> Result<Zeroizing<Vec<u8>>, String> {
+  file_within(
+    source,
+    Instant::now() + FIRST_RESULT_WAIT,
+    crate::mount::started,
+  )
+}
+
+/// Refer to [file]. The waits end at `deadline`, and `started` tells
+/// if the mounts of this Periphery started.
+fn file_within(
+  source: &Source,
+  deadline: Instant,
+  started: impl Fn() -> bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+  if !wait_until(deadline, started) {
+    return Err(
+      "the mounts of this Periphery did not start".to_string(),
+    );
+  }
   let key = source.key();
   if super::get(&key).is_none() && super::count() >= super::MAX_MOUNTS
   {
@@ -661,33 +698,17 @@ pub fn file(source: &Source) -> Result<Zeroizing<Vec<u8>>, String> {
   let retried =
     matches!(mount.state(), State::Failed(_) | State::Rejected(_))
       && mount.retry();
-  let deadline = Instant::now() + FIRST_RESULT_WAIT;
-  while Instant::now() < deadline && !crate::should_shutdown() {
-    let waits = if retried {
-      mount.token.results() == results
+  wait_until(deadline, || {
+    if retried {
+      mount.token.results() != results
     } else {
-      mount.state() == State::Starting
-    };
-    if !waits {
-      break;
+      mount.state() != State::Starting
     }
-    std::thread::sleep(Duration::from_millis(10));
-  }
+  });
   let root = &periphery_config().default_mount_root;
-  let mountpoint = mount.options.mountpoint().to_path_buf();
-  let path = source.path_in(&mountpoint);
-  // The messages give the file as the secret gives it, and not the
-  // directory that Periphery made for the mount.
-  let plain = |message: String| {
-    message
-      .replace(&format!("{}/", mountpoint.display()), "")
-      .replace(
-        &mountpoint.display().to_string(),
-        "the target of the mount",
-      )
-  };
+  let mountpoint = mount.options.mountpoint();
   let label = mount.options.label();
-  crate::swarm::checked_read(
+  checked_read(
     || match mount.state() {
       State::Synced => None,
       State::Rejected(why) => Some(rejected_message(&label, why)),
@@ -698,15 +719,54 @@ pub fn file(source: &Source) -> Result<Zeroizing<Vec<u8>>, String> {
         "{label} did not complete its first sync | {why}"
       )),
     },
-    || {
-      if source.file.is_none() && mountpoint.is_dir() {
-        return Err(format!(
-          "the secret has no label {FILE_LABEL}, and its source is a folder | give the path of a file in the folder"
-        ));
-      }
-      crate::swarm::read_in(&path, &mountpoint, root).map_err(plain)
-    },
+    || read_value(source, mountpoint, root),
   )
+}
+
+/// Waits until `done` tells `true`, until `deadline`, or until the
+/// shutdown starts. The result is the last answer of `done`. The
+/// caller is on a blocking thread.
+fn wait_until(deadline: Instant, done: impl Fn() -> bool) -> bool {
+  loop {
+    if done() {
+      return true;
+    }
+    if Instant::now() >= deadline || crate::should_shutdown() {
+      return false;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+}
+
+/// Reads the value of a secret that declares `source` from the mount
+/// at `mountpoint`, with the mount root `root`. The result is the
+/// contents of the file of the secret, or the cause for which the
+/// driver rejects the secret.
+fn read_value(
+  source: &Source,
+  mountpoint: &Path,
+  root: &Path,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+  // The messages give the file as the secret gives it, and not the
+  // directory that Periphery made for the mount.
+  let plain = |message: String| {
+    message
+      .replace(&format!("{}/", mountpoint.display()), "")
+      .replace(
+        &mountpoint.display().to_string(),
+        "the target of the mount",
+      )
+  };
+  if source.file.is_none() && mountpoint.is_dir() {
+    return Err(format!(
+      "the secret has no label {FILE_LABEL}, and its source is a folder | give the path of a file in the folder"
+    ));
+  }
+  let path = source.path_in(mountpoint);
+  read_in(&path, mountpoint, root).map_err(|unread| match unread {
+    Unread::Absent => plain(source.absent(&path)),
+    Unread::Refused(why) => plain(why),
+  })
 }
 
 /// Makes the message for a secret of the mount `label` that is in
@@ -788,6 +848,117 @@ fn canonical_keys(
   *value = names;
   *name = "keys".to_string();
   Ok(())
+}
+
+/// The largest value that Swarm accepts for a secret, in bytes.
+/// Swarm rejects a value of `500 * 1024` bytes or more.
+pub const MAX_SECRET_SIZE: u64 = 500 * 1024 - 1;
+
+/// Tells if `name` is one of the names that the sync and the
+/// markers use in a mount: `.cicada-base`, `.<file>.cicada-sync`,
+/// `.cicada-move-<n>`, `.<file>.cicada-revoked`, `.cicada-ready`.
+fn internal(name: &str) -> bool {
+  name.starts_with('.') && name.contains(".cicada-")
+}
+
+/// Reads a file with `read`, if the mount of the file gives files
+/// at this time. `refused` tells the state of that mount: `None`
+/// for a mount that gives files, and the cause for each other
+/// mount. The result is then that cause.
+///
+/// The function gets the state again after the read. Core can
+/// reject a mount while the read operates, and the mount then
+/// clears its files. The state of the mount after the read tells if
+/// the driver gives the contents.
+fn checked_read(
+  refused: impl Fn() -> Option<String>,
+  read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, String>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+  if let Some(why) = refused() {
+    return Err(why);
+  }
+  let contents = read();
+  match refused() {
+    Some(why) => Err(why),
+    None => contents,
+  }
+}
+
+/// Why [read_in] gives no contents.
+#[derive(Debug, PartialEq, Eq)]
+enum Unread {
+  /// There is no file at the path: the mount does not have it, or
+  /// the target of the mount is not there.
+  Absent,
+  /// The file cannot be the value of a secret, or the read stopped
+  /// with an error: the cause.
+  Refused(String),
+}
+
+/// Reads the file at `path` of the mount at `mountpoint`, with the
+/// mount root `root`. The path is the mountpoint (an environment
+/// file) or is below it. The read does not follow a symbolic link,
+/// and does not see a file while the sync rewrites it
+/// ([safe::read_file_whole]).
+fn read_in(
+  path: &Path,
+  mountpoint: &Path,
+  root: &Path,
+) -> Result<Zeroizing<Vec<u8>>, Unread> {
+  let refused = |why: String| Err(Unread::Refused(why));
+  let target = match Target::resolve(mountpoint, root) {
+    Ok(target) => target,
+    Err(e) if target::missing(&e) => return Err(Unread::Absent),
+    Err(e) => {
+      return refused(format!(
+        "failed to reach {mountpoint:?}: {e:#}"
+      ));
+    }
+  };
+  let Ok(below) = path.strip_prefix(mountpoint) else {
+    return refused(format!(
+      "{path:?} is not in the mount at {mountpoint:?}"
+    ));
+  };
+  let read = if below.as_os_str().is_empty() {
+    safe::read_file_whole(
+      &target.parent,
+      Path::new(&target.name),
+      MAX_SECRET_SIZE,
+    )
+  } else {
+    match target.open_dir() {
+      Ok(directory) => {
+        safe::read_file_whole(&directory, below, MAX_SECRET_SIZE)
+      }
+      Err(e) if safe::is_absent(&e) => return Err(Unread::Absent),
+      Err(e) => {
+        return refused(format!(
+          "failed to open {mountpoint:?}: {e}"
+        ));
+      }
+    }
+  };
+  match read {
+    Ok(Some(FileRead::Read { data, .. })) => {
+      if data.is_empty() {
+        refused(format!(
+          "{path:?} is empty, and Swarm accepts no empty secret"
+        ))
+      } else {
+        Ok(data)
+      }
+    }
+    Ok(Some(FileRead::TooLarge { size, .. })) => refused(format!(
+      "{path:?} has {size} bytes, and Swarm accepts less than {} bytes",
+      MAX_SECRET_SIZE + 1
+    )),
+    Ok(Some(FileRead::Linked { .. })) => refused(format!(
+      "{path:?} has other hard links, and is not a file of the mount"
+    )),
+    Ok(None) => Err(Unread::Absent),
+    Err(e) => refused(format!("{e:#}")),
+  }
 }
 
 /// Stops the mount of a Swarm secret that no task used for the
@@ -1032,6 +1203,9 @@ struct Listed {
   /// each secret, and the cause. Such a secret has no mount, and no
   /// task gets it.
   rejected: Vec<(String, String)>,
+  /// The ids of all the secrets of this driver: the secrets that
+  /// declare their source, and the secrets that the driver rejects.
+  ids: Vec<String>,
 }
 
 /// Gets the secrets of `driver` from the list of secrets that the
@@ -1045,6 +1219,7 @@ fn secrets_of(secrets: Vec<SecretJson>, driver: &str) -> Listed {
       .as_ref()
       .is_some_and(|of| of.name == driver)
   }) {
+    listed.ids.push(secret.id.clone());
     let read = Asked::of(secret.spec.labels.as_ref())
       .and_then(|asked| Ok((Source::of(&asked)?, asked)));
     match read {
@@ -1270,13 +1445,207 @@ fn engine() -> Option<&'static Engine> {
     .as_ref()
 }
 
+/// The sources of the secrets of this driver, from one list of the
+/// secrets of the swarm to the next ([reconcile_loop]).
+///
+/// A stack deploy changes the labels of an existing secret in place:
+/// Swarm keeps the secret and its id, the services do not change,
+/// and Swarm replaces no task. The tasks in operation keep the value
+/// of the previous source, and a task that starts gets the value of
+/// the new source. For a secret with [RESTART_LABEL], Periphery
+/// restarts the services that use it when the mount of the new
+/// source completed its first sync, as for a new value of the
+/// secret. The source is all that gives the value: the mount
+/// ([Source::key]) and the file in it, so a new [SECRET_LABEL] or
+/// [FILE_LABEL] is a new source too.
+#[derive(Debug, Default)]
+struct Sources {
+  /// The last source of each secret of this driver, by the id of the
+  /// secret. A secret with labels that the driver rejects at this
+  /// time keeps its last source.
+  known: HashMap<String, Source>,
+  /// The secrets with a new source and [RESTART_LABEL], by their id.
+  /// Their services restart when the mount of the new source
+  /// completed its first sync.
+  waiting: HashMap<String, DeclaredSecret>,
+}
+
+impl Sources {
+  /// Records a list of the secrets of this driver: `declared` has
+  /// the secrets with their sources, and `ids` has the ids of all
+  /// its secrets, the secrets with labels that the driver rejects
+  /// included. The first list of a driver gives no change: a change
+  /// while no driver operated restarts nothing.
+  fn listed(&mut self, declared: &[DeclaredSecret], ids: &[String]) {
+    for secret in declared {
+      let previous =
+        self.known.insert(secret.id.clone(), secret.source.clone());
+      let moved =
+        previous.is_some_and(|previous| previous != secret.source);
+      let restarts = secret.asked.restart.is_some();
+      if moved {
+        info!(
+          "[SWARM] The labels of the secret {} give a new source: {} | {}",
+          secret.name,
+          secret.asked.describe(),
+          if restarts {
+            "its services restart when that source completed its first sync"
+          } else {
+            "the tasks in operation keep the previous value, and a task that starts gets the new one"
+          }
+        );
+      }
+      if restarts && (moved || self.waiting.contains_key(&secret.id))
+      {
+        // Also with the same source: the labels possibly give other
+        // options of the restart now.
+        self.waiting.insert(secret.id.clone(), secret.clone());
+      } else {
+        self.waiting.remove(&secret.id);
+      }
+    }
+    let ids = ids.iter().map(String::as_str).collect::<HashSet<_>>();
+    // A secret that is gone. Swarm does not use its id again.
+    self.known.retain(|id, _| ids.contains(id.as_str()));
+    // A secret with labels that the driver rejects at this time: no
+    // task can get it, and a restart cannot give it.
+    let declared = declared
+      .iter()
+      .map(|secret| secret.id.as_str())
+      .collect::<HashSet<_>>();
+    self.waiting.retain(|id, _| declared.contains(id.as_str()));
+  }
+
+  /// Tells if the restart of a secret waits for the first sync of
+  /// its new source.
+  fn waits(&self) -> bool {
+    !self.waiting.is_empty()
+  }
+
+  /// Gets the secrets whose restart can run: the mount of their new
+  /// source completed its first sync. `synced` tells this for the
+  /// key of a mount ([Source::key]).
+  fn due(
+    &self,
+    synced: impl Fn(&str) -> bool,
+  ) -> Vec<DeclaredSecret> {
+    let mut due = self
+      .waiting
+      .values()
+      .filter(|secret| synced(&secret.source.key()))
+      .cloned()
+      .collect::<Vec<_>>();
+    due.sort_by(|a, b| a.name.cmp(&b.name));
+    due
+  }
+
+  /// Records that the restarts of `secrets` are in the queue.
+  fn requested(&mut self, secrets: &[DeclaredSecret]) {
+    for secret in secrets {
+      self.waiting.remove(&secret.id);
+    }
+  }
+}
+
+/// The key of the message of [restart_due] in the messages of
+/// [reconcile_loop].
+const LABELS_TOLD: &str = "labels";
+
+/// Puts the restarts of the secrets in `sources` whose new source
+/// completed its first sync in the queue. A secret whose services
+/// the driver cannot find stays, and the next look tries again.
+async fn restart_due(
+  engine: &Engine,
+  sources: &mut Sources,
+  told: &mut HashMap<String, String>,
+) {
+  let due = sources.due(|key| {
+    super::get(key)
+      .is_some_and(|mount| mount.state() == State::Synced)
+  });
+  if due.is_empty() {
+    return;
+  }
+  match restart_for_labels(engine, &due).await {
+    Ok(()) => {
+      told.remove(LABELS_TOLD);
+      sources.requested(&due);
+    }
+    Err(e) => {
+      let message = format!("{e:#}");
+      if told.insert(LABELS_TOLD.to_string(), message.clone())
+        != Some(message.clone())
+      {
+        warn!(
+          "[SWARM] Failed to find the services of the secrets with new labels, trying again | {message}"
+        );
+      }
+    }
+  }
+}
+
+/// Puts a restart in the queue for each service that uses one of
+/// `secrets`. The labels of each of these secrets give a new source,
+/// and the mount of that source completed its first sync
+/// ([Sources]). Each restart has the options that [RESTART_LABEL] of
+/// its secret gives.
+async fn restart_for_labels(
+  engine: &Engine,
+  secrets: &[DeclaredSecret],
+) -> anyhow::Result<()> {
+  let services = engine.services().await?;
+  for (service, secret, limits) in label_restarts(secrets, &services)
+  {
+    let Some(mount) = super::get(&secret.source.key()) else {
+      continue;
+    };
+    match restart::Workload::service(&service, limits.timeout) {
+      Ok(workload) => restart::request(
+        workload,
+        limits,
+        &format!("labels of secret {}", secret.name),
+        &mount.options.mount_ref(),
+      ),
+      Err(e) => warn!(
+        "[SWARM] Cannot restart the service {service} for the labels of the secret {} | {e:#}",
+        secret.name
+      ),
+    }
+  }
+  Ok(())
+}
+
+/// Gets the restarts for `secrets`, whose labels give a new source:
+/// each service that uses one of them, with the secret and the
+/// options of the restart that its [RESTART_LABEL] gives. A service
+/// with two such secrets has two restarts, which the queue makes one
+/// ([restart::request]).
+fn label_restarts<'a>(
+  secrets: &'a [DeclaredSecret],
+  services: &[ServiceUse],
+) -> Vec<(String, &'a DeclaredSecret, restart::Limits)> {
+  let secrets = secrets.iter().collect::<Vec<_>>();
+  users(&secrets, services)
+    .into_iter()
+    .flat_map(|(service, used)| {
+      used.into_iter().filter_map(move |secret| {
+        let limits =
+          secret.asked.restart?.limits(crate::hooks::SERVICE_TIMEOUT);
+        Some((service.clone(), secret, limits))
+      })
+    })
+    .collect()
+}
+
 /// Keeps the declared mounts the same as the secrets of the swarm,
 /// until the shutdown starts. The function reads the list of secrets
 /// when an event of the engine tells a change ([follow_events]), and
 /// each [RECONCILE_INTERVAL]. It starts the mount of each secret that
 /// declares a source, and it stops each mount that no secret
 /// declares. It gives a warning for each secret with labels that the
-/// driver rejects.
+/// driver rejects. When the labels of a secret with [RESTART_LABEL]
+/// give a new source, it restarts the services of the secret after
+/// the first sync of that source ([Sources]).
 pub async fn reconcile_loop() {
   let Some(engine) = engine() else {
     info!(
@@ -1289,39 +1658,50 @@ pub async fn reconcile_loop() {
   // The last message for each mount and for the list, to give a
   // message one time.
   let mut told = HashMap::<String, String>::new();
+  let mut sources = Sources::default();
+  let mut list = true;
+  let mut next_list = tokio::time::Instant::now();
   loop {
-    match engine.secrets().await {
-      Ok(secrets) => {
-        told.remove("");
-        for (name, why) in
-          newly_rejected(&secrets.rejected, &mut told)
-        {
-          warn!(
-            "[SWARM] The driver gives no value for the secret {name} | {why}"
-          );
-        }
-        reconcile(&secrets.declared, &mut told).await;
-      }
-      Err(e) => {
-        let message = format!("{e:#}");
-        if told.insert(String::new(), message.clone())
-          != Some(message.clone())
-        {
-          if e.downcast_ref::<NotManager>().is_some() {
-            debug!("[SWARM] No list of secrets | {message}");
-          } else {
+    if list {
+      next_list = tokio::time::Instant::now() + RECONCILE_INTERVAL;
+      match engine.secrets().await {
+        Ok(secrets) => {
+          told.remove("");
+          for (name, why) in
+            newly_rejected(&secrets.rejected, &mut told)
+          {
             warn!(
-              "[SWARM] Failed to read the list of secrets | {message}"
+              "[SWARM] The driver gives no value for the secret {name} | {why}"
             );
+          }
+          reconcile(&secrets.declared, &mut told).await;
+          sources.listed(&secrets.declared, &secrets.ids);
+        }
+        Err(e) => {
+          let message = format!("{e:#}");
+          if told.insert(String::new(), message.clone())
+            != Some(message.clone())
+          {
+            if e.downcast_ref::<NotManager>().is_some() {
+              debug!("[SWARM] No list of secrets | {message}");
+            } else {
+              warn!(
+                "[SWARM] Failed to read the list of secrets | {message}"
+              );
+            }
           }
         }
       }
     }
-    tokio::select! {
-      _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
-      _ = changed.notified() => {}
+    restart_due(engine, &mut sources, &mut told).await;
+    // While a restart waits for the first sync of a new source, the
+    // loop looks at the mount each [SOURCE_CHECK], with no new list.
+    list = tokio::select! {
+      _ = tokio::time::sleep_until(next_list) => true,
+      _ = changed.notified() => true,
+      _ = tokio::time::sleep(SOURCE_CHECK), if sources.waits() => false,
       _ = crate::device::SHUTDOWN.triggered() => return,
-    }
+    };
   }
 }
 
@@ -1428,10 +1808,6 @@ mod tests {
         "app/prod|sync=30|interval=40",
         "sync= and interval= are two names",
       ),
-      (
-        "app/prod|sync=30|sync=40",
-        "it gives sync= more than one time",
-      ),
     ] {
       let e = source(&[("cicada.environment", spec)]).unwrap_err();
       assert!(
@@ -1465,6 +1841,12 @@ mod tests {
         "{spec}: {e}"
       );
     }
+    // An option two times is told before the spec is read.
+    assert_eq!(
+      source(&[("cicada.environment", "app/prod|sync=30|sync=40")])
+        .unwrap_err(),
+      "the label cicada.environment has the option 'sync' two times | give each option one time"
+    );
     // Correct options, and a filesystem that Core lists at the plan
     // of the mount: a source.
     assert!(
@@ -1606,7 +1988,7 @@ mod tests {
     for (spec, want) in [
       ("app/prod|keys=A|key=B", "gives keys= more than one time"),
       ("app/prod|key=A|keys=B", "gives key= more than one time"),
-      ("app/prod|keys=A|keys=B", "gives keys= more than one time"),
+      ("app/prod|keys=A|keys=B", "has the option 'keys' two times"),
       ("app/prod|keys=", "gives keys= with no name"),
       ("app/prod|key= , ", "gives key= with no name"),
       ("app/prod|keys", "has the option 'keys' with no value"),
@@ -1727,13 +2109,6 @@ mod tests {
       (
         vec![
           ("cicada.environment", "app"),
-          ("cicada.secret", ".x.cicada-sync"),
-        ],
-        "cannot have",
-      ),
-      (
-        vec![
-          ("cicada.environment", "app"),
           ("cicada.restart", "yes"),
         ],
         "\"true\" or \"false\"",
@@ -1782,12 +2157,29 @@ mod tests {
 
     // The name of a secret that is not a file name has the file name
     // that the directory of the environment gives to it.
-    let folded = source(&[
+    let exact = source(&[
       ("cicada.environment", "app"),
       ("cicada.secret", "db/password"),
     ])
     .unwrap();
-    assert_eq!(folded.file, Some(PathBuf::from("db_password")));
+    assert_eq!(exact.file, Some(PathBuf::from("db%2Fpassword")));
+    assert_eq!(exact.secret.as_deref(), Some("db/password"));
+    // A name that no file can have, or that is the name of an
+    // internal file of the sync, is the name of a secret all the
+    // same: Swarm gives the value whole.
+    for name in [".x.cicada-sync", &"k".repeat(300)] {
+      let source = source(&[
+        ("cicada.environment", "app"),
+        ("cicada.secret", name),
+      ])
+      .unwrap();
+      assert_eq!(
+        source.file,
+        Some(PathBuf::from(crate::environment::exact_file_name(
+          name
+        )))
+      );
+    }
   }
 
   /// A spec in a label can give each option of a mount, or the
@@ -1953,6 +2345,9 @@ mod tests {
     ]))
     .unwrap();
     let listed = secrets_of(secrets, "cicada");
+    // The ids of all the secrets of the driver, also of the secrets
+    // with labels that it rejects ([Sources]).
+    assert_eq!(listed.ids, ["s1", "s2", "s3", "s6"]);
     let declared = listed.declared;
     assert_eq!(
       declared
@@ -2067,6 +2462,236 @@ mod tests {
     assert_eq!(restart_limits(&[]), None);
   }
 
+  /// A stack deploy that changes the labels of a secret keeps the
+  /// secret and its id. The driver tells the new source from the
+  /// source of its last list. The services of a secret with the
+  /// restart label restart when the mount of the new source completed
+  /// its first sync. A secret with no restart label, the first list
+  /// of a driver, and new options of the restart restart nothing.
+  #[test]
+  fn new_labels_restart_the_services_after_the_first_sync() {
+    let secret = |id: &str, pairs: &[(&str, &str)]| {
+      let asked = Asked::of(Some(&labels(pairs))).unwrap();
+      DeclaredSecret {
+        id: id.to_string(),
+        name: format!("site_{id}"),
+        source: Source::of(&asked).unwrap(),
+        asked,
+      }
+    };
+    let db = |environment: &str, name: &str, restart: &str| {
+      secret(
+        "s1",
+        &[
+          ("cicada.environment", environment),
+          ("cicada.secret", name),
+          ("cicada.restart", restart),
+        ],
+      )
+    };
+    let ids = |ids: &[&str]| {
+      ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()
+    };
+    let none = |_: &str| false;
+    let synced = |secret: &DeclaredSecret| {
+      let key = secret.source.key();
+      move |mount: &str| mount == key
+    };
+    let mut sources = Sources::default();
+
+    // The first list, and the same labels again: no change.
+    let staging = db("app/staging", "DB_PASSWORD", "true");
+    sources.listed(std::slice::from_ref(&staging), &ids(&["s1"]));
+    assert!(!sources.waits());
+    sources.listed(std::slice::from_ref(&staging), &ids(&["s1"]));
+    assert!(!sources.waits());
+    // Other options of the restart: the same source.
+    let patient =
+      db("app/staging", "DB_PASSWORD", "true|debounce=30s");
+    sources.listed(std::slice::from_ref(&patient), &ids(&["s1"]));
+    assert!(!sources.waits());
+
+    // A new environment: the restart waits for the first sync of the
+    // mount of the new source, and not for a different mount.
+    let prod = db("app/prod", "DB_PASSWORD", "true");
+    sources.listed(std::slice::from_ref(&prod), &ids(&["s1"]));
+    assert!(sources.waits());
+    assert!(sources.due(none).is_empty());
+    assert!(sources.due(synced(&staging)).is_empty());
+    assert_eq!(
+      sources.due(synced(&prod)),
+      std::slice::from_ref(&prod)
+    );
+    sources.requested(&sources.due(synced(&prod)));
+    assert!(!sources.waits());
+
+    // A new name of the secret: the same mount, a different file.
+    // The mount completed its sync before, and the restart is due at
+    // once.
+    let renamed = db("app/prod", "DB_PASSWORD_V2", "true");
+    assert_eq!(renamed.source.key(), prod.source.key());
+    sources.listed(std::slice::from_ref(&renamed), &ids(&["s1"]));
+    assert_eq!(
+      sources.due(synced(&renamed)),
+      std::slice::from_ref(&renamed)
+    );
+    sources.requested(std::slice::from_ref(&renamed));
+
+    // With no restart label, a new source restarts nothing.
+    let quiet = db("app/qa", "DB_PASSWORD", "false");
+    sources.listed(std::slice::from_ref(&quiet), &ids(&["s1"]));
+    assert!(!sources.waits());
+
+    // Two changes before the first sync: the restart waits for the
+    // newest source, with the options that its labels give now.
+    let first = db("app/one", "DB_PASSWORD", "true");
+    let second = db("app/two", "DB_PASSWORD", "true|retries=5");
+    sources.listed(std::slice::from_ref(&first), &ids(&["s1"]));
+    sources.listed(std::slice::from_ref(&second), &ids(&["s1"]));
+    assert!(sources.due(synced(&first)).is_empty());
+    assert_eq!(
+      sources.due(synced(&second)),
+      std::slice::from_ref(&second)
+    );
+    let fast = db("app/two", "DB_PASSWORD", "true|retries=1");
+    sources.listed(std::slice::from_ref(&fast), &ids(&["s1"]));
+    assert_eq!(
+      sources.due(synced(&fast)),
+      std::slice::from_ref(&fast)
+    );
+    // The restart label goes away before the sync: no restart.
+    let off = db("app/two", "DB_PASSWORD", "false");
+    sources.listed(std::slice::from_ref(&off), &ids(&["s1"]));
+    assert!(!sources.waits());
+
+    // Labels that the driver rejects for a time: no restart while it
+    // gives no value, and the last source that it gave stays. Labels
+    // that give that source again are no change. A different source
+    // is a change from it.
+    let back = db("app/back", "DB_PASSWORD", "true");
+    sources.listed(std::slice::from_ref(&back), &ids(&["s1"]));
+    assert!(sources.waits());
+    sources.listed(&[], &ids(&["s1"]));
+    assert!(!sources.waits());
+    sources.listed(std::slice::from_ref(&back), &ids(&["s1"]));
+    assert!(!sources.waits());
+    sources.listed(&[], &ids(&["s1"]));
+    let fixed = db("app/fixed", "DB_PASSWORD", "true");
+    sources.listed(std::slice::from_ref(&fixed), &ids(&["s1"]));
+    assert_eq!(
+      sources.due(synced(&fixed)),
+      std::slice::from_ref(&fixed)
+    );
+
+    // A secret that is gone is forgotten. A new secret with the same
+    // name has a new id, and its first list is no change.
+    sources.listed(&[], &[]);
+    assert!(!sources.waits() && sources.known.is_empty());
+    let mut again = db("app/staging", "DB_PASSWORD", "true");
+    again.id = "s9".to_string();
+    sources.listed(std::slice::from_ref(&again), &ids(&["s9"]));
+    assert!(!sources.waits());
+
+    // The secrets of one list each have their own state.
+    let other = secret(
+      "s2",
+      &[
+        ("cicada.filesystem", "app-config"),
+        ("cicada.file", "a.yaml"),
+        ("cicada.restart", "true"),
+      ],
+    );
+    let other_moved = secret(
+      "s2",
+      &[
+        ("cicada.filesystem", "app-config"),
+        ("cicada.file", "b.yaml"),
+        ("cicada.restart", "true"),
+      ],
+    );
+    sources.listed(&[again.clone(), other], &ids(&["s9", "s2"]));
+    sources.listed(
+      &[again.clone(), other_moved.clone()],
+      &ids(&["s9", "s2"]),
+    );
+    assert_eq!(sources.due(|_| true), [other_moved]);
+  }
+
+  /// Each service that uses a secret with new labels gets a restart
+  /// with the options of the restart label of that secret. A service
+  /// that uses two such secrets gets a restart for each, which the
+  /// queue makes one.
+  #[test]
+  fn new_labels_restart_each_service_of_the_secret() {
+    let secret = |id: &str, restart: &str| {
+      let asked = Asked::of(Some(&labels(&[
+        ("cicada.environment", "app/prod"),
+        ("cicada.secret", id),
+        ("cicada.restart", restart),
+      ])))
+      .unwrap();
+      DeclaredSecret {
+        id: id.to_string(),
+        name: format!("site_{id}"),
+        source: Source::of(&asked).unwrap(),
+        asked,
+      }
+    };
+    let due = [
+      secret("s1", "true|debounce=30s|retries=1"),
+      secret("s2", "true"),
+    ];
+    let services = [
+      ServiceUse {
+        name: "site_app".to_string(),
+        secrets: vec!["s2".to_string(), "s1".to_string()],
+      },
+      ServiceUse {
+        name: "site_worker".to_string(),
+        secrets: vec!["s1".to_string()],
+      },
+      ServiceUse {
+        name: "site_static".to_string(),
+        secrets: vec!["s3".to_string()],
+      },
+    ];
+    let restarts = label_restarts(&due, &services)
+      .into_iter()
+      .map(|(service, secret, limits)| {
+        (
+          service,
+          secret.name.clone(),
+          limits.debounce,
+          limits.retries,
+        )
+      })
+      .collect::<Vec<_>>();
+    let default_debounce = crate::config::hook_debounce();
+    assert_eq!(
+      restarts,
+      [
+        (
+          "site_app".to_string(),
+          "site_s1".to_string(),
+          Duration::from_secs(30),
+          1
+        ),
+        (
+          "site_app".to_string(),
+          "site_s2".to_string(),
+          default_debounce,
+          crate::hooks::DEFAULT_RETRIES
+        ),
+        (
+          "site_worker".to_string(),
+          "site_s1".to_string(),
+          Duration::from_secs(30),
+          1
+        ),
+      ]
+    );
+  }
+
   /// Periphery gives one warning for each secret with labels that
   /// the driver rejects, and one more after the cause changed. A
   /// secret that is gone, or that has correct labels, has no message:
@@ -2162,7 +2787,294 @@ mod tests {
       !env_file
         .changed_in(&SyncChanges::default(), &root.join("KEPT"))
     );
+
+    // The secrets of several stacks with one filesystem share its
+    // mount. A rename puts a different file at the path of a secret,
+    // itself or with its folder. A rename of a different file of the
+    // filesystem is no new value.
+    std::fs::create_dir_all(root.join("crm")).unwrap();
+    std::fs::write(root.join("crm/app.yaml"), "crm").unwrap();
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    std::fs::write(root.join("shop/app.yaml"), "shop").unwrap();
+    let file_of = |file: &str| {
+      source(&[
+        ("cicada.filesystem", "shared-config"),
+        ("cicada.file", file),
+      ])
+      .unwrap()
+    };
+    let (crm, shop) =
+      (file_of("crm/app.yaml"), file_of("shop/app.yaml"));
+    let moved = |to: &str| {
+      let mut changes = SyncChanges::default();
+      changes.moved_to(Path::new(to));
+      changes
+    };
+    let elsewhere = moved("crm/legacy.yaml");
+    assert!(!crm.changed_in(&elsewhere, &root));
+    assert!(!shop.changed_in(&elsewhere, &root));
+    let onto = moved("crm/app.yaml");
+    assert!(crm.changed_in(&onto, &root));
+    assert!(!shop.changed_in(&onto, &root));
+    let folder = moved("crm");
+    assert!(crm.changed_in(&folder, &root));
+    assert!(!shop.changed_in(&folder, &root));
+    // A folder with a name that starts with the name of the folder of
+    // the secret is a different folder.
+    assert!(!crm.changed_in(&moved("cr"), &root));
     let _ = std::fs::remove_dir_all(&root);
+  }
+
+  /// The driver gives the contents of a file only if the mount
+  /// gives files before the read and after the read. If Core
+  /// rejects the mount while the read operates, the driver gives
+  /// the cause, and not the contents.
+  #[test]
+  fn the_state_of_the_mount_after_the_read_decides() {
+    let rejected = || {
+      Some(
+        "Core refuses secret directory billing | not granted"
+          .to_string(),
+      )
+    };
+    let key = || Ok(Zeroizing::new(b"key1".to_vec()));
+
+    // The mount gives files before the read and after the read.
+    let reads = std::cell::Cell::new(0);
+    let read = checked_read(
+      || None,
+      || {
+        reads.set(reads.get() + 1);
+        key()
+      },
+    );
+    assert_eq!(read.unwrap().as_slice(), b"key1");
+    assert_eq!(reads.get(), 1);
+
+    // Core rejects the mount while the read operates: no contents,
+    // also when the read got them.
+    for contents in [key(), Err("there is no file".to_string())] {
+      let asked = std::cell::Cell::new(0);
+      let read = checked_read(
+        || {
+          asked.set(asked.get() + 1);
+          if asked.get() == 1 { None } else { rejected() }
+        },
+        || contents,
+      );
+      assert_eq!(read.unwrap_err(), rejected().unwrap());
+      assert_eq!(asked.get(), 2);
+    }
+
+    // A mount that gives no files: the function does no read.
+    let read = checked_read(rejected, || {
+      panic!("a read of a mount that gives no files")
+    });
+    assert_eq!(read.unwrap_err(), rejected().unwrap());
+
+    // An error of the read stays, if the mount gives files.
+    let read =
+      checked_read(|| None, || Err("there is no file".to_string()));
+    assert_eq!(read.unwrap_err(), "there is no file");
+  }
+
+  /// The driver reads the files of the mounts below the mount
+  /// root. The test uses a file in a directory mount, and the file
+  /// of an environment file mount. The driver gives the cause when
+  /// Swarm cannot accept a file. It does not follow a link out of
+  /// the mount.
+  #[test]
+  fn files_are_read_from_the_mounts() {
+    let root = crate::tests::util::temp_root("swarm-read");
+    let outside = crate::tests::util::temp_root("swarm-read-outside");
+    std::fs::write(outside.join("shadow"), "root:x").unwrap();
+    let directory = root.join("app-config");
+    std::fs::create_dir_all(directory.join("nested")).unwrap();
+    std::fs::write(directory.join("config.yaml"), "db: pw1\n")
+      .unwrap();
+    std::fs::write(directory.join("nested/deep.yaml"), "deep")
+      .unwrap();
+    std::fs::write(directory.join("empty"), "").unwrap();
+    std::fs::write(
+      directory.join("limit"),
+      vec![b'a'; MAX_SECRET_SIZE as usize],
+    )
+    .unwrap();
+    std::fs::write(
+      directory.join("large"),
+      vec![b'a'; MAX_SECRET_SIZE as usize + 1],
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+      outside.join("shadow"),
+      directory.join("link"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+      &outside,
+      directory.join("linked-dir"),
+    )
+    .unwrap();
+    std::fs::hard_link(
+      outside.join("shadow"),
+      directory.join("hard"),
+    )
+    .unwrap();
+    let env_file = root.join("app/prod/.env");
+    std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    std::fs::write(&env_file, "DB_PASSWORD=pw1\n").unwrap();
+
+    let read = |rel: &str| {
+      read_in(&directory.join(rel), &directory, &root)
+        .map(|data| String::from_utf8(data.to_vec()).unwrap())
+    };
+    assert_eq!(read("config.yaml").unwrap(), "db: pw1\n");
+    assert_eq!(read("nested/deep.yaml").unwrap(), "deep");
+    assert_eq!(
+      read("limit").unwrap().len(),
+      MAX_SECRET_SIZE as usize
+    );
+    for (rel, why) in [
+      ("empty", "is empty"),
+      (
+        "large",
+        "has 512000 bytes, and Swarm accepts less than 512000 bytes",
+      ),
+      ("hard", "other hard links"),
+    ] {
+      let Err(Unread::Refused(error)) = read(rel) else {
+        panic!("{rel}: not refused");
+      };
+      assert!(error.contains(why), "{rel}: {error}");
+    }
+    for rel in [
+      "missing",
+      "nested",
+      "nested/missing/deep.yaml",
+      // A link is not followed: at the end of the path, or on the
+      // way.
+      "link",
+      "linked-dir/shadow",
+    ] {
+      assert_eq!(read(rel), Err(Unread::Absent), "{rel}");
+    }
+    // The file of an environment file mount is its mountpoint.
+    assert_eq!(
+      read_in(&env_file, &env_file, &root).unwrap().to_vec(),
+      b"DB_PASSWORD=pw1\n"
+    );
+    // A mount whose target is not there (its first sync did not
+    // come) has no file.
+    let later = root.join("later");
+    assert_eq!(
+      read_in(&later.join("config.yaml"), &later, &root),
+      Err(Unread::Absent)
+    );
+    assert_eq!(
+      read_in(
+        &root.join("gone/.env"),
+        &root.join("gone/.env"),
+        &root
+      ),
+      Err(Unread::Absent)
+    );
+    crate::tests::util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&outside).unwrap();
+  }
+
+  /// The socket of the driver opens before the mounts of Periphery
+  /// start. A request in that time waits for them: the engine takes
+  /// a refusal as final for the task. The request is refused only if
+  /// the mounts do not start in its time. (The mounts of a test never
+  /// start, so the registry then refuses with the same cause.)
+  #[test]
+  fn a_request_waits_for_the_mounts_to_start() {
+    use std::sync::atomic::AtomicUsize;
+    let source = source(&[
+      ("cicada.environment", "app/prod"),
+      ("cicada.secret", "DB_PASSWORD"),
+    ])
+    .unwrap();
+    let wait = Duration::from_millis(300);
+    let begin = Instant::now();
+    let refused =
+      file_within(&source, begin + wait, || false).unwrap_err();
+    assert!(begin.elapsed() >= wait, "{:?}", begin.elapsed());
+    assert_eq!(refused, "the mounts of this Periphery did not start");
+
+    // The mounts start at the tenth look, while the request waits:
+    // the request goes on from that time.
+    let looks = AtomicUsize::new(0);
+    let begin = Instant::now();
+    let refused =
+      file_within(&source, begin + Duration::from_secs(30), || {
+        looks.fetch_add(1, Ordering::SeqCst) + 1 >= 10
+      })
+      .unwrap_err();
+    assert_eq!(looks.load(Ordering::SeqCst), 10);
+    assert!(
+      begin.elapsed() >= Duration::from_millis(90),
+      "{:?}",
+      begin.elapsed()
+    );
+    assert_eq!(refused, "the mounts of this Periphery did not start");
+  }
+
+  /// The label `cicada.secret` gives the secret with that exact name.
+  /// The directory of the environments has a file for each secret
+  /// (refer to `exact_dir_files_write_each_secret` in
+  /// [crate::environment]). A name that folds onto the name of a
+  /// different secret does not get the file of that secret. A name
+  /// with no secret gets the cause, also when the name of a
+  /// different secret folds onto it.
+  #[test]
+  fn a_secret_of_an_environment_is_its_exact_secret() {
+    let root = crate::tests::util::temp_root("swarm-exact");
+    let mountpoint = root.join("mount");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    // The files of the directory for the secrets `app/db` and
+    // `app_db`.
+    let write = |name: &str, value: &str| {
+      let file = crate::environment::exact_file_name(name);
+      std::fs::write(mountpoint.join(file), value).unwrap()
+    };
+    write("app/db", "vault path");
+    write("app_db", "test key");
+    let value = |name: &str| {
+      let source = source(&[
+        ("cicada.environment", "app/prod"),
+        ("cicada.secret", name),
+      ])
+      .unwrap();
+      read_value(&source, &mountpoint, &root)
+        .map(|data| String::from_utf8(data.to_vec()).unwrap())
+    };
+    assert_eq!(value("app/db").unwrap(), "vault path");
+    assert_eq!(value("app_db").unwrap(), "test key");
+    // `app_db` is not a secret of the environments any more.
+    std::fs::remove_file(mountpoint.join("app_db")).unwrap();
+    assert_eq!(value("app/db").unwrap(), "vault path");
+    assert_eq!(
+      value("app_db").unwrap_err(),
+      "the environments app/prod have no secret \"app_db\" | add the secret in Cicada, or correct the label cicada.secret"
+    );
+    // The mount of the secrets of the environments writes these file
+    // names. The `.env` file of the environments is a usual mount.
+    let exact_names = |labels: &[(&str, &str)]| match source(labels)
+      .unwrap()
+      .plan()
+      .unwrap()
+      .options
+    {
+      Options::Environment(options) => options.exact_names,
+      Options::Filesystem(_) => panic!("an environment mount"),
+    };
+    assert!(exact_names(&[
+      ("cicada.environment", "app/prod"),
+      ("cicada.secret", "app/db"),
+    ]));
+    assert!(!exact_names(&[("cicada.environment", "app/prod")]));
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   /// Periphery gets only the events of the secrets from the engine,

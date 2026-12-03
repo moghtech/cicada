@@ -12,10 +12,12 @@
 //! many secrets that change together restarts one time. If requests
 //! continue to come, the restart runs [`MAX_WAIT_FACTOR`] waits after
 //! the first request at the latest. A restart that stops with an
-//! error runs again, [DEFAULT_RETRIES] times at most. A newer request
-//! for the workload stops these new runs. Periphery reports each run
-//! to Core as a hook run. When the shutdown starts, the restarts in
-//! the queue run immediately.
+//! error runs again, [DEFAULT_RETRIES] times at most, after the waits
+//! of the change hooks ([backoff]). A newer request for the workload
+//! stops these new runs. Each run is an [Attempt] of the change
+//! hooks: run, judged and reported to Core as a hook run the same
+//! way. When the shutdown starts, the restarts in the queue run
+//! immediately.
 //!
 //! The label or the annotation can give three options after `true`
 //! ([Tuning]). They have the names that the change hooks use:
@@ -34,25 +36,17 @@ use std::{
   time::Duration,
 };
 
-use anyhow::anyhow;
-use cicada_client::{
-  api::write::ReportHookRun,
-  entities::hook_run::HookTrigger as ReportedTrigger,
-};
 use tokio::{sync::Notify, task::JoinSet, time::Instant};
 
 use crate::{
   hooks::{
-    DEFAULT_RETRIES, HookChange, HookTrigger, MAX_DEBOUNCE,
-    MAX_WAIT_FACTOR, MountRef, RolloutAction, RunOutput,
-    ServiceAction, parse_hook_duration,
+    Attempt, DEFAULT_RETRIES, HookChange, HookTrigger, MAX_DEBOUNCE,
+    MAX_WAIT_FACTOR, MountRef, ReportFn, RolloutAction, RunOutput,
+    ServiceAction, backoff, parse_hook_duration,
   },
   kubernetes::WorkloadKind,
-  options::reads_as_key,
+  spec::reads_as_key,
 };
-
-/// The longest wait before a restart runs again.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// The options that the value of a restart label or annotation can
 /// give after `true`.
@@ -144,7 +138,7 @@ impl Tuning {
       let incorrect = |hint: String| Problem {
         what: format!(
           "the option '{name}' with the value \"{}\"",
-          crate::options::shown(value)
+          crate::spec::shown(value)
         ),
         hint,
       };
@@ -230,6 +224,32 @@ pub enum Workload {
   /// A Kubernetes Deployment, StatefulSet or DaemonSet (refer to
   /// [RolloutAction]).
   Rollout(RolloutAction),
+  /// A workload of the tests, whose restart a test gives.
+  #[cfg(test)]
+  Test(TestWorkload),
+}
+
+/// A workload of the tests: its key in the queue, and what each run
+/// of its restart does. The two real ones need a container engine or
+/// a cluster.
+#[cfg(test)]
+#[derive(Clone)]
+pub struct TestWorkload {
+  key: String,
+  restart: std::sync::Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<
+        'static,
+        anyhow::Result<()>,
+      > + Send
+      + Sync,
+  >,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TestWorkload {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.key)
+  }
 }
 
 impl Workload {
@@ -264,6 +284,8 @@ impl Workload {
     match self {
       Workload::Service(action) => action.timeout,
       Workload::Rollout(action) => action.timeout,
+      #[cfg(test)]
+      Workload::Test(_) => Duration::from_secs(10),
     }
   }
 
@@ -278,6 +300,8 @@ impl Workload {
         action.namespace.as_deref().unwrap_or_default(),
         action.name
       ),
+      #[cfg(test)]
+      Workload::Test(test) => test.key.clone(),
     }
   }
 
@@ -285,6 +309,8 @@ impl Workload {
     match self {
       Workload::Service(action) => action.describe(),
       Workload::Rollout(action) => action.describe(),
+      #[cfg(test)]
+      Workload::Test(test) => format!("test restart {}", test.key),
     }
   }
 
@@ -308,6 +334,8 @@ impl Workload {
       Workload::Rollout(action) => {
         action.timeout.saturating_add(SLACK)
       }
+      #[cfg(test)]
+      Workload::Test(_) => Duration::from_secs(30),
     }
   }
 
@@ -319,6 +347,8 @@ impl Workload {
     match self {
       Workload::Service(action) => action.run(change, output).await,
       Workload::Rollout(action) => action.run(change, output).await,
+      #[cfg(test)]
+      Workload::Test(test) => (test.restart)().await,
     }
   }
 }
@@ -498,13 +528,15 @@ pub fn request(
 }
 
 /// Runs the restarts of the queue until the shutdown starts. Each
-/// restart runs in a task of its own.
+/// restart runs in a task of its own, and reports its runs as the
+/// change hooks report theirs ([crate::hooks::reporter]).
 pub async fn worker() {
+  let report = crate::hooks::reporter();
   let mut runs = JoinSet::new();
   loop {
     let (due, next) = queue().take_due(Instant::now());
     for (pending, number) in due {
-      runs.spawn(run(pending, number));
+      runs.spawn(run(pending, number, report.clone()));
     }
     tokio::select! {
       _ = WAKE.notified() => {}
@@ -519,16 +551,9 @@ pub async fn worker() {
   // time. The caller gives them a time limit.
   let waiting = queue().take_all();
   for (pending, number) in waiting {
-    runs.spawn(run(pending, number));
+    runs.spawn(run(pending, number, report.clone()));
   }
   while runs.join_next().await.is_some() {}
-}
-
-/// The wait before the run that follows the run `attempt`, which
-/// stopped with an error.
-fn retry_delay(attempt: u32) -> Duration {
-  Duration::from_secs(1u64 << attempt.saturating_sub(1).min(16))
-    .min(MAX_RETRY_DELAY)
 }
 
 /// Records the end of a run when the run stops ([Queue::ended]).
@@ -543,10 +568,12 @@ impl Drop for Ended {
   }
 }
 
-/// Runs one restart, and runs it again after an error. `number` is
-/// the number of the run ([`Queue::take_due`]). A newer request for
-/// the same workload stops the new runs ([`Queue::superseded`]).
-async fn run(pending: Pending, number: u64) {
+/// Runs one restart, and runs it again after an error, after the
+/// waits of the change hooks ([backoff]). `number` is the number of
+/// the run ([`Queue::take_due`]). A newer request for the same
+/// workload stops the new runs ([`Queue::superseded`]). Each run is
+/// an [Attempt], reported through `report`.
+async fn run(pending: Pending, number: u64, report: ReportFn) {
   let Pending {
     workload,
     retries,
@@ -570,35 +597,23 @@ async fn run(pending: Pending, number: u64) {
     info!(
       "[DECLARED] Running '{action}' for {hook} (attempt {attempt})"
     );
-    let output = RunOutput::new();
-    let started = Instant::now();
-    let bound = workload.timeout_bound();
-    let failed = match tokio::time::timeout(
-      bound,
-      workload.run(&change, &output),
-    )
-    .await
-    {
-      Ok(Ok(())) => None,
-      Ok(Err(e)) => Some(format!("{e:#}")),
-      Err(_) => {
-        Some(format!("{}", anyhow!("timed out after {bound:?}")))
-      }
-    };
-    report(
-      &hook,
-      &action,
+    let current = Attempt::start(attempt, max_attempts);
+    let failed = current
+      .finish(
+        workload.run(&change, &current.output),
+        Some(workload.timeout_bound()),
+      )
+      .await;
+    report(current.report(
+      hook.clone(),
+      action.clone(),
       &change,
-      attempt,
-      max_attempts,
-      started,
-      &failed,
-      &output,
-    );
+      failed.clone(),
+    ));
     let Some(e) = failed else {
       info!(
         "[DECLARED] '{action}' done in {:.1?}",
-        started.elapsed()
+        current.elapsed()
       );
       return;
     };
@@ -614,7 +629,7 @@ async fn run(pending: Pending, number: u64) {
       );
       return;
     }
-    let delay = retry_delay(attempt);
+    let delay = backoff(attempt);
     warn!(
       "[DECLARED] '{action}' failed, retrying in {}s (attempt {} of {max_attempts}) | {e}",
       delay.as_secs(),
@@ -630,42 +645,6 @@ async fn run(pending: Pending, number: u64) {
       return;
     }
   }
-}
-
-/// Reports one run to Core, as the change hooks report their runs.
-#[allow(clippy::too_many_arguments)]
-fn report(
-  hook: &str,
-  action: &str,
-  change: &HookChange,
-  attempt: u32,
-  max_attempts: u32,
-  started: Instant,
-  failed: &Option<String>,
-  output: &RunOutput,
-) {
-  crate::hooks::report(ReportHookRun {
-    hook: hook.to_string(),
-    action: action.to_string(),
-    trigger: ReportedTrigger::Sync,
-    mounts: change
-      .mounts
-      .iter()
-      .map(|mount| mount.name.clone())
-      .collect(),
-    mountpoints: change
-      .mounts
-      .iter()
-      .map(|mount| mount.mountpoint.to_string_lossy().into_owned())
-      .collect(),
-    environments: change.environment_list(),
-    attempt,
-    max_attempts,
-    duration_ms: started.elapsed().as_millis().min(u64::MAX as u128)
-      as u64,
-    error: failed.clone(),
-    output: output.text(),
-  });
 }
 
 #[cfg(test)]
@@ -1102,12 +1081,137 @@ mod tests {
     );
   }
 
-  /// The wait before a new run increases, to a maximum.
-  #[test]
-  fn the_wait_before_a_new_run_increases() {
-    assert_eq!(retry_delay(1), Duration::from_secs(1));
-    assert_eq!(retry_delay(2), Duration::from_secs(2));
-    assert_eq!(retry_delay(3), Duration::from_secs(4));
-    assert_eq!(retry_delay(40), MAX_RETRY_DELAY);
+  /// The restart of a test workload under `key` with `retries`,
+  /// whose runs are `restart`, as a run that the queue of the
+  /// process started: [run] asks that queue between its attempts
+  /// whether a newer request came. Each test gives its own key.
+  fn started(
+    key: &str,
+    retries: u32,
+    restart: impl Fn() -> futures_util::future::BoxFuture<
+      'static,
+      anyhow::Result<()>,
+    > + Send
+    + Sync
+    + 'static,
+  ) -> (Pending, u64) {
+    let workload = Workload::Test(TestWorkload {
+      key: key.to_string(),
+      restart: std::sync::Arc::new(restart),
+    });
+    let mut queue = queue();
+    queue.add(
+      workload,
+      limits(Duration::ZERO, retries, 10),
+      "Secret apps/web",
+      &mount("web"),
+      Instant::now(),
+    );
+    queue.start(key).expect("the restart was just requested")
+  }
+
+  /// A reporter keeping every report, in order.
+  fn recorded() -> (
+    ReportFn,
+    std::sync::Arc<
+      Mutex<Vec<cicada_client::api::write::ReportHookRun>>,
+    >,
+  ) {
+    let reports = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    (
+      std::sync::Arc::new(move |report| {
+        sink.lock().unwrap().push(report)
+      }),
+      reports,
+    )
+  }
+
+  /// A restart that fails runs again after the waits of the change
+  /// hooks, to their maximum of 60 seconds, and reports each attempt
+  /// as a hook run reports it. The restarts used to wait 30 seconds
+  /// at most, while the docs give `retries=` of a label or an
+  /// annotation the meaning of the change hooks' `retries=`.
+  #[tokio::test(start_paused = true)]
+  async fn a_failed_restart_waits_as_a_change_hook_does() {
+    use futures_util::FutureExt as _;
+    let (pending, number) = started("test restart-waits", 7, || {
+      async { Err(anyhow::anyhow!("boom")) }.boxed()
+    });
+    let (report, reports) = recorded();
+    let logged = crate::tests::util::Logged::start();
+    run(pending, number, report).await;
+    let waits = logged
+      .lines(tracing::Level::WARN)
+      .iter()
+      .filter_map(|line| {
+        let (_, after) = line.split_once("retrying in ")?;
+        Some(after.split_once('s')?.0.to_string())
+      })
+      .collect::<Vec<_>>();
+    drop(logged);
+    assert_eq!(waits, ["1", "2", "4", "8", "16", "32", "60"]);
+    assert_eq!(
+      (1..8).map(crate::hooks::backoff).collect::<Vec<_>>(),
+      waits
+        .iter()
+        .map(|secs| Duration::from_secs(secs.parse().unwrap()))
+        .collect::<Vec<_>>()
+    );
+
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 8);
+    for (index, report) in reports.iter().enumerate() {
+      assert_eq!(report.hook, "restart for Secret apps/web");
+      assert_eq!(report.action, "test restart test restart-waits");
+      assert_eq!(
+        report.trigger,
+        cicada_client::entities::hook_run::HookTrigger::Sync
+      );
+      assert_eq!(report.mounts, ["web"]);
+      assert_eq!(report.mountpoints, ["apps/web"]);
+      assert_eq!(report.environments, ["web"]);
+      assert_eq!(
+        (report.attempt, report.max_attempts),
+        (index as u32 + 1, 8)
+      );
+      assert_eq!(report.error.as_deref(), Some("boom"));
+    }
+  }
+
+  /// A restart whose action panics is a failed attempt, reported and
+  /// run again, as the attempt of a change hook is. The panic used
+  /// to end the run with no report and no retry.
+  #[tokio::test(start_paused = true)]
+  async fn a_restart_that_panics_is_a_failed_attempt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::FutureExt as _;
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let (pending, number) =
+      started("test restart-panics", 3, move || {
+        let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+          if first {
+            panic!("the test restart panics");
+          }
+          Ok(())
+        }
+        .boxed()
+      });
+    let (report, reports) = recorded();
+    run(pending, number, report).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(
+      reports[0].error.as_deref(),
+      Some("the action panicked")
+    );
+    assert_eq!(
+      (reports[1].attempt, reports[1].error.clone()),
+      (2, None)
+    );
   }
 }
