@@ -73,7 +73,9 @@ func (r *recoveryKeyResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"plain text in the state file): whoever reads the state before the key is used can take the device " +
 			"over, so protect the state and set `expires`.\n\n" +
 			"Creating one needs `device:credential` on the device, whose groups must grant nothing the " +
-			"provider's key lacks, and `device:read` reads it back. If a `cicada_trusted_issuer` names the " +
+			"provider's key lacks, and destroying it `device:credential` on the device (`403` otherwise, and " +
+			"the key stays). Every refresh lists the device's recovery keys, which needs `device:read` on the " +
+			"device: without it the refresh, and so the plan, fails with a `403`. If a `cicada_trusted_issuer` names the " +
 			"device as `review_device`, it needs an admin key. A workload identity cannot create one (`403`): " +
 			"it creates the device, and a user who may create credentials its recovery key.",
 		Attributes: map[string]schema.Attribute{

@@ -26,6 +26,9 @@ type recoveryKeyCore struct {
 	gone bool
 	// refused answers the listing with a 403 (no `device:read`).
 	refused bool
+	// outside answers the delete with a 403: the key's device is
+	// outside the groups the provider's `device:credential` reaches.
+	outside bool
 	// created are the params of the last CreateRecoveryKey.
 	created map[string]any
 }
@@ -64,6 +67,9 @@ func (c *recoveryKeyCore) handlers() map[string]fakeHandler {
 			return http.StatusOK, c.keys
 		},
 		"/write/DeleteRecoveryKey": func(params map[string]any) (int, any) {
+			if c.outside {
+				return http.StatusForbidden, map[string]any{"error": "Permission denied: outside your managed groups"}
+			}
 			for i, key := range c.keys {
 				if key.Id == params["id"] {
 					c.keys = append(c.keys[:i], c.keys[i+1:]...)
@@ -235,12 +241,21 @@ func TestRecoveryKeyImport(t *testing.T) {
 
 // TestRecoveryKeyDelete checks the destroy deletes the key by its id,
 // one already gone (used up and removed, or deleted with its device)
-// being no error.
+// being no error. A delete Core refuses (the key's device outside the
+// provider's `device:credential` groups) fails the destroy: the key
+// still recovers its device, so it must not leave the state as gone.
 func TestRecoveryKeyDelete(t *testing.T) {
 	core := &recoveryKeyCore{keys: []client.RecoveryKey{{Id: "reckey_1", Device: "dev_1", CreatedAt: testTime, UpdatedAt: testTime}}}
 	fake, c := newFakeCore(t, core.handlers())
 	r := &recoveryKeyResource{baseResource{client: c}}
 	state := stateOf(t, resourceSchemaOf(t, r), recoveryKeyModel{Id: types.StringValue("reckey_1"), Device: types.StringValue("dev_1")})
+	core.outside = true
+	refused := resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &refused)
+	if !errorsContain(refused.Diagnostics, "outside your managed groups") || len(core.keys) != 1 {
+		t.Errorf("refused delete: %v, left %v", refused.Diagnostics, core.keys)
+	}
+	core.outside = false
 	for _, step := range []string{"delete", "already gone"} {
 		res := resource.DeleteResponse{State: state}
 		r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
