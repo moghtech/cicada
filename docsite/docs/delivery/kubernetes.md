@@ -276,7 +276,7 @@ metadata:
   namespace: apps
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: Role # or ClusterRole for 'namespace: *'
 metadata:
   name: cicada-periphery
   namespace: apps
@@ -300,7 +300,7 @@ rules:
     verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
+kind: RoleBinding # or ClusterRoleBinding for 'namespace: *'
 metadata:
   name: cicada-periphery
   namespace: apps
@@ -309,13 +309,22 @@ subjects:
     name: cicada-periphery
     namespace: apps
 roleRef:
-  kind: Role
+  kind: Role # or ClusterRole for 'namespace: *'
   name: cicada-periphery
   apiGroup: rbac.authorization.k8s.io
 ```
 
 - The rules for the pods and the events are optional. They let Periphery start a pod that waited for a new object immediately. If the pod uses the object as environment variables, Periphery changes an annotation of the pod, and the kubelet starts the pod. If the pod uses the object as a volume, Periphery deletes the pod, and its workload makes a new pod to replace it. Periphery deletes a pod only if its events show that the kubelet could not mount the object. Without the optional rules, the pod waits until the kubelet tries to start it again, which may take some time, as the kubelet tries only at polling intervals.
-- The rule for the CronJobs and the Jobs is also optional. Without it, Periphery does not read the annotations of [CronJobs and Jobs](#cronjobs-and-jobs).
+- The rule for the CronJobs and the Jobs is also optional. Without it, Periphery does not read the annotations of [CronJobs and Jobs](#cronjobs-and-jobs). If you remove the rule, Periphery deletes the objects that only CronJobs and Jobs declare.
+
+#### More than one namespace
+
+`CICADA_KUBERNETES_DISCOVER` can give a list of namespaces (`apps,web`), or `*` for all namespaces.
+
+- For a list, make the Role and the RoleBinding in each namespace of the list. The subject of each RoleBinding is the service account in the namespace of Periphery.
+- For `*`, use the example above with `ClusterRole` in place of `Role` (also in `roleRef`) and `ClusterRoleBinding` in place of `RoleBinding`. Remove the `namespace` from the `metadata` of these two. Periphery may then call the Kubernetes APIs for `get`, `create`, `patch`, and `delete` for the Secrets and ConfigMaps of each namespace. It can also `patch` each Deployment, StatefulSet, and DaemonSet of the cluster.
+
+Periphery is ready only after it read the first list of the Deployments, the StatefulSets, and the DaemonSets of each namespace. If the Role cannot list one of them, Periphery stays does not become ready. The log and the refused marker (`/run/cperiphery/refused`) give the cause. Periphery retries until the Role is corrected.
 
 ### 2. Create the onboarding key and grants
 
@@ -468,6 +477,7 @@ The application specifies these metadata annotations, which are created and fill
 
 - The device shows on Cicada's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
 - A pod starts only after Periphery creates its required object (Secret or ConfigMap). If Cicada rejects a source, Periphery deletes the object. The events of that pod show the name of the object, and `kubectl -n apps logs deploy/cicada-periphery` shows the cause.
+- Periphery deletes objects when they no longer tied to any workload annotation. This occurs when you remove the annotation, when the spec names a different object, or when Periphery cannot read the spec any more. Kubernetes will delete the objects if the workload itself is deleted.
 - If workloads shouldn't read the same data, use different namespaces with one Periphery for each. A workload can read all that its namespace's Periphery device has permission to read in Cicada.
 
 #### CronJobs and Jobs
@@ -526,6 +536,8 @@ spec:
 #### Mounts in the configuration of Periphery
 
 Periphery can also declare [mounts](./mounts.md#kubernetes-secret-mounts) for the Secrets / ConfigMaps in its configuration with `kind=kubernetes`: `CICADA_ENVIRONMENTS: "app/prod|kind=kubernetes|secret=app"` and `CICADA_FILESYSTEMS: "app-config|kind=kubernetes|configmap=app-config|env=app/prod"`. A hook restarts the workloads: `CICADA_HOOKS: "app/prod,app-config|rollout=deployment/app"`. Periphery reads the annotations of Deployments, StatefulSets, DaemonSets, CronJobs, and Jobs only. Use this procedure for an object that these workloads do not declare, for example the TLS Secret of an Ingress.
+
+With `CICADA_KUBERNETES_DISCOVER`, Periphery continues to keep the Secrets and ConfigMaps that the workloads declare, even if it cannot set up any of the mounts in its configuration. Without it, Periphery stops when none of these mounts is in operation. If a mount fails, the ready marker is not written, so the readiness probe shows the pod as not ready. The log and the refused marker give the cause.
 
 See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernetes mounts](./mounts.md#kubernetes-mounts), and the [`rollout=` hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) for more information.
 

@@ -157,10 +157,11 @@ CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/
 
 ### Periphery
 
-Only unit tests.
+Unit tests. Some tests need privileges, because they mount a tmpfs or make files of a different user. `cargo test` skips these tests. `run test-periphery-privileged` runs them in a user namespace (`unshare`), and as root in a throwaway container (docker).
 
 ```sh
 cargo test -p cicada_periphery
+run test-periphery-privileged
 ```
 
 ### Rust Client
@@ -197,7 +198,7 @@ run test-terraform-provider-local
 
 ### End to end
 
-Tests Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes / Docker Swarm integrations all against live dependencies. The run needs a live Postgres, docker, and an internet connection for the images and charts. The Kubernetes module also requires kubectl and helm, and the Terraform module requires Go. See [`e2e/README.md`](https://github.com/moghtech/cicada/blob/main/e2e/README.md) for more information.
+Tests Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes / Docker Swarm integrations all against live dependencies. The run needs a live Postgres, docker, and an internet connection for the images and charts. The Kubernetes module also requires kubectl and helm, and the Terraform module requires Go and openssl. See [`e2e/README.md`](https://github.com/moghtech/cicada/blob/main/e2e/README.md) for more information.
 
 ```sh
 run test-e2e

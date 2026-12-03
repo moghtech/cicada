@@ -430,7 +430,6 @@ output "recovery_key" {
 - The recovery key is stored in the Terraform state. Until it is used, whoever reads the state can take over the device. [Protect the state](https://developer.hashicorp.com/terraform/language/manage-sensitive-data) and set `expires`.
 - Terraform sends `public_keys` at creation, and again only when the configuration changes it. The new keys then replace the keys of the device.
 - A recovery key changes the keys in Cicada. So does a Periphery that [rotates its key pair](../setup/connect-devices.mdx#key-rotation). Later applies keep those keys, and `current_public_keys` shows them.
-- A device that onboarded with an onboarding key can be [imported](#importing-existing-resources). It needs no `public_keys`.
 
 ### Users
 

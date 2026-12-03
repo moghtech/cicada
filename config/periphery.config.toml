@@ -290,6 +290,9 @@ hooks = []
 ## Access to the engine socket is the same as root access on the host.
 ## A socket proxy can permit only the restarts. A `service=` hook must
 ## get to a Swarm manager. Individual hooks override this with `host=`.
+## A Swarm secret driver (`swarm_secret_driver`) reads the secrets of
+## the swarm and restarts services through it, and does not start with
+## a value that Periphery cannot read.
 ## Also read as `docker_host`.
 ## Docs: https://mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api
 ## Env: CICADA_CONTAINER_HOST (or CICADA_DOCKER_HOST)
@@ -298,8 +301,9 @@ hooks = []
 ## /run/podman/podman.sock, or the rootless Podman socket.
 # container_host = ""
 
-## The Kubernetes API server, for `kind=kubernetes` environment mounts
-## and `rollout=` hooks, as a base url (`https://10.96.0.1:443`).
+## The Kubernetes API server, for `kind=kubernetes` mounts, the objects
+## that workloads declare (`kubernetes_discover`), `rollout=` hooks and
+## token reviews, as a base url (`https://10.96.0.1:443`).
 ## Env: CICADA_KUBERNETES_API
 ## Default: empty, the cluster the pod runs in (KUBERNETES_SERVICE_HOST
 ## and KUBERNETES_SERVICE_PORT)
@@ -349,7 +353,8 @@ hooks = []
 ## `cicada.secret`, or `cicada.filesystem` and `cicada.file`. No mount
 ## spec is necessary in this configuration. With the label
 ## `cicada.restart: "true"`, Periphery restarts the services that use
-## the secret when its value changes.
+## the secret when its value changes, and when a deploy gives it labels
+## with a new source (after the first sync of that source).
 ## Operate Periphery on each manager node. Each Periphery on a node must
 ## have a different name.
 ## The name has ASCII letters, digits, `-`, `_` and `.`. It starts with a
@@ -395,9 +400,16 @@ default_sync_interval = "300s"
 ## makes that mount refuse to start, naming it: remove it or chown it.
 ## So peripheries sharing a root run as the same user (or root) when
 ## their targets share directories. An absolute `local=` elsewhere is
-## the operator's path, resolved normally (its last component
-## following a symlink): it must sit in a directory only root or the
-## periphery user can change.
+## the operator's path, resolved normally: a symlink on the way is
+## followed, and so is one at a directory target. A file target (an
+## env file, a single file of a filesystem) must be a regular file or
+## not there yet: a symlink, a special file or a directory there
+## stops the mount, as periphery removes nothing outside the root. It
+## must sit in directories only root or the periphery user can
+## change. The start warns for a directory on the way that another
+## user can change (`/dev/shm` and `/tmp` too): that user can make the
+## target first. Periphery writes nothing into a file of another user
+## at a target, it replaces such a file.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
 ## Default: `/run/cicada`
 default_mount_root = "/run/cicada"
@@ -493,8 +505,9 @@ default_mount_root = "/run/cicada"
 ## default) truncate their contents, so the secrets are gone from the
 ## tmpfs / environment mounts afterwards. Meant for apps which read their
 ## config once on startup and never again: give them time to start,
-## after which nothing needs to stay on disk. The timer never starts
-## while a mount is still failing its first sync.
+## after which nothing needs to stay on disk. If a mount does not get
+## ready, the time counts from the first mount that is, so the secrets
+## of the other mounts do not stay on the host.
 ## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
 ## Env: CICADA_AUTO_SHUTDOWN
 ## Default: empty (disabled)
@@ -504,7 +517,9 @@ default_mount_root = "/run/cicada"
 ## and serving its requests, instead of exiting with nothing to do.
 ## Meant for a single purpose Periphery, such as the dedicated token
 ## reviewer a TokenReview trusted issuer names with its device. A
-## configured mount that fails still exits as usual.
+## configured mount that fails still exits as usual (but not with
+## kubernetes_discover or swarm_secret_driver, which keep their
+## declared mounts).
 ## Env: CICADA_RUN_WITHOUT_MOUNTS
 ## Default: false
 # run_without_mounts = true

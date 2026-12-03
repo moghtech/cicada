@@ -46,9 +46,9 @@ fn shutdown_budget_follows_the_request_timeout() {
   assert_eq!(budget(u64::MAX), Duration::MAX);
 }
 
-/// The auto shutdown timer only starts once every mount reported
-/// ready, so a slow first sync never eats the window the
-/// consuming app gets. READY is process global (one marker per
+/// The auto shutdown timer only starts once a mount reported ready,
+/// so a slow start never eats the window the consuming app gets.
+/// READY is process global (one marker per
 /// periphery), so this is one test.
 #[tokio::test]
 async fn auto_shutdown_waits_for_readiness() {
@@ -65,21 +65,18 @@ async fn auto_shutdown_waits_for_readiness() {
   // Enabled, but no mount has reported ready yet.
   assert!(pending(Some(Duration::ZERO)).await);
 
-  // One mount, reporting ready: wait_settled resolves (whether or
-  // not the marker file itself could be written).
+  // One mount, reporting ready: both waits resolve (whether or not
+  // the marker file itself could be written).
   ready::init(1);
   let token = ready::Token::new("test mount".to_string());
   assert!(pending(Some(Duration::ZERO)).await);
   token.ready();
-  assert_eq!(
-    tokio::time::timeout(
-      Duration::from_millis(100),
-      ready::wait_settled(),
-    )
-    .await
-    .expect("wait_settled should resolve once every mount is ready"),
-    ready::Settled::Ready
-  );
+  tokio::time::timeout(Duration::from_millis(100), async {
+    ready::wait_first_ready().await;
+    ready::wait_all_ready().await;
+  })
+  .await
+  .expect("the waits should resolve once every mount is ready");
 
   // And the delay is counted from there.
   let start = std::time::Instant::now();
@@ -92,53 +89,44 @@ async fn auto_shutdown_waits_for_readiness() {
   assert!(start.elapsed() >= Duration::from_millis(50));
 }
 
-/// The auto shutdown timer also starts when the refused marker gets
-/// a cause that only a restart clears (refer to
-/// [ready::wait_settled]): the secrets of the mounts that synced do
-/// not stay on the host. The delay counts from there, and the line
-/// of the shutdown tells from when.
-#[tokio::test]
-async fn auto_shutdown_also_counts_from_a_refusal_for_good() {
-  use std::future::{pending, ready as settled};
-  // The delay starts only after the wait.
-  assert!(
-    tokio::time::timeout(
-      Duration::from_millis(100),
-      auto_shutdown_once_settled(Some(Duration::ZERO), pending()),
-    )
-    .await
-    .is_err()
-  );
-  // Disabled: never, also after a refusal.
-  assert!(
-    tokio::time::timeout(
-      Duration::from_millis(100),
-      auto_shutdown_once_settled(
-        None,
-        settled(ready::Settled::RefusedForGood)
-      ),
-    )
-    .await
-    .is_err()
-  );
-  for (reason, since) in [
-    (
-      ready::Settled::RefusedForGood,
-      "since a mount or a hook could not be set up",
-    ),
-    (ready::Settled::Ready, "since all mounts became ready"),
-  ] {
-    let start = std::time::Instant::now();
-    let told = tokio::time::timeout(
-      Duration::from_secs(5),
-      auto_shutdown_once_settled(
-        Some(Duration::from_millis(50)),
-        settled(reason),
-      ),
-    )
-    .await
-    .expect("auto shutdown should fire after the delay");
-    assert!(start.elapsed() >= Duration::from_millis(50));
-    assert_eq!(told, since);
-  }
+/// The auto shutdown delay counts from the first mount that is ready:
+/// its secrets do not stay on the host for a mount that does not get
+/// ready. It starts again when every mount is ready, so the app gets
+/// all of it. The line of the shutdown tells from when it counted.
+#[tokio::test(start_paused = true)]
+async fn auto_shutdown_counts_from_the_first_ready_mount() {
+  use std::future::pending;
+  const DELAY: Duration = Duration::from_secs(30);
+  let at = |secs| tokio::time::sleep(Duration::from_secs(secs));
+  // When it fires, and since when the delay counted.
+  let fired = async |timer: &mut (
+                            dyn Future<Output = &'static str> + Unpin
+                          )| {
+    let start = tokio::time::Instant::now();
+    let since =
+      tokio::time::timeout(DELAY * 100, timer).await.ok()?;
+    Some((start.elapsed().as_secs(), since))
+  };
+  let first = "since the first mount became ready, and Periphery did not become healthy";
+  let all = "since all mounts became ready";
+
+  // No mount is ready: nothing to clear.
+  let mut timer =
+    Box::pin(auto_shutdown_timer(Some(DELAY), pending(), pending()));
+  assert_eq!(fired(&mut timer).await, None);
+  // Disabled.
+  let mut timer = Box::pin(auto_shutdown_timer(None, at(1), at(2)));
+  assert_eq!(fired(&mut timer).await, None);
+  // One of the mounts never gets ready.
+  let mut timer =
+    Box::pin(auto_shutdown_timer(Some(DELAY), at(5), pending()));
+  assert_eq!(fired(&mut timer).await, Some((35, first)));
+  // The last mount gets ready within the delay: all of it again.
+  let mut timer =
+    Box::pin(auto_shutdown_timer(Some(DELAY), at(5), at(25)));
+  assert_eq!(fired(&mut timer).await, Some((55, all)));
+  // Also at its end.
+  let mut timer =
+    Box::pin(auto_shutdown_timer(Some(DELAY), at(5), at(35)));
+  assert_eq!(fired(&mut timer).await, Some((65, all)));
 }

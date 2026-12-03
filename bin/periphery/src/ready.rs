@@ -106,14 +106,11 @@ struct Readiness {
   pending: Mutex<usize>,
   /// Set once every mount first reported ready, and never reset:
   /// a mount giving up later still leaves the contents which were
-  /// served (see [wait_settled]).
+  /// served (see [wait_all_ready]).
   is_ready: AtomicBool,
-  /// Set when the refused marker gets a cause that only a restart of
-  /// Periphery clears: a spec that it cannot read, or a mount given
-  /// up ([Readiness::spec_refused], [Readiness::given_up]). Never
-  /// reset. The `auto_shutdown` timer also starts from here
-  /// ([wait_settled]).
-  refused_for_good: AtomicBool,
+  /// Set once the first mount reported ready, and never reset: from
+  /// there, this host has contents of a mount ([wait_first_ready]).
+  has_contents: AtomicBool,
   notify: Notify,
   /// Tells if the shutdown of the process started.
   shutting_down: fn() -> bool,
@@ -132,7 +129,7 @@ impl Readiness {
       follows_mounts,
       pending: Mutex::new(usize::MAX),
       is_ready: AtomicBool::new(false),
-      refused_for_good: AtomicBool::new(false),
+      has_contents: AtomicBool::new(false),
       notify: Notify::new(),
       shutting_down,
     }
@@ -175,6 +172,8 @@ impl Readiness {
   /// writes the ready marker when the marker waits for no more
   /// mounts.
   fn synced(&self, token: &Token) {
+    self.has_contents.store(true, Ordering::SeqCst);
+    self.notify.notify_waiters();
     let mut pending = self.pending();
     *pending = pending.saturating_sub(1);
     if *pending == 0 {
@@ -197,14 +196,6 @@ impl Readiness {
       clear_marker_at("ready", &self.ready);
     }
     self.refused.refused(what, why, self.shutting_down);
-    self.refuse_for_good();
-  }
-
-  /// Records that the refused marker has a cause that only a restart
-  /// of Periphery clears, and wakes [Readiness::wait_settled].
-  fn refuse_for_good(&self) {
-    self.refused_for_good.store(true, Ordering::SeqCst);
-    self.notify.notify_waiters();
   }
 
   /// Refer to [mount_given_up].
@@ -218,7 +209,6 @@ impl Readiness {
   fn spec_refused(&self, what: &str, why: &str) {
     if self.follows_mounts {
       self.refused.refused(what, why, self.shutting_down);
-      self.refuse_for_good();
     }
   }
 
@@ -252,17 +242,14 @@ impl Readiness {
     self.refused.clear();
   }
 
-  /// Refer to [wait_settled].
-  async fn wait_settled(&self) -> Settled {
+  /// Resolves once `flag` (one of this [Readiness]) is set.
+  async fn wait_set(&self, flag: &AtomicBool) {
     loop {
       // Register before checking, so a change between the check and
       // the await is never missed.
       let notified = self.notify.notified();
-      if self.is_ready.load(Ordering::SeqCst) {
-        return Settled::Ready;
-      }
-      if self.refused_for_good.load(Ordering::SeqCst) {
-        return Settled::RefusedForGood;
+      if flag.load(Ordering::SeqCst) {
+        return;
       }
       notified.await;
     }
@@ -503,31 +490,18 @@ fn write_marker_unless(
   true
 }
 
-/// Why [wait_settled] resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settled {
-  /// Every configured mount reported ready for the first time: the
-  /// point the ready marker is written, whether or not the marker
-  /// file itself could be written.
-  Ready,
-  /// The refused marker has a cause that only a restart of
-  /// Periphery clears: a spec that it cannot read ([spec_refused]),
-  /// or a mount given up ([given_up], [mount_given_up]). The ready
-  /// marker does not come in this run.
-  RefusedForGood,
+/// Resolves once the first configured mount reported ready: from
+/// there, its secrets are on this host, whatever the other mounts do.
+/// Drives the `auto_shutdown` timer, with [wait_all_ready].
+pub async fn wait_first_ready() {
+  READINESS.wait_set(&READINESS.has_contents).await
 }
 
-/// Resolves once every configured mount has reported ready
-/// ([Settled::Ready]), or once the refused marker has a cause that
-/// only a restart of Periphery clears ([Settled::RefusedForGood]).
-/// Drives the
-/// `auto_shutdown` timer: the mounts that synced keep their secrets
-/// on the host until the shutdown, also when a different mount or a
-/// hook cannot be set up. A cause that waiting can clear (a refusal
-/// of Core, a list of `kubernetes_discover` that the Role does not
-/// permit) does not end the wait.
-pub async fn wait_settled() -> Settled {
-  READINESS.wait_settled().await
+/// Resolves once every configured mount reported ready for the first
+/// time: the point the ready marker is written, whether or not the
+/// marker file itself could be written.
+pub async fn wait_all_ready() {
+  READINESS.wait_set(&READINESS.is_ready).await
 }
 
 /// Creates the marker's parent directories as needed: a configured
@@ -1279,7 +1253,7 @@ mod tests {
   }
 
   /// After the shutdown starts, the count writes no marker, and
-  /// [Readiness::wait_settled] does not complete.
+  /// [wait_all_ready] does not complete.
   #[test]
   fn the_count_writes_no_marker_in_the_shutdown() {
     let dir = crate::tests::util::temp_root("ready-count-shutdown");
@@ -1311,70 +1285,58 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// The wait of the `auto_shutdown` timer ends when every mount is
-  /// ready, and also when the refused marker gets a cause that only a
-  /// restart clears: a spec that Periphery cannot read (a mount spec
-  /// or a hook spec), or a mount given up. The synced secrets of the
-  /// other mounts then do not stay on the host. A cause that waiting
-  /// can clear (a refusal of Core for a mount, a refusal of the
-  /// device, a list of `kubernetes_discover` that the Role does not
-  /// permit) does not end the wait. A Swarm secret driver is ready at
-  /// its start, and a spec changes nothing for it.
+  /// The two waits of the `auto_shutdown` timer. The first ends with
+  /// the first mount that is ready, and the second when every mount
+  /// is. What is refused ends none of them: with no mount ready, this
+  /// host has no secrets to clear. A Swarm secret driver is ready at
+  /// its start.
   #[tokio::test]
-  async fn the_auto_shutdown_wait_ends_at_a_refusal_for_good() {
-    let dir = crate::tests::util::temp_root("ready-settled");
-    let settled = |readiness: &'static Readiness| async move {
-      tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        readiness.wait_settled(),
+  async fn the_auto_shutdown_waits_follow_the_mounts() {
+    let dir = crate::tests::util::temp_root("ready-waits");
+    let waits = |readiness: &'static Readiness| async move {
+      let done = |flag| async move {
+        tokio::time::timeout(
+          std::time::Duration::from_millis(50),
+          readiness.wait_set(flag),
+        )
+        .await
+        .is_ok()
+      };
+      (
+        done(&readiness.has_contents).await,
+        done(&readiness.is_ready).await,
       )
-      .await
-      .ok()
     };
 
     let plain = readiness(&dir.join("plain"), false);
-    plain.init(2);
-    Token::of("environment app", plain).refused("app: not granted");
-    plain.refused.refused(DEVICE, "device: disabled", || false);
-    plain.discover_refused(
-      "kubernetes_discover deployments in apps",
-      "no list of the deployments",
-    );
-    assert_eq!(settled(plain).await, None);
+    plain.init(3);
+    let app = Token::of("environment app", plain);
+    app.refused("app: not granted");
     plain.spec_refused("hook spec 1", "hook spec 1: retries=many");
-    assert_eq!(settled(plain).await, Some(Settled::RefusedForGood));
+    assert_eq!(waits(plain).await, (false, false));
 
-    // A mount that gives up while the wait goes on.
-    let gone = readiness(&dir.join("gone"), false);
-    gone.init(2);
-    Token::of("environment app", gone).ready();
-    let waiting = tokio::spawn(gone.wait_settled());
+    // A mount that gets ready while the wait goes on.
+    let waiting = tokio::spawn(plain.wait_set(&plain.has_contents));
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert!(!waiting.is_finished());
-    gone.mount_given_up("filesystem conf", "conf: gave up");
-    assert_eq!(
-      tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        waiting
-      )
+    Token::of("environment web", plain).ready();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
       .await
       .unwrap()
-      .unwrap(),
-      Settled::RefusedForGood
-    );
+      .unwrap();
+    assert_eq!(waits(plain).await, (true, false));
 
     // Every mount ready.
     let all = readiness(&dir.join("all"), false);
     all.init(1);
     Token::of("environment app", all).ready();
-    assert_eq!(settled(all).await, Some(Settled::Ready));
+    assert_eq!(waits(all).await, (true, true));
 
     // A Swarm secret driver.
     let driver = readiness(&dir.join("driver"), true);
-    driver.spec_refused("environment spec 1", "app: bad kind");
-    assert_eq!(settled(driver).await, None);
+    assert_eq!(waits(driver).await, (false, false));
     driver.init(1);
-    assert_eq!(settled(driver).await, Some(Settled::Ready));
+    assert_eq!(waits(driver).await, (false, true));
 
     std::fs::remove_dir_all(&dir).unwrap();
   }

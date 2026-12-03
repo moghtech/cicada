@@ -40,7 +40,9 @@ services:
       ## `cicada.environment` with `cicada.secret`, or
       ## `cicada.filesystem` with `cicada.file`. With the label
       ## `cicada.restart: "true"`, Periphery restarts the services
-      ## that use the secret when the secret gets a new value.
+      ## that use the secret when the secret gets a new value. A deploy
+      ## that gives the secret labels with a new source is also a new
+      ## value.
       CICADA_SWARM_SECRET_DRIVER: cicada
     deploy:
       ## One task on each manager node. The manager that is the

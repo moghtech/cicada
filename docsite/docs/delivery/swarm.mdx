@@ -161,13 +161,13 @@ secrets:
 docker stack deploy -c app.stack.yaml my-stack
 ```
 
-| Label                | Value                                                                                                                                                                                                                                                                                                                                                                                                        |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cicada.environment` | The environments of the secret: `app/prod`, or `base,app/prod`. Optional [mount options](./mounts.md#environment-spec-parameters): `keys=`, `sync=`, and `transport=`. `keys=` is for the `.env` file, which then has only the secrets that you name: `app/prod\|keys=DB_PASSWORD,DB_USER`. If the environments do not have one of them, the driver gives no value for the secret until the secret is there. |
-| `cicada.secret`      | With `cicada.environment`: the name of one secret. Without this label, the value is the `.env` file of the environments. Do not give this label together with `keys=`.                                                                                                                                                                                                                                       |
-| `cicada.filesystem`  | The filesystem of the secret: `app-config\|env=app/prod`. Optional [mount options](./mounts.md#filesystem-spec-parameters): `remote=`, `env=`, `interpolated=`, `sync=`, and `transport=`.                                                                                                                                                                                                                   |
-| `cicada.file`        | With `cicada.filesystem`: the path of a file in the filesystem.                                                                                                                                                                                                                                                                                                                                              |
-| `cicada.restart`     | `"true"`: Periphery restarts each service that uses the secret when the secret gets a new value. Periphery uses the socket of the container engine, which the stack file gives to it. Optional hook options after `true`: [`debounce=`, `retries=`](./change-hooks.md#common-parameters), and [`timeout=`](./change-hooks.md#service-restart-or-signal-a-swarm-service). Example: `"true\|debounce=30s"`.    |
+| Label                | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cicada.environment` | The environments of the secret: `app/prod`, or `base,app/prod`. Optional [mount options](./mounts.md#environment-spec-parameters): `keys=`, `sync=`, and `transport=`. `keys=` is for the `.env` file, which then has only the secrets that you name: `app/prod\|keys=DB_PASSWORD,DB_USER`. If the environments do not have one of them, the driver gives no value for the secret until the secret is there.                                                         |
+| `cicada.secret`      | With `cicada.environment`: the name of one secret. Without this label, the value is the `.env` file of the environments. Do not give this label together with `keys=`.                                                                                                                                                                                                                                                                                               |
+| `cicada.filesystem`  | The filesystem of the secret: `app-config\|env=app/prod`. Optional [mount options](./mounts.md#filesystem-spec-parameters): `remote=`, `env=`, `interpolated=`, `sync=`, and `transport=`.                                                                                                                                                                                                                                                                           |
+| `cicada.file`        | With `cicada.filesystem`: the path of a file in the filesystem.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `cicada.restart`     | `"true"`: Periphery restarts each service that uses the secret when the secret gets a new value. Periphery also restarts these services when a deploy changes the cicada labels to a new content source, after the first sync of the new source. Optional hook options after `true`: [`debounce=`, `retries=`](./change-hooks.md#common-parameters), and [`timeout=`](./change-hooks.md#service-restart-or-signal-a-swarm-service). Example: `"true\|debounce=30s"`. |
 
 :::warning
 Deploy the stack of the secret driver before the stacks that use it. Swarm makes a secret only if the engine of the manager can find its driver. If Periphery did not start on a manager node, `docker stack deploy` gives the error `plugin "cicada" not found`.
@@ -192,14 +192,15 @@ sequenceDiagram
 #### Additional notes
 
 - If a task does not start, `docker service ps --no-trunc` shows `unable to get secret from secret store` for the task. `docker service logs cicada_cperiphery` shows the cause. This log also has a warning for each secret with labels that are not correct.
+- With the default `order: stop-first`, Swarm stops the previous task before the new task gets its secrets. If the driver fails to give a secret, the service will be down one task. With `order: start-first`, as in the example, the previous task continues to operate.
 - Swarm is responsible for handing the file to the task. Set `uid`, `gid`, and `mode` in the `secrets` entry of the service to make it available to the container user.
-- A task in operation keeps its secrets until it stops, also after you remove the access in Cicada.
+- A task in operation keeps its secrets until it stops. This includes after access is removed in Cicada. A deploy that gives a secret labels with a different source changes the value only for the tasks that start after it.
 
 #### Availability
 
 - Periphery must operate on each manager node. A manager with the availability `drain` gets no task of the stack. On such a manager, start Periphery with [Docker Compose](../setup/connect-devices.mdx#run-periphery-with-docker-compose) or as the [binary](../setup/connect-devices.mdx#run-the-binary-directly), with the same settings given in the stack file. Set the onboarding key in `CICADA_ONBOARDING_KEY`, because this Periphery cannot read the swarm secret.
 - If Cicada Core is not available, Periphery continues to give the contents that it has already synced. But a Periphery task that _starts_ during this time has not synced any files, so new tasks for the applications cannot start. Stagger rollouts of Cicada Core and Periphery to prevent this.
-- If a secret gets a new value while no Periphery operates in the swarm, the services do not restart.
+- If a secret gets a new value while no Periphery operates in the swarm, the services do not restart. The same applies to a deploy that gives a secret labels with a different source.
 
 ## Files on a volume
 
@@ -357,7 +358,11 @@ services:
         constraints: [node.role == manager]
 
 networks:
+  # The requests to the proxy are HTTP without TLS. The network encrypts them between the nodes.
   swarm-proxy:
+    driver: overlay
+    driver_opts:
+      encrypted: "true"
 ```
 
 ```mermaid
@@ -379,6 +384,7 @@ sequenceDiagram
 
 - The service restarts one time for a change, also when Periphery operates on more than one node. Refer to the [`service=` hook](./change-hooks.md#service-restart-or-signal-a-swarm-service) for more information.
 - The service API can make new services. As a result, each client of the proxy has control of the swarm. Connect only Periphery to the network of the proxy.
+- The network of the proxy is encrypted. The nodes must permit IPsec ESP (IP protocol 50) between them.
 - The proxy operates only on a manager that accepts tasks. On a swarm with one node, mount `/var/run/docker.sock` in the Periphery service as an alternative.
 
 #### Send a signal to the tasks

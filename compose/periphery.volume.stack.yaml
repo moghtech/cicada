@@ -118,8 +118,14 @@ secrets:
 
 networks:
   ## The network of Periphery and the socket proxy. Do not connect
-  ## the services of the application to this network.
+  ## the services of the application to this network. The requests
+  ## to the proxy are HTTP without TLS, and the proxy gives control
+  ## of the swarm: the network encrypts them between the nodes. The
+  ## nodes must permit IPsec ESP (IP protocol 50) between them.
   swarm-proxy:
+    driver: overlay
+    driver_opts:
+      encrypted: "true"
 
 volumes:
   keys:

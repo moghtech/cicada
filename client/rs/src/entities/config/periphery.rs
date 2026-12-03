@@ -559,11 +559,9 @@ pub struct PeripheryConfig {
   /// secrets are gone from the tmpfs / environment mounts afterwards. For
   /// apps which read their config once on startup and never again:
   /// give them time to start, after which nothing needs to stay
-  /// on disk. Never fires while a mount is still failing to sync
-  /// for the first time. When a mount spec or a hook spec cannot be
-  /// read, or a mount is given up, the ready marker does not come:
-  /// the time then counts from that refusal, so the secrets of the
-  /// other mounts do not stay on the host.
+  /// on disk. If a mount does not get ready, the time counts from
+  /// the first mount that is, so the secrets of the other mounts do
+  /// not stay on the host.
   ///
   /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
   ///

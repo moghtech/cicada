@@ -52,16 +52,18 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 
 Periphery rejects a hook spec that it cannot read, as it rejects a [mount spec](./mounts.md#common-spec-parameters). The hook then does not run, the log gives the cause, and Periphery does not report [healthy](../setup/connect-devices.mdx#healthcheck).
 
+A value cannot contain `|`, because `|` separates the parameters. In `CICADA_HOOKS`, a value also cannot contain `;` or a newline, because these separate the hook specs. Put such a command in a script, and such a value of `body=` or `header=` in a file (`file:<path>`). In the `hooks` list of the config file, a value may contain `;`.
+
 ### Action parameters
 
-| Parameter                                                         | Meaning                                                                                                                                                        |
-| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                 |
-| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                             |
-| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
-| [`service=`](#service-restart-or-signal-a-swarm-service)          | Restart a Docker Swarm service, the same as `docker service update --force`. With `signal=`, send a signal to the service tasks.                               |
-| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                        |
-| [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. |
+| Parameter                                                         | Meaning                                                                                                                                                         |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                  |
+| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                              |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                     |
+| [`service=`](#service-restart-or-signal-a-swarm-service)          | Restart a Docker Swarm service, the same as `docker service update --force`. With `signal=`, send a signal to the service tasks.                                |
+| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                         |
+| [`exec=`](#exec-run-a-command)                                    | Run a command (no shell). Only for Periphery installs that [run directly on the host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 ### Common parameters
 
@@ -131,7 +133,7 @@ Most admin APIs are reached over TCP with a plain `http=` url. `unix=` is for th
 
 ### Webhook urls holding a token
 
-A url or other credential passed inline within a hook spec is logged verbatim. Such a url belongs in a file, given as `file:<path>`. The parameters `header=`, `bearer=`, `body=`, and `http=` itself all support `file:<path>` syntax.
+Periphery hides some parts of a hook spec in its log, its traces, and the Hook Runs reports. It hides the values of `bearer=` and `header=`, the user, password, and query of a url, and the credentials of `host=`. It shows the path of a url as given, and also `body=` and the command of `exec=`. A webhook url including a token in its path (eg. Slack or Discord webhook) should be passed through a file, given as `http=file:<path>`. The parameters `header=`, `bearer=`, `body=`, and `http=` itself all support `file:<path>` syntax.
 
 You can keep the url or other value in a Cicada environment and mount it as a [secret directory](./mounts.md#secret-directory-mounts):
 
@@ -144,6 +146,7 @@ hooks = [
 
 - The value is read from the file each time the hook fires, so any rotations are picked up.
 - A file that is missing or empty at startup only warns, since it may be a secret one of Periphery's own mounts.
+- If the file comes from a mount, as in the example above, an invalid url in it (eg. without `https://`) also only warns at startup. The hook fails until you correct the secret in Cicada, and you do not have to restart Periphery. If the file does not come from a mount, Periphery rejects the hook spec immediately.
 
 :::warning
 Whoever can write the url file chooses where the request goes. Keep in mind that a url sourced through Cicada is controlled by that environment's writers.
@@ -312,7 +315,7 @@ Refer to [Docker Swarm](./swarm.mdx) for a full example.
 `exec=` is only for Periphery installs that [run directly on the host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. Container installs should use the other hook types instead. The exception is a custom image carrying the tools a command needs, which also requires `init: true` on the container.
 :::
 
-`exec=<command line>` runs a command of your choosing, such as `systemctl reload nginx` or `nginx -s reload`. The command line is split like a shell would (quotes and escapes honored), but no shell runs it, so variables are not expanded. When it has not exited after `timeout=` (default `60s`), its whole process group is killed, a shell's children included.
+`exec=<command line>` runs a command of your choosing, such as `systemctl reload nginx` or `nginx -s reload`. The command line is split like a shell would (quotes and escapes honored), but no shell runs it, so variables are not expanded. A `|` ends the value of `exec=`, also inside quotes, so pipelines need to be run from a script. When it has not exited after `timeout=` (default `60s`), its whole process group is killed, a shell's children included.
 
 | Parameter  | Default | Meaning                                                                |
 | ---------- | ------- | ---------------------------------------------------------------------- |

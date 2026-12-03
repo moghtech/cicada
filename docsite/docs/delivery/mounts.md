@@ -45,6 +45,15 @@ The following parameters are the same on an environment and a filesystem mount. 
 When running Periphery inside a container, mounts can only reach the host (and other containers) if they are inside a bind-mounted directory (default: `/run/cicada:/run/cicada`). Ensure that a custom `default_mount_root` (and any additional absolute paths) still end up inside a bind mounted directory. Otherwise, they won't make it to the host or be usable by other containers.
 :::
 
+### Mountpoints
+
+Each mount has its own mountpoint. This is given by the `local=` parameter in the spec and falls back to the default path of the mount kind. If Periphery rejects a mountpoint, the mount does not start. The log gives the cause, and Periphery is not [healthy](../setup/connect-devices.mdx#healthcheck).
+
+- Periphery rejects a mount with a mountpoint _inside the mountpoint of a different mount_. For example, the default directory of `app/prod` is in the default directory of `app`. If a device mounts the two environments, give `app/prod` a `local=` path, such as `app/prod|local=app-prod`.
+- Of two mounts with the same mountpoint, Periphery starts only one. The same applies to two mounts of one Kubernetes object. Give one of them a different `secret=` or `configmap=`.
+- A mountpoint must not be `default_mount_root`, or one of its parent directories.
+- A `local=` must not contain `..`.
+
 ## Environment mounts
 
 An environment mount syncs the secrets of one or more [environments](../environments.md). They can be written in multiple ways, as required by the consuming application:
@@ -72,12 +81,12 @@ environments = [
 
 On top of the [common parameters](#common-spec-parameters), environment mounts accept:
 
-| Parameter | Aliases   | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| --------- | --------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind=`   | `format=` | `dir`       | The delivered layout. `dir` for a [secret directory](#secret-directory-mounts), `file` for a single [`.env` file](#environment-file-mounts), or `kubernetes` / `k8s` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                                                                                                                 |
-| `local=`  | `mount=`  | per kind    | **`dir`**: the directory to fill, by default `$default_mount_root/<path>/`. Periphery removes each file in it that is not a secret of the mount.<br /><br />**`file`**: the path of the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br /><br />**`kubernetes`**: refused.<br /><br />Given as absolute path, or relative to `$default_mount_root`. When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `local=app2`. |
-| `mode=`   | `perm=`   | `0400`      | Octal mode of the file(s), e.g. `0444` for docker-secrets style files. The default lets only the owner read, since an environment mount never syncs an edit back (see [Local file permissions](#local-file-permissions)).                                                                                                                                                                                                                                                                                                                                                  |
-| `keys=`   | `key=`    | each secret | The names of the secrets that the mount gets, separated by `,`. For example, `keys=DB_PASSWORD,DB_USER`. Periphery reads only these secrets from Cicada. Only changes to secrets within this list will trigger [change hooks](./change-hooks.md#limit-a-hook-to-specific-secrets). If the environments do not have one of the secrets, Periphery rejects the mount and does not become [healthy](../setup/connect-devices.mdx#healthcheck).                                                                                                                                |
+| Parameter | Aliases   | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------- | --------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind=`   | `format=` | `dir`       | The delivered layout. `dir` for a [secret directory](#secret-directory-mounts), `file` for a single [`.env` file](#environment-file-mounts), or `kubernetes` / `k8s` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `local=`  | `mount=`  | per kind    | **`dir`**: the directory to fill, by default `$default_mount_root/<path>/`. Periphery removes each file in it that is not a secret of the mount.<br /><br />**`file`**: the path of the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br /><br />**`kubernetes`**: refused.<br /><br />Given as absolute path, or relative to `$default_mount_root`. For an absolute path outside `$default_mount_root`, refer to [Targets outside the mount root](#targets-outside-the-mount-root). When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `local=app2`. |
+| `mode=`   | `perm=`   | `0400`      | Octal mode of the file(s), e.g. `0444` for docker-secrets style files. The default lets only the owner read, since an environment mount never syncs an edit back (see [Local file permissions](#local-file-permissions)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `keys=`   | `key=`    | each secret | The names of the secrets that the mount gets, separated by `,`. For example, `keys=DB_PASSWORD,DB_USER`. Periphery reads only these secrets from Cicada. Only changes to secrets within this list will trigger [change hooks](./change-hooks.md#limit-a-hook-to-specific-secrets). If the environments do not have one of the secrets, Periphery rejects the mount and does not become [healthy](../setup/connect-devices.mdx#healthcheck).                                                                                                                                                                                                                                                                |
 
 #### Additional notes
 
@@ -85,7 +94,6 @@ On top of the [common parameters](#common-spec-parameters), environment mounts a
 - The device must have [read access](../access-control/index.md) to every listed environment.
 - An integrated application can load typesafe environments directly through the [loader](./application-loader.md).
 - Changes are pushed over the websocket and new values generally land within a second, triggering any configured [change hooks](./change-hooks.md).
-- The mount path must be in a directory on a tmpfs. For containers, mount an existing tmpfs.
 
 ### Secret directory mounts
 
@@ -101,7 +109,8 @@ environments = [
 
 #### Additional notes
 
-- Every sync brings the directory to exactly the current secrets. Removed secrets have their files deleted, as are stale entries of another kind (directories, symlinks).
+- A directory that is not on a tmpfs gets a tmpfs of its own at the first sync, with the same requirements as a [tmpfs mount](#tmpfs-mounts). The tmpfs covers the files that the directory has, and the log gives a warning. While the file contents are usually cleared (as per the `clear=true` default), the tmpfs itself is left on the host after Periphery stops to avoid breaking any container mounts on the tmpfs.
+- Every sync brings the directory to exactly the current secrets. Removed secrets have their files deleted, as are stale entries of another kind (directories, symlinks). Outside `default_mount_root`, the first sync examines the directory before it changes it. Refer to [Targets outside the mount root](#targets-outside-the-mount-root).
 - Files are rewritten in place through their inode, so a container bind mounting one file (`-v /run/cicada/app/DB_PASSWORD:/run/secrets/db_password:ro`) keeps seeing updates. Usually it is better to mount the whole directory anyways if there are multiple secrets.
 - A rotation touching several secrets is not atomic across files, so a reader can briefly see one updated and another not.
 - Secret names are written with each `/` replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another secret, it is skipped with a warning.
@@ -124,6 +133,7 @@ environments = [
 
 #### Additional notes
 
+- The directory holding the file must be in an existing tmpfs. If it is not, Periphery rejects the mount.
 - Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
 - Secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`) when it holds no `'` and no line break.
@@ -223,8 +233,8 @@ filesystems = [
 ]
 ```
 
-- A mountpoint already on a tmpfs is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the default setup needs no extra capabilities.
-- Otherwise, Periphery mounts a new tmpfs at the mountpoint itself. This requires root, `CAP_SYS_ADMIN`, and `:rshared` / `mountPropagation: Bidirectional` on the host bind mount. If the mountpoint is not empty, the log prints a warning.
+- A mountpoint already on a tmpfs is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the default setup needs no extra capabilities. Outside `default_mount_root`, the first sync examines the mountpoint before it changes it. Refer to [Targets outside the mount root](#targets-outside-the-mount-root).
+- Otherwise, Periphery mounts a new tmpfs at the mountpoint itself, at the first sync. This requires root, `CAP_SYS_ADMIN`, and `:rshared` / `mountPropagation: Bidirectional` on the host bind mount. Without the shared propagation, the applications do not see the tmpfs, and Periphery rejects the mount. If the mountpoint is not empty, the tmpfs covers its files, and the log prints a warning. The tmpfs stays after Periphery stops.
 - Single-file delivery (when `remote=` names a file) requires the mountpoint to already be under an existing tmpfs.
 - Nothing nested deeper than 256 folders is synced in either direction. Periphery warns and leaves it out.
 
@@ -234,6 +244,7 @@ With `rw=true`, Periphery watches the files for local changes and pushes them ba
 
 - Mounts files are watched with `inotify`, so an edit triggers a sync immediately and reaches Cicada within a second. The backup sync is also able to reconcile local changes if the files cannot be watched due to `inotify` limits.
 - If a file changed both locally and in Cicada between syncs, Cicada wins. Local changes will be overwritten by the remote on the next sync.
+- With `clear=true` (the default), Periphery loses the edits made while it is stopped. The first sync after the start writes the files of Cicada over them. With `clear=false`, the mount keeps its sync state in a `.cicada-base` file. Periphery then pushes these edits at the next start.
 - Writable mounts always operate on raw templates, so `rw=true` cannot be combined with `interpolated=true`. Doing so would sync back the resolved files, replacing the templating with raw secrets inline.
 - A file whose contents are not UTF-8 text (a database or other compiled file) cannot be stored in Cicada. These files are skipped with a warning and stay local, and the rest of the mount keeps syncing.
 - Files which are larger than a transport can carry are also skipped (~64 MiB for websocket, ~2 MiB for http).
@@ -289,6 +300,15 @@ filesystems = [
   "prometheus|uid=65534",  # for the prometheus image's user, nobody
 ]
 ```
+
+## Targets outside the mount root
+
+An absolute `local=` can name a directory or a file that is not in `default_mount_root`. Such a target can hold the files of a different application. For this, Periphery examines the target before the first sync changes it. A directory that is not on a tmpfs is not examined, instead getting a tmpfs of its own mounted over the top of that directory.
+
+- If Periphery rejects the mount, it does not touch the directory. The log gives the cause, and Periphery does not become [healthy](../setup/connect-devices.mdx#healthcheck).
+- Periphery writes the file `.<name>.cicada-mount` beside the mount target, for example `/run/.secrets.cicada-mount` for `local=/run/secrets`. With the file, the next Periphery start knows that the directory belongs to that mount. Remove the record to make the next start examine the directory again. The sync state of a [writable mount](#writable-mounts) with `clear=false` has the same effect as this file.
+- Put the target in directories that only root and the Periphery user can change. In a directory such as `/dev/shm` or `/tmp`, another user can make the target first. At each start, Periphery logs a warning for each directory on the way to the target that another user can change.
+- Periphery does not write into a file of a user other than the Periphery user and one matching the mount's `uid=`. If encountered, it replaces such a file with a new file with the correct permissions.
 
 ## Delivering to containers
 

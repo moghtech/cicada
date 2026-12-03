@@ -233,50 +233,55 @@ fn auto_shutdown_duration(
 }
 
 /// Resolves `duration` after every configured mount first reported
-/// ready (see [ready::wait_settled]); never, when disabled. The delay
-/// is counted from readiness rather than process start, so a slow
-/// first sync (Core unreachable, onboarding pending) can never eat
-/// into the window the consuming app gets to read its config.
+/// ready; never, when disabled. The delay is counted from readiness
+/// rather than process start, so the consuming app gets all of it to
+/// read its config.
 ///
-/// A Periphery that cannot get each mount ready also stops: the
-/// delay then counts from the first cause in the refused marker that
-/// only a restart clears (a spec that Periphery cannot read, a mount
-/// given up). Its other mounts synced their secrets, and this timer
-/// keeps them from staying on the host (Max, 2026-12-02). The result
-/// tells from when the delay counted, for the line of the shutdown.
+/// If a mount does not get ready, whatever the cause, the others keep
+/// their secrets on this host. So the delay already counts from the
+/// first mount that is ready, and starts again when every mount is
+/// (Max, 2026-12-03). With no mount ready there is nothing to clear:
+/// Periphery then waits (Core unreachable, onboarding pending). The
+/// result tells from when the delay counted, for the line of the
+/// shutdown.
 async fn auto_shutdown_after(
   duration: Option<Duration>,
 ) -> &'static str {
-  auto_shutdown_once_settled(duration, ready::wait_settled()).await
+  auto_shutdown_timer(
+    duration,
+    ready::wait_first_ready(),
+    ready::wait_all_ready(),
+  )
+  .await
 }
 
-/// [auto_shutdown_after], with the wait for the start of the delay
-/// (`settled`). A test gives a wait of its own.
-async fn auto_shutdown_once_settled(
+/// [auto_shutdown_after], with the waits for the first mount and for
+/// every mount (`first_ready`, `all_ready`). A test gives its own.
+async fn auto_shutdown_timer(
   duration: Option<Duration>,
-  settled: impl std::future::Future<Output = ready::Settled>,
+  first_ready: impl std::future::Future<Output = ()>,
+  all_ready: impl std::future::Future<Output = ()>,
 ) -> &'static str {
   let Some(duration) = duration else {
     return std::future::pending().await;
   };
-  let since = match settled.await {
-    ready::Settled::Ready => {
-      info!(
-        "All mounts are ready | auto shutdown in {}s",
-        duration.as_secs()
-      );
-      "since all mounts became ready"
+  tokio::select! {
+    // First: the last mount can get ready at the end of the delay.
+    biased;
+    _ = all_ready => {}
+    _ = async {
+      first_ready.await;
+      tokio::time::sleep(duration).await;
+    } => {
+      return "since the first mount became ready, and Periphery did not become healthy";
     }
-    ready::Settled::RefusedForGood => {
-      warn!(
-        "Periphery cannot get each mount ready, and the refused marker tells why | auto shutdown in {}s, so that the secrets of the other mounts do not stay on this host",
-        duration.as_secs()
-      );
-      "since a mount or a hook could not be set up"
-    }
-  };
+  }
+  info!(
+    "All mounts are ready | auto shutdown in {}s",
+    duration.as_secs()
+  );
   tokio::time::sleep(duration).await;
-  since
+  "since all mounts became ready"
 }
 
 /// Marks the process non-dumpable (`PR_SET_DUMPABLE = 0`). The
