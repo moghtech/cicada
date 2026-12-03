@@ -267,6 +267,61 @@ pub type FindSecretResponse = SecretEntity;
 
 //
 
+/// The most names that the `keys` of an environment read can have
+/// ([GetEnvironmentEnvFile], [GetEnvironmentSecrets],
+/// [GetEnvironmentsFingerprint]). Core answers `400` for more
+/// ([check_keys]).
+pub const MAX_KEYS: usize = 1024;
+
+/// The longest name that the `keys` of an environment read can
+/// have, in bytes. No secret has a longer name, and Core answers
+/// `400` for one ([check_keys]).
+pub const MAX_KEY_BYTES: usize = 1024;
+
+/// The rule of [check_keys] that the `keys` of an environment read
+/// break. It holds no name: each caller writes the error in its own
+/// words, and a name can be too long for a line of a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysRefusal {
+  /// More than [MAX_KEYS] names. The value is the number of names.
+  TooMany(usize),
+  /// A name of more than [MAX_KEY_BYTES] bytes. The value is the
+  /// length of the first such name.
+  TooLong(usize),
+  /// A name with a NUL character. No secret has one, and the
+  /// database of Core cannot compare such a name.
+  Nul,
+}
+
+/// Examines the `keys` of an environment read with the rules of
+/// Core: at most [MAX_KEYS] names, each of at most [MAX_KEY_BYTES]
+/// bytes and with no NUL character. The result is the first rule
+/// that `keys` breaks, in that sequence.
+///
+/// Core refuses a read that breaks one with `400`. Periphery (the
+/// `keys=` of a mount spec) and the application loader (the `keys=`
+/// of a `cicada://.env` path) examine the names of their
+/// configuration with this function too. A selection that Core
+/// cannot serve is then an error of the configuration, and not a
+/// read that stops with an error at each try. The three examine one
+/// set of rules, which cannot change in one place only.
+pub fn check_keys<S: AsRef<str>>(
+  keys: &[S],
+) -> Result<(), KeysRefusal> {
+  if keys.len() > MAX_KEYS {
+    return Err(KeysRefusal::TooMany(keys.len()));
+  }
+  if let Some(key) =
+    keys.iter().find(|key| key.as_ref().len() > MAX_KEY_BYTES)
+  {
+    return Err(KeysRefusal::TooLong(key.as_ref().len()));
+  }
+  if keys.iter().any(|key| key.as_ref().contains('\0')) {
+    return Err(KeysRefusal::Nul);
+  }
+  Ok(())
+}
+
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
@@ -545,3 +600,53 @@ pub struct ListArchivedSecrets {
 /// Response for [ListArchivedSecrets].
 #[typeshare]
 pub type ListArchivedSecretsResponse = Vec<SecretListItem>;
+
+#[cfg(test)]
+mod tests {
+  use super::{KeysRefusal, MAX_KEY_BYTES, MAX_KEYS, check_keys};
+
+  /// The rules of Core for the `keys` of an environment read, which
+  /// Periphery and the loader examine with the same function: the
+  /// number of names, the length of a name, and a NUL character, in
+  /// that sequence. A name with no secret is no error.
+  #[test]
+  fn keys_follow_the_rules_of_core() {
+    let names = |count: usize| {
+      (0..count)
+        .map(|index| format!("K{index}"))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(check_keys::<&str>(&[]), Ok(()));
+    assert_eq!(check_keys(&names(MAX_KEYS)), Ok(()));
+    assert_eq!(
+      check_keys(&names(MAX_KEYS + 1)),
+      Err(KeysRefusal::TooMany(MAX_KEYS + 1))
+    );
+    assert_eq!(check_keys(&["n".repeat(MAX_KEY_BYTES)]), Ok(()));
+    assert_eq!(
+      check_keys(&["A".to_string(), "n".repeat(MAX_KEY_BYTES + 1)]),
+      Err(KeysRefusal::TooLong(MAX_KEY_BYTES + 1))
+    );
+    for name in ["A\0B", "\0", "DB_PASSWORD\0"] {
+      assert_eq!(
+        check_keys(&["A", name]),
+        Err(KeysRefusal::Nul),
+        "{name:?}"
+      );
+    }
+    // The first rule that the names break.
+    let mut many = names(MAX_KEYS + 1);
+    many[0] = "A\0B".to_string();
+    assert_eq!(
+      check_keys(&many),
+      Err(KeysRefusal::TooMany(MAX_KEYS + 1))
+    );
+    assert_eq!(
+      check_keys(&[
+        "A\0B".to_string(),
+        "n".repeat(MAX_KEY_BYTES + 1)
+      ]),
+      Err(KeysRefusal::TooLong(MAX_KEY_BYTES + 1))
+    );
+  }
+}

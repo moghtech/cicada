@@ -5647,7 +5647,7 @@ export interface DeleteProvider {
 /**
  * Delete a recovery key. Needs `device:credential` on its device
  * (within the caller's managed groups): a key of a device outside
- * them is the 404 of a missing one.
+ * them is refused (403), and the key stays.
  * Response: [DeleteRecoveryKeyResponse].
  */
 export interface DeleteRecoveryKey {

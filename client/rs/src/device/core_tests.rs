@@ -130,7 +130,7 @@ struct State {
   hellos: Vec<String>,
 }
 
-const WORLDS: usize = 68;
+const WORLDS: usize = 70;
 
 static WORLD: LazyLock<Vec<World>> = LazyLock::new(|| {
   (0..WORLDS)
@@ -370,6 +370,16 @@ async fn handle<const N: usize>(
         state.device_keys.push(public_key);
       }
       device_record(&state.device_keys)
+    }
+    // The run as Core records it: the report, with an id, the device
+    // and a time.
+    (Who::Device(_), "ReportHookRun") => {
+      let mut record = request["params"].clone();
+      record["id"] = "hookrun_test".into();
+      record["device"] = "dev_test".into();
+      record["created_at"] =
+        serde_json::to_value(chrono::Utc::now()).unwrap();
+      record.to_string()
     }
     _ => {
       return (StatusCode::FORBIDDEN, r#"{"error":"not allowed"}"#)
@@ -3549,4 +3559,115 @@ fn a_platform_token_onboards_a_device_core_does_not_know() {
   // Who followed the refusal heard it end.
   assert!(told.has_changed().unwrap());
   assert!(told.borrow().is_none());
+}
+
+/// The report of a change hook run, as Periphery sends it after a
+/// run.
+fn hook_run() -> crate::api::write::ReportHookRun {
+  crate::api::write::ReportHookRun {
+    hook: "app|exec=true".into(),
+    action: "exec true".into(),
+    trigger: crate::entities::hook_run::HookTrigger::Sync,
+    mounts: vec!["app".into()],
+    mountpoints: vec!["/run/cicada/app".into()],
+    environments: vec!["app/prod".into()],
+    attempt: 1,
+    max_attempts: 4,
+    duration_ms: 5,
+    error: None,
+    output: Some("exited 0".into()),
+  }
+}
+
+/// A device with no websocket connection sends a hook run report
+/// over HTTP: a Periphery whose mounts all ride http never opens
+/// one, and a loader may have none yet.
+#[test]
+fn a_hook_run_report_goes_over_http_with_no_connection() {
+  const N: usize = 68;
+  let address = serve::<N>(None);
+  let (device, _key) =
+    device("core-report-http", &address, None, None);
+  state::<N>().device_keys = vec![live_key(&device)];
+  assert!(!device.link().is_connected());
+  device.report_hook_run(hook_run());
+  let requests = requests::<N>();
+  assert_eq!(
+    requests
+      .iter()
+      .filter(|request| request.contains("ReportHookRun"))
+      .collect::<Vec<_>>(),
+    ["Device ReportHookRun 200"],
+    "{requests:?}"
+  );
+}
+
+/// A report that fails on the websocket is not sent again over HTTP:
+/// Core may have taken the frame before the error (a timeout, a
+/// connection lost after the frame went out), and a second request
+/// would record the run twice.
+#[test]
+fn a_hook_run_report_that_fails_on_the_websocket_is_not_resent() {
+  const N: usize = 69;
+  let address = serve::<N>(None);
+  let key = temp_key_path("core-report-ws");
+  generate().private.write_pem_sync(&key).unwrap();
+  let device = Arc::new(
+    Device::new(
+      DeviceConfig {
+        address: address.clone(),
+        private_key: format!("file:{}", key.display()),
+        device_name: "test-device".into(),
+        // The stand-in websocket answers no request: each one fails
+        // at this timeout.
+        request_timeout_secs: 1,
+        ..DeviceConfig::default()
+      },
+      Shutdown::new(),
+    )
+    .unwrap(),
+  );
+  state::<N>().device_keys = vec![live_key(&device)];
+
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  super::install_crypto_provider();
+  let link_shutdown = Shutdown::new();
+  runtime.spawn(super::link::supervisor(
+    device.clone(),
+    link_shutdown.clone(),
+    Arc::new(()),
+  ));
+  runtime
+    .block_on(async {
+      tokio::time::timeout(
+        Duration::from_secs(10),
+        device.wait_connected(),
+      )
+      .await
+    })
+    .expect("connected")
+    .unwrap();
+  // From this thread, which is none of the runtime's, as the
+  // callers do.
+  let started = std::time::Instant::now();
+  device.report_hook_run(hook_run());
+  // The report went out on the websocket and waited for its answer.
+  assert!(started.elapsed() >= Duration::from_secs(1));
+  link_shutdown.trigger();
+  runtime.shutdown_timeout(Duration::from_secs(2));
+  let requests = requests::<N>();
+  assert!(
+    requests.contains(&String::from("Device GET /ws 101")),
+    "{requests:?}"
+  );
+  assert!(
+    requests
+      .iter()
+      .all(|request| !request.contains("ReportHookRun")),
+    "{requests:?}"
+  );
 }

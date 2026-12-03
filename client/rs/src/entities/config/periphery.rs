@@ -315,6 +315,9 @@ pub struct PeripheryConfig {
   /// Access to the engine socket is the same as root access on the host.
   /// A socket proxy can permit only the restarts. A `service=` hook must
   /// get to a Swarm manager. Individual hooks override this with `host=`.
+  /// A Swarm secret driver (`swarm_secret_driver`) reads the secrets of
+  /// the swarm and restarts services through it, and does not start with
+  /// a value that Periphery cannot read.
   /// Also read as `docker_host`.
   /// Docs: <https://mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api>
   ///
@@ -325,8 +328,9 @@ pub struct PeripheryConfig {
   #[serde(default, alias = "docker_host")]
   pub container_host: String,
 
-  /// The Kubernetes API server, for `kind=kubernetes` environment
-  /// mounts and `rollout=` hooks, as a base url
+  /// The Kubernetes API server, for `kind=kubernetes` mounts, the
+  /// objects that workloads declare (`kubernetes_discover`),
+  /// `rollout=` hooks and token reviews, as a base url
   /// (`https://10.96.0.1:443`).
   ///
   /// Default: empty, the cluster the pod runs in
@@ -383,7 +387,8 @@ pub struct PeripheryConfig {
   /// `cicada.secret`, or `cicada.filesystem` and `cicada.file`. No mount
   /// spec is necessary in this configuration. With the label
   /// `cicada.restart: "true"`, Periphery restarts the services that use
-  /// the secret when its value changes.
+  /// the secret when its value changes, and when a deploy gives it labels
+  /// with a new source (after the first sync of that source).
   /// Operate Periphery on each manager node. Each Periphery on a node must
   /// have a different name.
   /// The name has ASCII letters, digits, `-`, `_` and `.`. It starts with a
@@ -434,9 +439,16 @@ pub struct PeripheryConfig {
   /// start, naming it: remove it or chown it. So peripheries sharing
   /// a root run as the same user (or root) when their targets share
   /// directories. An absolute `mount=` elsewhere is the operator's
-  /// path, resolved normally (its last component following a
-  /// symlink): it must sit in a directory only root or the periphery
-  /// user can change.
+  /// path, resolved normally: a symlink on the way is followed, and
+  /// so is one at a directory target. A file target (an env file, a
+  /// single file of a filesystem) must be a regular file or not there
+  /// yet: a symlink, a special file or a directory there stops the
+  /// mount, as periphery removes nothing outside the root. It must
+  /// sit in directories only root or the periphery user can change.
+  /// The start warns for a directory on the way that another user can
+  /// change (`/dev/shm` and `/tmp` too): that user can make the target
+  /// first. Periphery writes nothing into a file of another user at a
+  /// target, it replaces such a file.
   ///
   /// Default: `/run/cicada`
   #[serde(default = "default_mount_root")]
@@ -548,7 +560,10 @@ pub struct PeripheryConfig {
   /// apps which read their config once on startup and never again:
   /// give them time to start, after which nothing needs to stay
   /// on disk. Never fires while a mount is still failing to sync
-  /// for the first time.
+  /// for the first time. When a mount spec or a hook spec cannot be
+  /// read, or a mount is given up, the ready marker does not come:
+  /// the time then counts from that refusal, so the secrets of the
+  /// other mounts do not stay on the host.
   ///
   /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
   ///
@@ -561,7 +576,9 @@ pub struct PeripheryConfig {
   /// to do. For a single purpose Periphery, such as a dedicated
   /// token reviewer in a cluster (a TokenReview issuer's
   /// `review_device`). A configured mount that fails still exits as
-  /// usual: this only covers a configuration with no mounts at all.
+  /// usual (but not with `kubernetes_discover` or
+  /// `swarm_secret_driver`, which keep their declared mounts): this
+  /// only covers a configuration with no mounts at all.
   ///
   /// Default: false
   #[serde(default)]

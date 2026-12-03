@@ -86,8 +86,8 @@ crate::redact::debug_redacting!(CreateRecoveryKeyResponse {
   request_body(content = DeleteRecoveryKey),
   responses(
     (status = 200, description = "The deleted recovery key", body = DeleteRecoveryKeyResponse),
-    (status = 403, description = "Needs device:credential", body = mogh_error::Serror),
-    (status = 404, description = "Recovery key not found (or of a device outside the caller's managed groups)", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:credential on the key's device", body = mogh_error::Serror),
+    (status = 404, description = "Recovery key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -95,7 +95,7 @@ pub fn delete_recovery_key() {}
 
 /// Delete a recovery key. Needs `device:credential` on its device
 /// (within the caller's managed groups): a key of a device outside
-/// them is the 404 of a missing one.
+/// them is refused (403), and the key stays.
 /// Response: [DeleteRecoveryKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
