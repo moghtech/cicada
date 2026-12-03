@@ -3,7 +3,7 @@
 //! interest, and in-memory liveness.
 
 use std::{
-  collections::{HashMap, HashSet},
+  collections::{BTreeSet, HashMap, HashSet},
   net::{IpAddr, SocketAddr},
   sync::{
     Arc, LazyLock, Mutex, MutexGuard,
@@ -82,15 +82,40 @@ pub struct Interest {
   pub permitted_environments: Option<HashSet<String>>,
   /// How far the capabilities a mount reads files with (`file:list`
   /// for the tree, `file:read` for the contents) reach into each
-  /// filesystem of [Self::filesystems], each entry behind its
-  /// capability: the filesystem's id when it is held whole, else the
-  /// path entries held in it as the policies state them
-  /// ([Access::reach_into]). A filesystem stays subscribed while one
-  /// path entry is held in it, so a write granting, moving or
-  /// revoking another shows here alone.
+  /// filesystem of [Self::filesystems], by filesystem id, each entry
+  /// behind its capability: the filesystem's id when it is held
+  /// whole, else the path entries held in it as the policies state
+  /// them ([Access::reach_into]). A filesystem stays subscribed
+  /// while one path entry is held in it, so a write granting, moving
+  /// or revoking another shows here alone. Kept by filesystem, so
+  /// such a write tells the device which filesystems it concerns
+  /// ([ServedChange::Reach]).
   ///
   /// [Access::reach_into]: crate::permission::Access::reach_into
-  pub file_reach: HashSet<(Capability, String)>,
+  pub file_reach: HashMap<String, BTreeSet<(Capability, String)>>,
+}
+
+/// What an access change altered of what a device's mounts are
+/// served: the interest resolved after the change compared with the
+/// one resolved before it ([Interest::served_change]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServedChange {
+  /// The same filesystems, read as far into, and the same
+  /// environments: the device is told nothing.
+  Same,
+  /// The same filesystems and environments, and some of the
+  /// filesystems read into differently: the ids of these
+  /// filesystems, sorted. A path entry was granted, moved or
+  /// revoked inside them. The device gets a
+  /// [ChangeEvent::FilesystemChanged] for each, as for a write to
+  /// the filesystem, so only the mounts of these filesystems look
+  /// again. The catch-all event would make the device run the change
+  /// hooks of every FUSE mount it has, also of the mounts that serve
+  /// the same contents as before.
+  Reach(Vec<String>),
+  /// A filesystem or an environment granted or revoked: the device
+  /// gets [ChangeEvent::AllChanged].
+  Subscription,
 }
 
 impl Interest {
@@ -104,17 +129,35 @@ impl Interest {
     }
   }
 
-  /// Whether the two interests cover the same served contents:
-  /// the same filesystems, read as far into ([Self::file_reach]),
-  /// and the same environments. The rest only steers which future
-  /// events match (the wildcard, the permitted set, archived
-  /// filesystems serving nothing), so an access change altering
-  /// only that changes nothing the device's mounts serve
+  /// What the device's mounts are served differently under `after`
+  /// than under this interest ([ServedChange]): other filesystems or
+  /// environments, or the same filesystems read into differently
+  /// ([Self::file_reach]). The rest only steers which future events
+  /// match (the wildcard, the permitted set, archived filesystems
+  /// serving nothing), so an access change altering only that
+  /// changes nothing the device's mounts serve
   /// ([super::events::AccessChange]).
-  pub fn serves_same(&self, other: &Interest) -> bool {
-    self.filesystems == other.filesystems
-      && self.file_reach == other.file_reach
-      && self.environments == other.environments
+  pub fn served_change(&self, after: &Interest) -> ServedChange {
+    if self.filesystems != after.filesystems
+      || self.environments != after.environments
+    {
+      return ServedChange::Subscription;
+    }
+    let moved = self
+      .file_reach
+      .keys()
+      .chain(after.file_reach.keys())
+      .filter(|filesystem| {
+        self.file_reach.get(*filesystem)
+          != after.file_reach.get(*filesystem)
+      })
+      .cloned()
+      .collect::<BTreeSet<_>>();
+    if moved.is_empty() {
+      ServedChange::Same
+    } else {
+      ServedChange::Reach(moved.into_iter().collect())
+    }
   }
 
   /// Whether an event should be delivered to a connection holding
@@ -898,77 +941,133 @@ mod tests {
     assert!(!archived.matches(&fs_event("fs3")));
   }
 
-  /// A policy write sends the catch-all event only when what the
-  /// mounts serve changed: the subscribed filesystems or
-  /// environments, never the matching-only fields.
+  /// What a policy write tells a device follows what its mounts are
+  /// served: the catch-all event for a filesystem or environment
+  /// granted or revoked, a filesystem's own event for a filesystem
+  /// read into differently, nothing for the matching-only fields.
   #[test]
-  fn interest_serves_same() {
+  fn interest_served_change() {
     let base = interest(&["fs1"], &["env1"], false, Some(&["env1"]));
-    assert!(base.serves_same(&base));
+    assert_eq!(base.served_change(&base), ServedChange::Same);
     // The permitted set, the wildcard and archived filesystems
     // only steer matching: the same contents are served.
     let matching_only = Interest {
       archived_filesystems: ["fs2".to_string()].into(),
       ..interest(&["fs1"], &["env1"], true, Some(&["env1", "env2"]))
     };
-    assert!(base.serves_same(&matching_only));
-    assert!(base.serves_same(&interest(
-      &["fs1"],
-      &["env1"],
-      false,
-      None
-    )));
-    // A filesystem or environment granted or revoked is a change.
+    assert_eq!(
+      base.served_change(&matching_only),
+      ServedChange::Same
+    );
+    assert_eq!(
+      base.served_change(&interest(&["fs1"], &["env1"], false, None)),
+      ServedChange::Same
+    );
+    // A filesystem or environment granted or revoked is a change of
+    // the subscription.
     for changed in [
       interest(&[], &["env1"], false, Some(&["env1"])),
       interest(&["fs1", "fs2"], &["env1"], false, Some(&["env1"])),
       interest(&["fs1"], &[], false, Some(&[])),
       interest(&["fs1"], &["env1", "env0"], false, Some(&["env1"])),
     ] {
-      assert!(!base.serves_same(&changed));
-      assert!(!changed.serves_same(&base));
+      assert_eq!(
+        base.served_change(&changed),
+        ServedChange::Subscription
+      );
+      assert_eq!(
+        changed.served_change(&base),
+        ServedChange::Subscription
+      );
     }
-    // So is a path entry granted, moved or revoked inside a
-    // filesystem which stays subscribed: its mounts read other
-    // folders now, or the folder of a `remote=` mount no more.
-    let reach = |entries: &[(Capability, &str)]| Interest {
-      file_reach: entries
-        .iter()
-        .map(|(capability, entry)| (*capability, entry.to_string()))
-        .collect(),
-      ..interest(&["fs1"], &["env1"], false, Some(&["env1"]))
+    // A path entry granted, moved or revoked inside a filesystem
+    // which stays subscribed changes what that filesystem's mounts
+    // read (other folders now, or the folder of a `remote=` mount
+    // no more), and nothing of the other filesystems.
+    let reach = |entries: &[(&str, Capability, &str)]| {
+      let mut interest =
+        interest(&["fs1", "fs2"], &["env1"], false, Some(&["env1"]));
+      for (filesystem, capability, entry) in entries {
+        interest
+          .file_reach
+          .entry(filesystem.to_string())
+          .or_default()
+          .insert((*capability, entry.to_string()));
+      }
+      interest
     };
     let certs = reach(&[
-      (Capability::FileRead, "fs1/certs/*"),
-      (Capability::FileList, "fs1/certs/*"),
+      ("fs1", Capability::FileRead, "fs1/certs/*"),
+      ("fs1", Capability::FileList, "fs1/certs/*"),
+      ("fs2", Capability::FileRead, "fs2"),
+      ("fs2", Capability::FileList, "fs2"),
     ]);
-    assert!(certs.serves_same(&reach(&[
-      (Capability::FileList, "fs1/certs/*"),
-      (Capability::FileRead, "fs1/certs/*"),
-    ])));
+    assert_eq!(
+      certs.served_change(&reach(&[
+        ("fs2", Capability::FileList, "fs2"),
+        ("fs1", Capability::FileList, "fs1/certs/*"),
+        ("fs2", Capability::FileRead, "fs2"),
+        ("fs1", Capability::FileRead, "fs1/certs/*"),
+      ])),
+      ServedChange::Same
+    );
+    let fs1 = ServedChange::Reach(vec![String::from("fs1")]);
     for changed in [
       // Moved to another folder.
       reach(&[
-        (Capability::FileRead, "fs1/creds/*"),
-        (Capability::FileList, "fs1/creds/*"),
+        ("fs1", Capability::FileRead, "fs1/creds/*"),
+        ("fs1", Capability::FileList, "fs1/creds/*"),
+        ("fs2", Capability::FileRead, "fs2"),
+        ("fs2", Capability::FileList, "fs2"),
       ]),
       // One more folder.
       reach(&[
-        (Capability::FileRead, "fs1/certs/*"),
-        (Capability::FileRead, "fs1/creds/*"),
-        (Capability::FileList, "fs1/certs/*"),
+        ("fs1", Capability::FileRead, "fs1/certs/*"),
+        ("fs1", Capability::FileRead, "fs1/creds/*"),
+        ("fs1", Capability::FileList, "fs1/certs/*"),
+        ("fs2", Capability::FileRead, "fs2"),
+        ("fs2", Capability::FileList, "fs2"),
       ]),
       // The whole filesystem.
       reach(&[
-        (Capability::FileRead, "fs1"),
-        (Capability::FileList, "fs1"),
+        ("fs1", Capability::FileRead, "fs1"),
+        ("fs1", Capability::FileList, "fs1"),
+        ("fs2", Capability::FileRead, "fs2"),
+        ("fs2", Capability::FileList, "fs2"),
       ]),
       // The listing gone, the contents still held.
-      reach(&[(Capability::FileRead, "fs1/certs/*")]),
+      reach(&[
+        ("fs1", Capability::FileRead, "fs1/certs/*"),
+        ("fs2", Capability::FileRead, "fs2"),
+        ("fs2", Capability::FileList, "fs2"),
+      ]),
     ] {
-      assert!(!certs.serves_same(&changed));
-      assert!(!changed.serves_same(&certs));
+      assert_eq!(certs.served_change(&changed), fs1);
+      assert_eq!(changed.served_change(&certs), fs1);
     }
+    // Both filesystems read into differently: both, sorted.
+    let both = reach(&[
+      ("fs1", Capability::FileRead, "fs1"),
+      ("fs1", Capability::FileList, "fs1"),
+      ("fs2", Capability::FileRead, "fs2/conf/*"),
+      ("fs2", Capability::FileList, "fs2/conf/*"),
+    ]);
+    assert_eq!(
+      certs.served_change(&both),
+      ServedChange::Reach(vec![
+        String::from("fs1"),
+        String::from("fs2")
+      ])
+    );
+    // A filesystem granted or revoked with it: the subscription
+    // decides, whatever else moved.
+    let mut fewer = both;
+    fewer.filesystems.remove("fs2");
+    fewer.file_reach.remove("fs2");
+    assert_eq!(
+      certs.served_change(&fewer),
+      ServedChange::Subscription
+    );
   }
 
   #[test]

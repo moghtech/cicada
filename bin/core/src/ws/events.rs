@@ -32,7 +32,7 @@ use crate::auth::middleware::Client;
 use crate::db::query;
 use crate::permission::implied_group_access;
 use crate::ws::{
-  registry::{self, DeviceConnection, Interest},
+  registry::{self, DeviceConnection, Interest, ServedChange},
   resolve_interest_checked,
 };
 
@@ -85,7 +85,11 @@ static PUBLISHING: LazyLock<tokio_util::task::TaskTracker> =
 /// implies nothing to a device without a group of that name).
 /// [Published](AccessChange::publish) once the write succeeded, it
 /// resolves them again and compares what their mounts are served
-/// ([Interest::serves_same]). A device that connected, or declared
+/// ([Interest::served_change]). A write which only moves how far a
+/// device reads into filesystems it stays subscribed to (a path
+/// entry granted, moved or revoked) sends each such filesystem's
+/// own [ChangeEvent::FilesystemChanged] instead of the catch-all
+/// event. A device that connected, or declared
 /// other mounts, after the first resolution is compared with the
 /// interest it stores instead, which was resolved when it connected
 /// (or declared them) and, like the sync it ran then, can predate
@@ -411,8 +415,13 @@ fn can_affect(
 
 /// Resolves a connection's interest after an access change, stores
 /// it, and queues [ChangeEvent::AllChanged] when its mounts are
-/// served something else than before the write, or when that
-/// cannot be told.
+/// served other filesystems or environments than before the write,
+/// or when that cannot be told. When only how far it reads into
+/// some filesystems moved ([ServedChange::Reach]), it queues a
+/// [ChangeEvent::FilesystemChanged] for each of these instead: the
+/// mounts of the other filesystems serve the same, and the
+/// catch-all event would make the device run the change hooks of
+/// every FUSE mount it has.
 ///
 /// `before` holds the mounts [AccessChange::before] resolved the
 /// interest from, and that interest. Without it (the connection
@@ -444,15 +453,17 @@ async fn refresh_interest(
   .await;
   // The mounts stay locked across the comparison and the store, as
   // a repeat Hello replaces the mounts before the interest.
-  let changed = {
+  let change = {
     let current = registry::lock(&conn.mounts);
     let declared = *current == mounts;
     let mut stored = registry::lock(&conn.interest);
-    let changed = match (&before, exact) {
-      (Some(Some(before)), true) => Some(!before.serves_same(&after)),
+    let change = match (&before, exact) {
+      (Some(Some(before)), true) => {
+        Some(before.served_change(&after))
+      }
       // Unless yet another declaration replaced the one the stored
       // interest was resolved from meanwhile.
-      (None, true) if declared => Some(!stored.serves_same(&after)),
+      (None, true) if declared => Some(stored.served_change(&after)),
       _ => None,
     };
     // Only an exact resolution, and only while the declaration it
@@ -461,17 +472,34 @@ async fn refresh_interest(
     if exact && declared {
       *stored = after;
     }
-    changed
+    change
   };
-  let changed = changed.unwrap_or_else(|| {
+  let change = change.unwrap_or_else(|| {
     warn!(
       "DEVICE WS | {} | could not resolve whether an access change altered what the device's mounts are served, sending it the catch-all event",
       super::DeviceLabel(&conn.device)
     );
-    true
+    ServedChange::Subscription
   });
-  if changed {
-    registry::queue_event(&conn, &ChangeEvent::AllChanged);
+  match change {
+    ServedChange::Same => {}
+    // The filesystem's own event, as for a write to it: only its
+    // mounts look again, a `remote=` FUSE mount at its listing
+    // first, and a tmpfs mount's sync pass still finds a revoked
+    // `remote=` folder and clears it.
+    ServedChange::Reach(filesystems) => {
+      for id in filesystems {
+        registry::queue_event(
+          &conn,
+          &ChangeEvent::FilesystemChanged {
+            id: FilesystemId(id),
+          },
+        );
+      }
+    }
+    ServedChange::Subscription => {
+      registry::queue_event(&conn, &ChangeEvent::AllChanged);
+    }
   }
 }
 

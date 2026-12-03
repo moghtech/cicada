@@ -1153,11 +1153,13 @@ pub(crate) async fn resolve_interest_checked(
         // How far its mounts read into it: a path entry granted,
         // moved or revoked changes what they are served, while the
         // filesystem stays subscribed.
+        let reach =
+          interest.file_reach.entry(id.0.clone()).or_default();
         for capability in [
           cicada_client::entities::capability::Capability::FileRead,
           cicada_client::entities::capability::Capability::FileList,
         ] {
-          interest.file_reach.extend(
+          reach.extend(
             access
               .reach_into(capability, &id)
               .into_iter()
