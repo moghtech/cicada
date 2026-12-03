@@ -726,9 +726,11 @@ pub(crate) async fn environments_fingerprint(
 ///
 /// With `keys`, only the local secrets with these names are a part
 /// of the fingerprint and of the latest change. The fingerprint is
-/// then for an export with the same `keys`. The mappings and their
-/// remote state are a part of each fingerprint: a mapping can give
-/// each name. If `keys` is empty, each local secret is a part.
+/// then for an export with the same `keys`, and `keys` that select
+/// every local secret give the fingerprint without `keys`. The
+/// mappings and their remote state are a part of each fingerprint:
+/// a mapping can give each name. If `keys` is empty, each local
+/// secret is a part.
 pub(crate) async fn environments_state(
   environments: &[EnvironmentRecord],
   keys: &[String],
@@ -748,42 +750,20 @@ pub(crate) async fn environments_state(
     for id in &ids {
       writeln!(input, "environment {}", id.0).ok();
     }
-    // list_secrets with no environments would list every secret;
-    // the fingerprint of no environments covers none.
-    if !ids.is_empty() && keys.is_empty() {
-      for secret in query::secret::list_secrets(
-        &ids,
-        &[],
-        Page::api(Some(0), None),
-        Default::default(),
+    // The local secrets, each of them or with `keys` the ones with
+    // these names (the query has the filter), in one order: keys
+    // that select every secret give the fingerprint without keys.
+    // Their stamps alone are read, never their encrypted values.
+    for secret in
+      query::secret::fingerprint_secrets(&ids, keys).await?
+    {
+      updated_at = updated_at.max(Some(secret.updated_at));
+      writeln!(
+        input,
+        "secret {} {} {}",
+        secret.environment.0, secret.id.0, secret.updated_at
       )
-      .await?
-      {
-        updated_at = updated_at.max(Some(secret.updated_at));
-        writeln!(
-          input,
-          "secret {} {} {}",
-          secret.environment.0, secret.id.0, secret.updated_at
-        )
-        .ok();
-      }
-    } else if !ids.is_empty() {
-      // Only the secrets with these names: the query has the
-      // filter. The lines are in the sequence of the environments,
-      // and in the sequence of the names in each environment.
-      let mut named =
-        query::secret::list_environments_secrets(&ids, keys).await?;
-      for id in &ids {
-        for secret in named.remove(&id.0).unwrap_or_default() {
-          updated_at = updated_at.max(Some(secret.updated_at));
-          writeln!(
-            input,
-            "secret {} {} {}",
-            secret.environment.0, secret.id.0, secret.updated_at
-          )
-          .ok();
-        }
-      }
+      .ok();
     }
     let chains =
       query::secret_mapping::mappings_for_environments(&ids).await?;

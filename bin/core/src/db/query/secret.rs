@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use cicada_client::{
   api::write::UpdateSecret,
   entities::{
-    EncryptedData,
+    EncryptedData, Iso8601Timestamp,
     encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
     secret::{SecretId, SecretListItem, SecretSortBy},
@@ -27,8 +27,8 @@ use crate::db::{
   pool,
   records::SecretRecord,
   row::{
-    SECRET_LIST_COLS, listed_secret_item, secret_list_item,
-    secret_record,
+    SECRET_LIST_COLS, get_id, get_ts, listed_secret_item,
+    secret_list_item, secret_record,
   },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -1494,6 +1494,70 @@ pub async fn list_environments_secrets(
       .push(secret);
   }
   Ok(grouped)
+}
+
+/// What the environments fingerprint covers of one local secret
+/// ([fingerprint_secrets]).
+pub struct SecretStamp {
+  pub environment: EnvironmentId,
+  pub id: SecretId,
+  pub updated_at: Iso8601Timestamp,
+}
+
+/// The active secrets of the active `environments` as the
+/// environments fingerprint covers them (`GetEnvironmentsFingerprint`):
+/// their environment, id and `updated_at`, in the order of the
+/// default secret listing ([list_secrets]). With `names`, only the
+/// secrets with these names, in the same order: a fingerprint with
+/// names that select every secret is the fingerprint without names.
+/// Only these three columns are read. The fingerprint is the read
+/// every mount polls, and it must not move a secret's encrypted
+/// envelope out of the database. Empty for no environments: the
+/// query without an environment filter would select every secret.
+pub async fn fingerprint_secrets(
+  environments: &[EnvironmentId],
+  names: &[String],
+) -> mogh_error::Result<Vec<SecretStamp>> {
+  if environments.is_empty() {
+    return Ok(Vec::new());
+  }
+  // The name filter is only in the SQL when there is one, as the
+  // environment filter of [list_secrets].
+  let names_sql = if names.is_empty() {
+    ""
+  } else {
+    " AND secrets.name = ANY($2)"
+  };
+  // The order of the default listing, which the fingerprint
+  // without names was computed from before: its value stays as it
+  // was.
+  let order = Sort::<SecretSortBy>::default().order();
+  let mut query = query_dyn(format!(
+    "SELECT secrets.environment, secrets.id, secrets.updated_at
+     FROM secrets
+     JOIN environments e ON e.id = secrets.environment
+     WHERE secrets.archived IS NULL
+       AND e.archived IS NULL
+       AND secrets.environment = ANY($1){names_sql}
+     ORDER BY {order}"
+  ))
+  .bind(ids_uuid(environments)?);
+  if !names.is_empty() {
+    query = query.bind(names.to_vec());
+  }
+  query
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for secrets")?
+    .iter()
+    .map(|row| {
+      Ok(SecretStamp {
+        environment: get_id::<EnvironmentId>(row, "environment")?,
+        id: get_id::<SecretId>(row, "id")?,
+        updated_at: get_ts(row, "updated_at")?,
+      })
+    })
+    .collect()
 }
 
 /// Active secret names in the environment, for Vault LIST.

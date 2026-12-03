@@ -65,35 +65,60 @@ pub async fn create_recovery_key(
     .map(|row| recovery_key_record(&row))?
 }
 
-/// Deletes the recovery key when its device's groups all fall
-/// within `managed_groups` (None: every device): 404 otherwise, as
+/// Deletes the recovery key. `check` runs first on the groups of
+/// the key's device, as the delete locked the device's row (see
+/// [super::device::update_device_checked]): who may delete the key
+/// holds against a concurrent change of the device's groups. 404
 /// for an unknown key.
-pub async fn delete_recovery_key(
+///
+/// The caller refuses a device outside its reach with a 403, as the
+/// delete of a device does. A 404 would tell a client (the
+/// Terraform provider's destroy) that the key is gone, while the
+/// key still recovers the device.
+///
+/// The device's row is locked before the key's: the order of the
+/// delete of a device, whose recovery keys go with it.
+pub async fn delete_recovery_key_checked(
   id: &RecoveryKeyId,
-  managed_groups: Option<std::collections::HashSet<String>>,
+  check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<RecoveryKeyRecord> {
-  let managed_groups = managed_groups
-    .map(|groups| groups.into_iter().collect::<Vec<_>>());
-  sqlx::query(
-    "DELETE FROM recovery_keys r USING devices d
-     WHERE r.id = $1 AND d.id = r.device_id
-       AND ($2::text[] IS NULL
-         OR within_groups(d.groups, $2))
-     RETURNING r.*",
+  let id = parse_id::<RecoveryKeyId>(&id.0)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  // A key never moves to another device, so the device read here
+  // without a lock is the one that the next step locks.
+  let device_id: uuid::Uuid = sqlx::query_scalar(
+    "SELECT device_id FROM recovery_keys WHERE id = $1",
   )
-  .bind(parse_id::<RecoveryKeyId>(&id.0)?)
-  .bind(managed_groups)
-  .fetch_optional(pool())
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query for recovery key")?
+  .context("No recovery key matching given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  check(
+    &super::device::lock_device_groups(&mut tx, device_id).await?,
+  )?;
+  let key = sqlx::query(
+    "DELETE FROM recovery_keys WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
   .await
   .context("Failed to delete recovery key")?
   .as_ref()
   .map(recovery_key_record)
   .context("No recovery key matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(key)
 }
 
-/// [delete_recovery_key] for many keys: those of devices outside
-/// `managed_groups` are left out (the batch rule).
+/// The delete of many recovery keys: the keys of devices outside
+/// `managed_groups` are left out (the batch rule), where
+/// [delete_recovery_key_checked] refuses one.
 pub async fn batch_delete_recovery_keys(
   ids: &[RecoveryKeyId],
   managed_groups: Option<std::collections::HashSet<String>>,

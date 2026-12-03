@@ -529,8 +529,9 @@ pub async fn create_device(
 
 /// The device's groups, its row locked for the write in `tx`: what
 /// the identity scope of a write is checked on (see
-/// [update_device_checked]). 404 for an unknown device.
-async fn lock_device_groups(
+/// [update_device_checked], and the delete of one of the device's
+/// recovery keys). 404 for an unknown device.
+pub(super) async fn lock_device_groups(
   tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
   id: uuid::Uuid,
 ) -> mogh_error::Result<Vec<String>> {

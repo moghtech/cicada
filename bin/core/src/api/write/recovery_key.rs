@@ -99,9 +99,15 @@ impl Resolve<WriteArgs> for DeleteRecoveryKey {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::DeviceCredential)?;
-    query::recovery_key::delete_recovery_key(
+    // A key of a device outside the caller's reach is refused (403),
+    // as the delete of the device is: a 404 would read as "already
+    // gone" while the key still recovers the device.
+    query::recovery_key::delete_recovery_key_checked(
       &self.id,
-      access.group_entries(Capability::DeviceCredential),
+      |groups| {
+        access
+          .ensure_reaches_target(Capability::DeviceCredential, groups)
+      },
     )
     .await
   }

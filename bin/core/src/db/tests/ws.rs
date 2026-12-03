@@ -538,12 +538,15 @@ async fn referenced_filesystems_resolve_each_reference() {
 /// published):
 /// - A policy write ([crate::ws::events::AccessChange]) sends the
 ///   catch-all event only to the devices whose mounts it grants or
-///   revokes a filesystem or environment for, or a path entry
-///   inside a filesystem they mount, never to a device outside the
-///   policy's groups (before or after the write), nor to one whose
-///   mounts are served the same (a grant of something it does not
-///   mount, a write toggle). Every resolution also replaces the
-///   connection's interest.
+///   revokes a filesystem or environment for, and a filesystem's own
+///   event to the devices it grants, moves or revokes a path entry
+///   for inside a filesystem they stay subscribed to (one event for
+///   each such filesystem, never the catch-all, which would run the
+///   hooks of every FUSE mount of the device). Nothing goes to a
+///   device outside the policy's groups (before or after the write),
+///   nor to one whose mounts are served the same (a grant of
+///   something it does not mount, a write toggle). Every resolution
+///   also replaces the connection's interest.
 /// - The restore of an archived filesystem reaches, as its own
 ///   event, the devices mounting it (they keep the archived
 ///   filesystem in their interest), while writes to it announce
@@ -806,13 +809,38 @@ async fn ws_policy_change_suite() {
   let folder =
     |filesystem: &cicada_client::entities::filesystem::FilesystemRecord,
      name: &str| format!("{}/{name}/*", filesystem.id.0);
+  // The filesystems of the events pending for a connection, sorted:
+  // each event is a filesystem's own, never the catch-all, which
+  // would run the hooks of every FUSE mount of the device.
+  let filesystem_events = |conn: &DeviceConnection| {
+    let mut ids = pending(conn)
+      .into_iter()
+      .map(|event| match event {
+        ChangeEvent::FilesystemChanged { id } => id.0,
+        other => panic!("a filesystem's own event, not {other:?}"),
+      })
+      .collect::<Vec<_>>();
+    ids.sort();
+    ids
+  };
+  let ids =
+    |filesystems: &[&cicada_client::entities::filesystem::FilesystemRecord]| {
+      let mut ids = filesystems
+        .iter()
+        .map(|filesystem| filesystem.id.0.clone())
+        .collect::<Vec<_>>();
+      ids.sort();
+      ids
+    };
   // One folder of the first filesystem in place of the whole of
   // it. Both devices mount it: it stays subscribed (a path entry
   // reaches into it), and its mounts are served that folder alone.
+  // Each device hears of that filesystem alone: device a's mount of
+  // the second one serves the same.
   dispatch(entries(vec![folder(&fs_a, "certs"), fs_b.id.0.clone()]))
     .await;
-  assert_eq!(pending(&conn_a), all);
-  assert_eq!(pending(&conn_b), all);
+  assert_eq!(filesystem_events(&conn_a), ids(&[&fs_a]));
+  assert_eq!(filesystem_events(&conn_b), ids(&[&fs_a]));
   assert!(
     registry::lock(&conn_b.interest)
       .filesystems
@@ -822,8 +850,8 @@ async fn ws_policy_change_suite() {
   // what its device reads no more, with nothing else to tell it.
   dispatch(entries(vec![folder(&fs_a, "creds"), fs_b.id.0.clone()]))
     .await;
-  assert_eq!(pending(&conn_a), all);
-  assert_eq!(pending(&conn_b), all);
+  assert_eq!(filesystem_events(&conn_a), ids(&[&fs_a]));
+  assert_eq!(filesystem_events(&conn_b), ids(&[&fs_a]));
   // The same entries written again: served the same.
   dispatch(entries(vec![folder(&fs_a, "creds"), fs_b.id.0.clone()]))
     .await;
@@ -835,12 +863,22 @@ async fn ws_policy_change_suite() {
     folder(&fs_b, "conf"),
   ]))
   .await;
-  assert_eq!(pending(&conn_a), all);
+  assert_eq!(filesystem_events(&conn_a), ids(&[&fs_b]));
   assert!(pending(&conn_b).is_empty());
-  // Both whole again.
+  // Both whole again: device a hears of both filesystems.
+  dispatch(entries(vec![fs_a.id.0.clone(), fs_b.id.0.clone()])).await;
+  assert_eq!(filesystem_events(&conn_a), ids(&[&fs_a, &fs_b]));
+  assert_eq!(filesystem_events(&conn_b), ids(&[&fs_a]));
+  // A folder of the first filesystem and the second one revoked in
+  // one write: device a's mounts lose a filesystem, which takes the
+  // catch-all event; device b, mounting the first one alone, hears
+  // of it alone. The same back.
+  dispatch(entries(vec![folder(&fs_a, "certs")])).await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(filesystem_events(&conn_b), ids(&[&fs_a]));
   dispatch(entries(vec![fs_a.id.0.clone(), fs_b.id.0.clone()])).await;
   assert_eq!(pending(&conn_a), all);
-  assert_eq!(pending(&conn_b), all);
+  assert_eq!(filesystem_events(&conn_b), ids(&[&fs_a]));
 
   // ==== devices declaring their mounts during a policy write ====
 

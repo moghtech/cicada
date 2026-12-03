@@ -13,7 +13,7 @@ use cicada_client::{
       GetEncryptionKeyUsage, GetEncryptionKeyUsageResponse,
       GetEnvironmentEnvFile, GetEnvironmentSecrets,
       GetEnvironmentsFingerprint, GetHealth, GetNode, ListArchive,
-      ListSecrets, ListUsers, Search,
+      ListSecrets, ListUsers, MAX_KEYS, Search,
     },
     write::{
       CreateEnvironment, CreateFilesystem, CreatePolicy,
@@ -49,7 +49,7 @@ use crate::{
 
 use super::{
   MAX_ENVIRONMENT_REFERENCE_BYTES, MAX_REQUEST_ENVIRONMENTS,
-  MAX_REQUEST_KEYS, ReadRequest, dispatch,
+  ReadRequest, dispatch,
 };
 
 /// A freshly created user client (usernames are unique across the
@@ -401,10 +401,13 @@ async fn read_with_keys(
 ///   named secret, for a new secret with a named name, and when
 ///   that secret goes to the archive. A secret of the parent
 ///   environment and a new name of a secret are the same;
+/// - the fingerprint with `keys` that select every secret is the
+///   fingerprint with no `keys`, which is the hash of the lines of
+///   the environments and of the secrets of the default listing;
 /// - a name must be the same as the name of the secret, also in
 ///   its capital letters. `local_only` and two environments in one
 ///   request have the same selection;
-/// - MAX_REQUEST_KEYS names are served. One more name is a 400 for
+/// - MAX_KEYS names are served. One more name is a 400 for
 ///   each of the three reads. A name that is longer than the name
 ///   of a secret is also a 400, and a name with a NUL character.
 ///   The error does not contain a name.
@@ -508,6 +511,56 @@ pub(crate) async fn environment_keys_suite() {
     read_with_keys(&admin, &environments, &["LATE"]).await;
   assert!(none.is_empty(), "{none:?}");
   assert_eq!(none_file, "");
+  // Keys that select every local secret (in any sequence, and with
+  // a name of no secret) give the fingerprint without keys: the
+  // filter alone changes nothing, also for the secrets of the
+  // parent environment.
+  let (_, _, every_print) = read_with_keys(
+    &admin,
+    &environments,
+    &["SHARED", "NOPE", "PARENT_ONLY", "DB_PASSWORD", "API_KEY"],
+  )
+  .await;
+  assert_eq!(every_print, each_print);
+  // The fingerprint without keys is the one the default secret
+  // listing gave before the fingerprint read the secrets' stamps
+  // alone: the hash of a line for each environment (root first),
+  // then a line for each secret in the order of the listing (no
+  // secret mapping here).
+  let chain_ids = query::environment::expand_with_ancestors(
+    std::slice::from_ref(&prod),
+  )
+  .await
+  .unwrap()
+  .into_iter()
+  .map(|environment| environment.id)
+  .collect::<Vec<_>>();
+  let mut lines = chain_ids
+    .iter()
+    .map(|id| format!("environment {}\n", id.0))
+    .collect::<String>();
+  for secret in query::secret::list_secrets(
+    &chain_ids,
+    &[],
+    Page::api(Some(0), None),
+    Default::default(),
+  )
+  .await
+  .unwrap()
+  {
+    lines.push_str(&format!(
+      "secret {} {} {}\n",
+      secret.environment.0, secret.id.0, secret.updated_at
+    ));
+  }
+  let listed = {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(lines.as_bytes())
+      .iter()
+      .map(|byte| format!("{byte:02x}"))
+      .collect::<String>()
+  };
+  assert_eq!(each_print, listed, "{lines}");
 
   // The fingerprint with keys does not move for a change of a
   // secret that the keys do not name.
@@ -667,13 +720,11 @@ pub(crate) async fn environment_keys_suite() {
   );
 
   // The bounds of the keys.
-  let at_the_cap =
-    vec![String::from("DB_PASSWORD"); MAX_REQUEST_KEYS];
+  let at_the_cap = vec![String::from("DB_PASSWORD"); MAX_KEYS];
   for request in reads_with_keys(&environments, &at_the_cap) {
     read(request, &admin).await.unwrap();
   }
-  let one_more =
-    vec![String::from("DB_PASSWORD"); MAX_REQUEST_KEYS + 1];
+  let one_more = vec![String::from("DB_PASSWORD"); MAX_KEYS + 1];
   let too_long =
     vec!["k".repeat(crate::names::MAX_SECRET_NAME_BYTES + 1)];
   let with_nul = vec![String::from("DB_PASSWORD\0")];

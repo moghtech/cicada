@@ -702,45 +702,33 @@ fn check_environment_references(
   Ok(())
 }
 
-/// The maximum number of secret names in the `keys` of an
-/// environment export or of a fingerprint.
-pub(crate) const MAX_REQUEST_KEYS: usize = 1024;
+// A name in `keys` is the name of a secret: the bound that the
+// clients examine (`MAX_KEY_BYTES`, `check_keys`) is the bound of a
+// secret name. The build stops if the two go apart.
+const _: () =
+  assert!(MAX_KEY_BYTES == crate::names::MAX_SECRET_NAME_BYTES);
 
-/// Refuses (400) the `keys` of an environment read with more than
-/// [MAX_REQUEST_KEYS] names. A name that is longer than the name of
-/// a secret is also a 400 ([crate::names::MAX_SECRET_NAME_BYTES]).
-/// A name with a NUL character is a 400: the database cannot
-/// compare such a name. The error does not contain a name.
+/// Refuses (400) the `keys` of an environment read that
+/// [check_keys] refuses: more than [MAX_KEYS] names, a name that is
+/// longer than the name of a secret ([MAX_KEY_BYTES]), or a name
+/// with a NUL character, which the database cannot compare.
+/// Periphery and the application loader examine their `keys=` with
+/// the same function. The error does not contain a name.
 fn check_secret_keys(keys: &[String]) -> mogh_error::Result<()> {
   use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
-  if keys.len() > MAX_REQUEST_KEYS {
-    return Err(
-      anyhow!(
-        "Too many keys: {}, at most {MAX_REQUEST_KEYS}",
-        keys.len()
-      )
-      .status_code(axum::http::StatusCode::BAD_REQUEST),
-    );
-  }
-  if keys
-    .iter()
-    .any(|key| key.len() > crate::names::MAX_SECRET_NAME_BYTES)
-  {
-    return Err(
-      anyhow!(
-        "A key is too long: at most {} bytes",
-        crate::names::MAX_SECRET_NAME_BYTES
-      )
-      .status_code(axum::http::StatusCode::BAD_REQUEST),
-    );
-  }
-  if keys.iter().any(|key| key.contains('\0')) {
-    return Err(
-      anyhow!("A key has a NUL character")
-        .status_code(axum::http::StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(())
+  let Err(refusal) = check_keys(keys) else {
+    return Ok(());
+  };
+  let error = match refusal {
+    KeysRefusal::TooMany(count) => {
+      anyhow!("Too many keys: {count}, at most {MAX_KEYS}")
+    }
+    KeysRefusal::TooLong(_) => {
+      anyhow!("A key is too long: at most {MAX_KEY_BYTES} bytes")
+    }
+    KeysRefusal::Nul => anyhow!("A key has a NUL character"),
+  };
+  Err(error.status_code(axum::http::StatusCode::BAD_REQUEST))
 }
 
 /// The records of an environment export refused on the

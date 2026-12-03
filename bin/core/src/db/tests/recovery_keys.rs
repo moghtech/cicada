@@ -300,7 +300,10 @@ pub(super) async fn device_key_expiry_suite() {
 /// key held elsewhere rolls back, and a new key that is no Ed25519
 /// public key is refused before anything is touched: the recovery
 /// key stays unused), closes the sessions on the old keys, and
-/// works once. Deleting the device deletes its recovery keys.
+/// works once. A scoped delete of a key whose device is out of the
+/// caller's reach is refused (403, also when the device moves out
+/// of reach during the delete), never the 404 of a missing key.
+/// Deleting the device deletes its recovery keys.
 ///
 /// [RecoverDevice]: cicada_client::api::write::RecoverDevice
 pub(super) async fn recovery_keys_suite() {
@@ -908,6 +911,111 @@ pub(super) async fn recovery_keys_suite() {
   .unwrap();
   assert_eq!(deleted.len(), 2);
   assert!(list(&device).await.unwrap().is_empty());
+
+  // ==== a scoped delete: refused out of reach, never "gone" ====
+
+  // A manager of the devices of `recovery-ops`. The key of a device
+  // outside them is refused (403) and stays: a 404 would tell the
+  // caller (the Terraform provider's destroy) that the key is gone
+  // while it still recovers its device.
+  let scoped_policy = super::delegation::grant(
+    "recovery-scoped-managers",
+    &["recovery-scoped-manager"],
+    &["device-manager"],
+    &[],
+    &[],
+    &[],
+    &[],
+    &["recovery-ops"],
+  )
+  .await;
+  let manager = user_client(
+    "recovery-scoped-manager",
+    false,
+    vec![String::from("recovery-scoped-manager")],
+  )
+  .await;
+  let device_in = |name: &str, group: &str| {
+    query::device::create_device(CreateDevice {
+      name: String::from(name),
+      public_keys: Vec::new(),
+      enabled: true,
+      groups: vec![String::from(group)],
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
+    })
+  };
+  let ops_device = device_in("recovery-ops-device", "recovery-ops")
+    .await
+    .unwrap();
+  let outside_device =
+    device_in("recovery-outside-device", "recovery-outside")
+      .await
+      .unwrap();
+  let key_of = async |device: &DeviceRecord| {
+    CreateRecoveryKey {
+      device: device.id.clone(),
+      expires: 0,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap()
+    .created
+  };
+  let outside_key = key_of(&outside_device).await;
+  let err = DeleteRecoveryKey {
+    id: outside_key.id.clone(),
+  }
+  .resolve(&write_args(manager.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert_eq!(list(&outside_device).await.unwrap().len(), 1);
+  // Within reach the key goes, and then it is the 404 of an
+  // unknown key.
+  let ops_key = key_of(&ops_device).await;
+  let deleted = DeleteRecoveryKey {
+    id: ops_key.id.clone(),
+  }
+  .resolve(&write_args(manager.clone()))
+  .await
+  .unwrap();
+  assert_eq!(deleted.id.0, ops_key.id.0);
+  let err = DeleteRecoveryKey {
+    id: ops_key.id.clone(),
+  }
+  .resolve(&write_args(manager.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  // The device moved out of reach between the early read and the
+  // delete: refused on the locked row, and the key stays.
+  let raced_key = key_of(&ops_device).await;
+  let result = super::delegation::changed_meanwhile(
+    "SELECT 1 FROM devices WHERE id = $1 FOR UPDATE",
+    "UPDATE devices SET groups = ARRAY['recovery-outside']
+     WHERE id = $1",
+    crate::db::sql::id_uuid(&ops_device.id).unwrap(),
+    {
+      let (delete, args) = (
+        DeleteRecoveryKey {
+          id: raced_key.id.clone(),
+        },
+        write_args(manager.clone()),
+      );
+      async move { delete.resolve(&args).await }
+    },
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(list(&ops_device).await.unwrap().len(), 1);
+  for scoped in [ops_device, outside_device] {
+    query::device::delete_device(scoped.id.0).await.unwrap();
+  }
+  query::policy::delete_policy(scoped_policy.id)
+    .await
+    .unwrap();
 
   // ==== deleted with the device ====
 
