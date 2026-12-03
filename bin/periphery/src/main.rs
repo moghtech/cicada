@@ -26,6 +26,7 @@ mod mount;
 mod options;
 mod ready;
 mod secrets;
+mod spec;
 mod swarm;
 mod ws;
 
@@ -111,8 +112,10 @@ async fn app() -> anyhow::Result<()> {
     // The Swarm secret driver, when one is configured, opens its
     // socket before anything slow: a plugin directory which is not
     // there, or a name another periphery of the node serves, fails
-    // the start at once. What it is asked for before the mounts
-    // hold their files is refused, and the engine asks again.
+    // the start at once. A request that comes before the mounts
+    // start waits for them, within the time of a request (see
+    // declared::swarm::file): the engine takes a refusal as final
+    // for the task, and an update with such a task stops.
     driver = swarm::start()?;
 
     // Init the device + log its public key. Crashes here on an
@@ -230,20 +233,50 @@ fn auto_shutdown_duration(
 }
 
 /// Resolves `duration` after every configured mount first reported
-/// ready (see [ready::wait_ready]); never, when disabled. The delay
+/// ready (see [ready::wait_settled]); never, when disabled. The delay
 /// is counted from readiness rather than process start, so a slow
 /// first sync (Core unreachable, onboarding pending) can never eat
 /// into the window the consuming app gets to read its config.
-async fn auto_shutdown_after(duration: Option<Duration>) {
+///
+/// A Periphery that cannot get each mount ready also stops: the
+/// delay then counts from the first cause in the refused marker that
+/// only a restart clears (a spec that Periphery cannot read, a mount
+/// given up). Its other mounts synced their secrets, and this timer
+/// keeps them from staying on the host (Max, 2026-12-02). The result
+/// tells from when the delay counted, for the line of the shutdown.
+async fn auto_shutdown_after(
+  duration: Option<Duration>,
+) -> &'static str {
+  auto_shutdown_once_settled(duration, ready::wait_settled()).await
+}
+
+/// [auto_shutdown_after], with the wait for the start of the delay
+/// (`settled`). A test gives a wait of its own.
+async fn auto_shutdown_once_settled(
+  duration: Option<Duration>,
+  settled: impl std::future::Future<Output = ready::Settled>,
+) -> &'static str {
   let Some(duration) = duration else {
     return std::future::pending().await;
   };
-  ready::wait_ready().await;
-  info!(
-    "All mounts are ready | auto shutdown in {}s",
-    duration.as_secs()
-  );
+  let since = match settled.await {
+    ready::Settled::Ready => {
+      info!(
+        "All mounts are ready | auto shutdown in {}s",
+        duration.as_secs()
+      );
+      "since all mounts became ready"
+    }
+    ready::Settled::RefusedForGood => {
+      warn!(
+        "Periphery cannot get each mount ready, and the refused marker tells why | auto shutdown in {}s, so that the secrets of the other mounts do not stay on this host",
+        duration.as_secs()
+      );
+      "since a mount or a hook could not be set up"
+    }
+  };
   tokio::time::sleep(duration).await;
+  since
 }
 
 /// Marks the process non-dumpable (`PR_SET_DUMPABLE = 0`). The
@@ -318,8 +351,8 @@ async fn run(
     tokio::select! {
       _ = sigterm.recv() => warn!("Received SIGTERM, unmounting filesystems..."),
       _ = sigint.recv() => warn!("Received SIGINT, unmounting filesystems..."),
-      _ = auto_shutdown_after(auto_shutdown) => warn!(
-        "Auto shutdown: {} elapsed since all mounts became ready, unmounting filesystems...",
+      since = auto_shutdown_after(auto_shutdown) => warn!(
+        "Auto shutdown: {} elapsed {since}, unmounting filesystems...",
         config.auto_shutdown.trim()
       ),
     }

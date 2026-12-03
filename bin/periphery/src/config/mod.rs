@@ -1,5 +1,8 @@
 use std::{
-  ffi::OsString, path::PathBuf, sync::OnceLock, time::Duration,
+  ffi::OsString,
+  path::PathBuf,
+  sync::{Mutex, OnceLock},
+  time::Duration,
 };
 
 use anyhow::Context as _;
@@ -165,10 +168,30 @@ fn unparsed(
     "Failed to parse options from {kind} spec: '{spec}' | {e:#}"
   );
   warn!("{failed}");
+  UNREAD_SPECS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .push(format!("{kind} spec {position} '{spec}'"));
   crate::ready::spec_refused(
     &format!("{kind} spec {position}"),
     &failed,
   );
+}
+
+/// The mount specs of the configuration that Periphery could not
+/// read ([unparsed]), each as `<kind> spec <position> '<label>'`.
+static UNREAD_SPECS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Gets the mount specs of the configuration that Periphery could
+/// not read, as the log names them (`filesystem spec 2
+/// 'app|kind=nfs'`). Such a spec gives no mount. A Periphery with
+/// declared mounts names them when no mount of its configuration is
+/// in operation (refer to [crate::mount::mounts]).
+pub fn unread_mount_specs() -> Vec<String> {
+  UNREAD_SPECS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()
 }
 
 /// The mount options, only if they have already been loaded.

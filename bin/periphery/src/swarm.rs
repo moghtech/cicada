@@ -26,11 +26,11 @@
 //! secrets.
 //!
 //! Swarm does not accept an empty value, or a value of more than
-//! [MAX_SECRET_SIZE] bytes. The driver gives an error for such a
-//! file. Each response is for one task only (`DoNotReuse`). As a
-//! result, a task that starts after a change gets the new contents.
-//! With the label `cicada.restart`, Periphery restarts the services
-//! that use the secret after a change.
+//! [crate::declared::swarm::MAX_SECRET_SIZE] bytes. The driver gives
+//! an error for such a file. Each response is for one task only
+//! (`DoNotReuse`). As a result, a task that starts after a change
+//! gets the new contents. With the label `cicada.restart`, Periphery
+//! restarts the services that use the secret after a change.
 //!
 //! The driver gives a file only from a mount that completed a sync
 //! after this Periphery started. The server accepts no connection
@@ -77,15 +77,7 @@ use zeroize::Zeroizing;
 use crate::{
   config::periphery_config,
   declared::swarm::{Asked, Source},
-  filesystem::{
-    safe::{self, FileRead},
-    target::{self, Target},
-  },
 };
-
-/// The largest value that Swarm accepts for a secret, in bytes.
-/// Swarm rejects a value of `500 * 1024` bytes or more.
-pub const MAX_SECRET_SIZE: u64 = 500 * 1024 - 1;
 
 /// The longest name of a driver, in characters.
 const MAX_NAME_LEN: usize = 64;
@@ -151,8 +143,9 @@ pub struct Driver {
 impl Driver {
   /// Gets the driver from `config`. The result is `None` when
   /// `swarm_secret_driver` is empty. A name that is not permitted
-  /// is an error, and a plugin directory that is not an absolute
-  /// path is an error.
+  /// is an error, a plugin directory that is not an absolute path
+  /// is an error, and a `container_host` that Periphery cannot read
+  /// is an error.
   pub fn from_config(
     config: &PeripheryConfig,
   ) -> anyhow::Result<Option<Driver>> {
@@ -166,6 +159,17 @@ impl Driver {
       return Err(anyhow::anyhow!(
         "Invalid swarm_plugin_directory in periphery config: {directory:?} is not an absolute path"
       ));
+    }
+    // The driver reads the list of the secrets and restarts services
+    // through the API of the engine. A driver usually has no hook,
+    // which examines the setting when the hooks are read: without
+    // this check, a value that Periphery cannot read gave one warning
+    // and no list and no restart for the life of the process. A blank
+    // value finds the socket of the engine, if there is one.
+    if !config.container_host.trim().is_empty() {
+      crate::hooks::ContainerHost::configured(
+        &config.container_host,
+      )?;
     }
     Ok(Some(Driver {
       name: name.to_string(),
@@ -803,13 +807,6 @@ async fn get_secret(
   }
 }
 
-/// Tells if `name` is one of the names that the sync and the
-/// markers use in a mount: `.cicada-base`, `.<file>.cicada-sync`,
-/// `.cicada-move-<n>`, `.<file>.cicada-revoked`, `.cicada-ready`.
-pub(crate) fn internal(name: &str) -> bool {
-  name.starts_with('.') && name.contains(".cicada-")
-}
-
 /// Reads the file of a secret from the mount of its source
 /// ([crate::declared::swarm::file]). `asked` has the labels of the
 /// secret. The driver gives a file only from a mount that completed
@@ -824,89 +821,6 @@ fn mount_file(
   }
   crate::declared::swarm::warn_if_no_restart(asked);
   crate::declared::swarm::file(source)
-}
-
-/// Reads a file with `read`, if the mount of the file gives files
-/// at this time. `refused` tells the state of that mount: `None`
-/// for a mount that gives files, and the cause for each other
-/// mount. The result is then that cause.
-///
-/// The function gets the state again after the read. Core can
-/// reject a mount while the read operates, and the mount then
-/// clears its files. The state of the mount after the read tells if
-/// the driver gives the contents.
-pub(crate) fn checked_read(
-  refused: impl Fn() -> Option<String>,
-  read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, String>,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-  if let Some(why) = refused() {
-    return Err(why);
-  }
-  let contents = read();
-  match refused() {
-    Some(why) => Err(why),
-    None => contents,
-  }
-}
-
-/// Reads the file at `path` of the mount at `mountpoint`, with the
-/// mount root `root`. The path is the mountpoint (an environment
-/// file) or is below it. The read does not follow a symbolic link,
-/// and does not see a file while the sync rewrites it
-/// ([safe::read_file_whole]).
-pub(crate) fn read_in(
-  path: &Path,
-  mountpoint: &Path,
-  root: &Path,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-  let absent = || format!("there is no file at {path:?}");
-  let target = match Target::resolve(mountpoint, root) {
-    Ok(target) => target,
-    Err(e) if target::missing(&e) => return Err(absent()),
-    Err(e) => {
-      return Err(format!("failed to reach {mountpoint:?}: {e:#}"));
-    }
-  };
-  let below = path.strip_prefix(mountpoint).map_err(|_| {
-    format!("{path:?} is not in the mount at {mountpoint:?}")
-  })?;
-  let read = if below.as_os_str().is_empty() {
-    safe::read_file_whole(
-      &target.parent,
-      Path::new(&target.name),
-      MAX_SECRET_SIZE,
-    )
-  } else {
-    match target.open_dir() {
-      Ok(directory) => {
-        safe::read_file_whole(&directory, below, MAX_SECRET_SIZE)
-      }
-      Err(e) if safe::is_absent(&e) => return Err(absent()),
-      Err(e) => {
-        return Err(format!("failed to open {mountpoint:?}: {e}"));
-      }
-    }
-  };
-  match read {
-    Ok(Some(FileRead::Read { data, .. })) => {
-      if data.is_empty() {
-        Err(format!(
-          "{path:?} is empty, and Swarm accepts no empty secret"
-        ))
-      } else {
-        Ok(data)
-      }
-    }
-    Ok(Some(FileRead::TooLarge { size, .. })) => Err(format!(
-      "{path:?} has {size} bytes, and Swarm accepts less than {} bytes",
-      MAX_SECRET_SIZE + 1
-    )),
-    Ok(Some(FileRead::Linked { .. })) => Err(format!(
-      "{path:?} has other hard links, and is not a file of the mount"
-    )),
-    Ok(None) => Err(absent()),
-    Err(e) => Err(format!("{e:#}")),
-  }
 }
 
 #[cfg(test)]
@@ -975,6 +889,47 @@ mod tests {
       .unwrap_err()
       .to_string();
     assert!(error.contains("swarm_plugin_directory"), "{error}");
+  }
+
+  /// The driver reads the list of the secrets and restarts services
+  /// through the API of the engine. A `container_host` that
+  /// Periphery cannot read stops the start of a driver. A blank
+  /// value finds the socket of the engine, and a Periphery that is
+  /// no driver does not examine the setting here.
+  #[test]
+  fn the_container_host_of_a_driver_is_examined_at_the_start() {
+    let with_host = |name: &str, host: &str| PeripheryConfig {
+      container_host: host.to_string(),
+      ..config(name, "/run/docker/plugins")
+    };
+    for host in [
+      "",
+      "  ",
+      "unix:///var/run/docker.sock",
+      "/var/run/docker.sock",
+      "tcp://swarm-proxy:2375",
+      "http://swarm-proxy:2375",
+    ] {
+      assert!(
+        Driver::from_config(&with_host("cicada", host))
+          .unwrap()
+          .is_some(),
+        "{host}"
+      );
+    }
+    for host in
+      ["tcp//swarm-proxy:2375", "swarm-proxy:2375", "unix://"]
+    {
+      let error = Driver::from_config(&with_host("cicada", host))
+        .unwrap_err()
+        .to_string();
+      assert!(error.contains("Invalid container_host"), "{error}");
+      assert_eq!(
+        Driver::from_config(&with_host("", host)).unwrap(),
+        None,
+        "{host}"
+      );
+    }
   }
 
   /// A server on a socket in a directory of the test. The server
@@ -1262,159 +1217,6 @@ mod tests {
       assert_eq!(status, 400);
       assert!(why.contains("stopped"), "{why}");
     }
-  }
-
-  /// The driver gives the contents of a file only if the mount
-  /// gives files before the read and after the read. If Core
-  /// rejects the mount while the read operates, the driver gives
-  /// the cause, and not the contents.
-  #[test]
-  fn the_state_of_the_mount_after_the_read_decides() {
-    let rejected = || {
-      Some(
-        "Core refuses secret directory billing | not granted"
-          .to_string(),
-      )
-    };
-    let key = || Ok(Zeroizing::new(b"key1".to_vec()));
-
-    // The mount gives files before the read and after the read.
-    let reads = std::cell::Cell::new(0);
-    let read = checked_read(
-      || None,
-      || {
-        reads.set(reads.get() + 1);
-        key()
-      },
-    );
-    assert_eq!(read.unwrap().as_slice(), b"key1");
-    assert_eq!(reads.get(), 1);
-
-    // Core rejects the mount while the read operates: no contents,
-    // also when the read got them.
-    for contents in [key(), Err("there is no file".to_string())] {
-      let asked = std::cell::Cell::new(0);
-      let read = checked_read(
-        || {
-          asked.set(asked.get() + 1);
-          if asked.get() == 1 { None } else { rejected() }
-        },
-        || contents,
-      );
-      assert_eq!(read.unwrap_err(), rejected().unwrap());
-      assert_eq!(asked.get(), 2);
-    }
-
-    // A mount that gives no files: the function does no read.
-    let read = checked_read(rejected, || {
-      panic!("a read of a mount that gives no files")
-    });
-    assert_eq!(read.unwrap_err(), rejected().unwrap());
-
-    // An error of the read stays, if the mount gives files.
-    let read =
-      checked_read(|| None, || Err("there is no file".to_string()));
-    assert_eq!(read.unwrap_err(), "there is no file");
-  }
-
-  /// The driver reads the files of the mounts below the mount
-  /// root. The test uses a file in a directory mount, and the file
-  /// of an environment file mount. The driver gives the cause when
-  /// Swarm cannot accept a file. It does not follow a link out of
-  /// the mount.
-  #[test]
-  fn files_are_read_from_the_mounts() {
-    let root = crate::tests::util::temp_root("swarm-read");
-    let outside = crate::tests::util::temp_root("swarm-read-outside");
-    std::fs::write(outside.join("shadow"), "root:x").unwrap();
-    let directory = root.join("app-config");
-    std::fs::create_dir_all(directory.join("nested")).unwrap();
-    std::fs::write(directory.join("config.yaml"), "db: pw1\n")
-      .unwrap();
-    std::fs::write(directory.join("nested/deep.yaml"), "deep")
-      .unwrap();
-    std::fs::write(directory.join("empty"), "").unwrap();
-    std::fs::write(
-      directory.join("limit"),
-      vec![b'a'; MAX_SECRET_SIZE as usize],
-    )
-    .unwrap();
-    std::fs::write(
-      directory.join("large"),
-      vec![b'a'; MAX_SECRET_SIZE as usize + 1],
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(
-      outside.join("shadow"),
-      directory.join("link"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(
-      &outside,
-      directory.join("linked-dir"),
-    )
-    .unwrap();
-    std::fs::hard_link(
-      outside.join("shadow"),
-      directory.join("hard"),
-    )
-    .unwrap();
-    let env_file = root.join("app/prod/.env");
-    std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
-    std::fs::write(&env_file, "DB_PASSWORD=pw1\n").unwrap();
-
-    let read = |rel: &str| {
-      read_in(&directory.join(rel), &directory, &root)
-        .map(|data| String::from_utf8(data.to_vec()).unwrap())
-    };
-    assert_eq!(read("config.yaml").unwrap(), "db: pw1\n");
-    assert_eq!(read("nested/deep.yaml").unwrap(), "deep");
-    assert_eq!(
-      read("limit").unwrap().len(),
-      MAX_SECRET_SIZE as usize
-    );
-    for (rel, why) in [
-      ("empty", "is empty"),
-      (
-        "large",
-        "has 512000 bytes, and Swarm accepts less than 512000 bytes",
-      ),
-      ("missing", "there is no file"),
-      ("nested", "there is no file"),
-      ("nested/missing/deep.yaml", "there is no file"),
-      // A link is not followed: at the end of the path, or on the
-      // way.
-      ("link", "there is no file"),
-      ("linked-dir/shadow", "there is no file"),
-      ("hard", "other hard links"),
-    ] {
-      let error = read(rel).unwrap_err();
-      assert!(error.contains(why), "{rel}: {error}");
-    }
-    // The file of an environment file mount is its mountpoint.
-    assert_eq!(
-      read_in(&env_file, &env_file, &root).unwrap().to_vec(),
-      b"DB_PASSWORD=pw1\n"
-    );
-    // A mount whose target is not there (its first sync did not
-    // come) has no file.
-    let later = root.join("later");
-    assert!(
-      read_in(&later.join("config.yaml"), &later, &root)
-        .unwrap_err()
-        .contains("there is no file")
-    );
-    assert!(
-      read_in(
-        &root.join("gone/.env"),
-        &root.join("gone/.env"),
-        &root
-      )
-      .unwrap_err()
-      .contains("there is no file")
-    );
-    crate::tests::util::remove_tree(&root).unwrap();
-    crate::tests::util::remove_tree(&outside).unwrap();
   }
 
   /// The server replaces the socket file of a Periphery that

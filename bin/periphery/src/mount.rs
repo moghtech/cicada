@@ -1504,10 +1504,45 @@ fn keep_mounted_with(
   }
 }
 
+/// The warning for a mount whose target is not in the mount root
+/// (`root`) and has a directory on the way that a user other than
+/// root and this Periphery can change
+/// ([crate::filesystem::target::changeable_by_others]). `None` for
+/// a target in the mount root (the walk to it refuses such a
+/// directory, see [crate::filesystem::target]), for a mount with
+/// nothing on the device (a Kubernetes object), and for a path with
+/// no such directory.
+///
+/// Such a path is the operator's choice, so it is told and not
+/// refused. The rule is in the documentation of
+/// `default_mount_root`: an absolute `local=` must sit in
+/// directories that only root or the Periphery user can change.
+fn open_target_warning(mount: &Mount, root: &Path) -> Option<String> {
+  let mountpoint = mount.mountpoint();
+  if mount.object_kind().is_some() || mountpoint.starts_with(root) {
+    return None;
+  }
+  let open =
+    crate::filesystem::target::changeable_by_others(mountpoint);
+  if open.is_empty() {
+    return None;
+  }
+  let open = open
+    .iter()
+    .map(|(dir, cause)| format!("{dir:?} ({cause})"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  Some(format!(
+    "{}: the target {mountpoint:?} is not in the mount root, and a user other than root and this Periphery can change {open} on the way to it | that user can make the target or a directory on the way first, or put a symbolic link there, and get what Periphery writes | an absolute local= outside the mount root must sit in directories that only root or the Periphery user can change: move the target below default_mount_root {root:?}, or into directories of root with no group / other write permission",
+    mount.label()
+  ))
+}
+
 pub async fn mounts() -> anyhow::Result<()> {
-  // Each task resolves to whether it gave up on its mount.
-  let mut handles =
-    FuturesUnordered::<tokio::task::JoinHandle<bool>>::new();
+  // Each task resolves to the name of its mount if it gave up on it.
+  let mut handles = FuturesUnordered::<
+    tokio::task::JoinHandle<Option<String>>,
+  >::new();
 
   let all_options =
     tokio::task::spawn_blocking(filesystem_mount_options).await?;
@@ -1587,6 +1622,10 @@ pub async fn mounts() -> anyhow::Result<()> {
   // from ever retrying. The parse step already logged which spec,
   // and told the refused marker (see crate::ready::spec_refused).
   let mut given_up = configured_specs.saturating_sub(mounts.len());
+  // The mounts of the configuration that could not be set up, by
+  // name: a Periphery with declared mounts names them when none of
+  // its configuration is in operation (see not_in_operation).
+  let mut failed = crate::config::unread_mount_specs();
   let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
     if let Some(refusing) = refusal(i, &mounts) {
@@ -1596,15 +1635,31 @@ pub async fn mounts() -> anyhow::Result<()> {
       // (a consumer waiting on it must not be told it is ready,
       // and is told why by the refused marker) and the process
       // reports it when the others stop.
-      crate::ready::mount_given_up(
-        &format!("{} at {:?}", mount.label(), mount.mountpoint()),
-        &refusing,
-      );
+      let name =
+        format!("{} at {:?}", mount.label(), mount.mountpoint());
+      crate::ready::mount_given_up(&name, &refusing);
+      failed.push(name);
       given_up += 1;
       continue;
     }
     accepted.push(*mount);
   }
+
+  // Told at each start, off the runtime (it reads the metadata of
+  // each directory on the way): a target that a different user can
+  // get to first (see open_target_warning).
+  let checked = accepted.clone();
+  tokio::task::spawn_blocking(move || {
+    for mount in &checked {
+      if let Some(warning) = open_target_warning(
+        mount,
+        &periphery_config().default_mount_root,
+      ) {
+        warn!("{warning}");
+      }
+    }
+  })
+  .await?;
 
   // Before a declared mount can start (see crate::declared::ensure).
   tokio::task::spawn_blocking(crate::declared::prepare).await?;
@@ -1633,18 +1688,15 @@ pub async fn mounts() -> anyhow::Result<()> {
       // ended with no cleanup of its own is cleared before the
       // process stops (see clear_unfinished).
       let unfinished = Unfinished::of(mount.mountpoint());
+      let name = format!("{label} at {:?}", mount.mountpoint());
       keep_mounted(
         &label,
         mount.transport(),
         ready,
         |pending| unfinished.run(|| mount.run(ready, pending)),
-        |giving_up| {
-          crate::ready::mount_given_up(
-            &format!("{label} at {:?}", mount.mountpoint()),
-            giving_up,
-          )
-        },
+        |giving_up| crate::ready::mount_given_up(&name, giving_up),
       )
+      .then_some(name)
     }));
   }
 
@@ -1691,17 +1743,28 @@ pub async fn mounts() -> anyhow::Result<()> {
   // Poll sync tasks for early exit
   while let Some(res) = handles.next().await {
     match res {
-      Ok(true) => given_up += 1,
-      Ok(false) => {}
+      Ok(Some(name)) => {
+        failed.push(name);
+        given_up += 1;
+      }
+      Ok(None) => {}
       Err(e) => error!("Task failure: {e:?}"),
     }
   }
 
-  // A Swarm secret driver gives its secrets until the shutdown
-  // starts: the mounts of its configuration do not end the process.
-  if crate::swarm::is_driver() && !crate::should_shutdown() {
+  // A Swarm secret driver gives its secrets, and a Periphery with
+  // `kubernetes_discover` keeps the objects that the workloads
+  // declare, until the shutdown starts: the mounts of its
+  // configuration do not end the process. The ready marker stays
+  // withheld for a mount that failed (see crate::ready).
+  if !configured_mounts_end_the_process(
+    crate::swarm::is_driver(),
+    crate::declared::kubernetes::enabled(),
+  ) && !crate::should_shutdown()
+  {
     warn!(
-      "No mount of the configuration is in operation ({given_up} could not be set up) | the Swarm secret driver continues to give its secrets"
+      "{}",
+      not_in_operation(crate::swarm::is_driver(), given_up, &failed)
     );
     crate::device::SHUTDOWN.triggered().await;
   }
@@ -1730,6 +1793,48 @@ pub async fn mounts() -> anyhow::Result<()> {
     info!("No mounts are active, exiting...");
     Ok(())
   }
+}
+
+/// Tells if the mounts of the configuration end the process when
+/// none of them is in operation (refer to [mounts]). A Periphery
+/// with declared mounts continues until the shutdown: a Swarm secret
+/// driver (`driver`) gives the secrets of the services, and a
+/// Periphery with `kubernetes_discover` (`discovers`) keeps the
+/// Secrets and ConfigMaps of the workloads. A mount of its
+/// configuration that failed must not stop these (Max, 2026-11-28
+/// for the driver, and 2026-12-02 for `kubernetes_discover`).
+fn configured_mounts_end_the_process(
+  driver: bool,
+  discovers: bool,
+) -> bool {
+  !driver && !discovers
+}
+
+/// The warning of a Periphery with declared mounts when no mount of
+/// its configuration is in operation (refer to [mounts]): how many
+/// could not be set up, what continues, and the names of these
+/// mounts (`failed`). The first two parts are the same for a Swarm
+/// secret driver as before the names came, for who reads them.
+fn not_in_operation(
+  driver: bool,
+  given_up: usize,
+  failed: &[String],
+) -> String {
+  let continues = if driver {
+    "the Swarm secret driver continues to give its secrets"
+  } else {
+    "Periphery continues to keep the Secrets and ConfigMaps that the workloads declare"
+  };
+  let mut warning = format!(
+    "No mount of the configuration is in operation ({given_up} could not be set up) | {continues}"
+  );
+  if !failed.is_empty() {
+    warning.push_str(&format!(
+      " | the mounts that could not be set up: {}",
+      failed.join(", ")
+    ));
+  }
+  warning
 }
 
 /// TRUE if an error stopped the setup of the mount root in [mounts].
@@ -3677,6 +3782,38 @@ pub(crate) mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
+  /// The mounts of the configuration end the process only for a
+  /// Periphery with no declared mounts. A Swarm secret driver and a
+  /// Periphery with `kubernetes_discover` continue until the
+  /// shutdown, with a warning that names the mounts that could not
+  /// be set up. The first two parts of the warning of a driver are as
+  /// before the names came: an e2e check reads them.
+  #[test]
+  fn configured_mounts_do_not_end_a_periphery_with_declared_mounts() {
+    assert!(configured_mounts_end_the_process(false, false));
+    assert!(!configured_mounts_end_the_process(true, false));
+    assert!(!configured_mounts_end_the_process(false, true));
+    assert!(!configured_mounts_end_the_process(true, true));
+
+    let failed = [
+      String::from("filesystem spec 1 'billing-config'"),
+      String::from("kubernetes secret tls at \"apps/web-tls\""),
+    ];
+    assert_eq!(
+      not_in_operation(true, 2, &failed),
+      "No mount of the configuration is in operation (2 could not be set up) | the Swarm secret driver continues to give its secrets | the mounts that could not be set up: filesystem spec 1 'billing-config', kubernetes secret tls at \"apps/web-tls\""
+    );
+    assert_eq!(
+      not_in_operation(false, 1, &failed[1..]),
+      "No mount of the configuration is in operation (1 could not be set up) | Periphery continues to keep the Secrets and ConfigMaps that the workloads declare | the mounts that could not be set up: kubernetes secret tls at \"apps/web-tls\""
+    );
+    // A thread that stopped with a panic has no name.
+    assert_eq!(
+      not_in_operation(false, 0, &[]),
+      "No mount of the configuration is in operation (0 could not be set up) | Periphery continues to keep the Secrets and ConfigMaps that the workloads declare"
+    );
+  }
+
   /// Periphery does not start a mount in the mountpoint of a
   /// different mount, in each sequence of the two specs. The default
   /// directory of an environment contains the default targets of its
@@ -4420,5 +4557,101 @@ pub(crate) mod tests {
     assert_eq!(read(&shared.join("app.conf")), "keep");
 
     std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The start warns for a mount whose target is not in the mount
+  /// root, and has a directory on the way that a different user can
+  /// change: a secret directory, an env file and a tmpfs filesystem
+  /// mount. It does not warn for a target in the mount root, for a
+  /// Kubernetes object, and for a target in directories that only
+  /// root and Periphery can change. The directories are next to the
+  /// test binary, on a disk of the test user.
+  #[test]
+  fn a_target_that_a_different_user_can_get_first_is_told() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-open-targets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = |name: &str, mode: u32| {
+      let path = base.join(name);
+      std::fs::create_dir_all(&path).unwrap();
+      std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap();
+      path
+    };
+    let open = dir("open", 0o1777);
+    let closed = dir("closed", 0o755);
+    std::fs::set_permissions(
+      &base,
+      std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let root = dir("root", 0o755);
+    let environment = |spec: String| {
+      Mount::Environment(Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&spec).unwrap(),
+      )))
+    };
+    let filesystem = |mountpoint: PathBuf| {
+      Mount::Filesystem(Box::leak(Box::new(
+        crate::tests::util::filesystem_options(mountpoint),
+      )))
+    };
+    // Only the directories of the test count: the ones above them
+    // are the host's.
+    let warned = |mount: Mount| {
+      open_target_warning(&mount, &root).filter(|warning| {
+        warning.contains(&format!(
+          "{open:?} (writable by each user, mode 1777)"
+        ))
+      })
+    };
+
+    for mount in [
+      environment(format!(
+        "app/prod|local={}",
+        open.join("secrets").display()
+      )),
+      environment(format!(
+        "app/prod|kind=file|local={}",
+        open.join("app.env").display()
+      )),
+      filesystem(open.join("conf")),
+    ] {
+      let warning = warned(mount).expect("a warning");
+      assert!(
+        warning.starts_with(&format!("{}: the target ", mount.label()))
+          && warning.contains("must sit in directories that only root or the Periphery user can change"),
+        "{warning}"
+      );
+    }
+    for mount in [
+      environment(format!(
+        "app/prod|local={}",
+        closed.join("secrets").display()
+      )),
+      environment(String::from("app/prod|local=secrets")),
+      filesystem(root.join("conf")),
+      environment(String::from(
+        "app/prod|kind=kubernetes|namespace=apps",
+      )),
+    ] {
+      assert_eq!(warned(mount), None, "{}", mount.label());
+    }
+    // In the mount root: the walk to the target refuses such a
+    // directory, and the start does not warn.
+    let open_root = dir("root/open", 0o777);
+    assert_eq!(
+      open_target_warning(&filesystem(open_root.join("conf")), &root),
+      None
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
   }
 }

@@ -77,13 +77,18 @@ pub const REVOKED_ANNOTATION: &str = "cicada.moghtech.com/revoked";
 /// carries that its mount no longer sets (a dropped `remote=`) is
 /// removed along with a sync.
 const ANNOTATION_PREFIX: &str = "cicada.moghtech.com/";
-/// The number of workloads that one request of a list gets.
+/// The number of items that one request of a list gets, unless a
+/// page of this size is larger than [LIST_LIMIT]
+/// ([Kubernetes::list_pages]).
 const LIST_PAGE: usize = 100;
 /// The largest answer of a list request that Periphery reads, in
-/// bytes.
+/// bytes. One object is far smaller: the store of the API server
+/// takes about 1.5 MiB for an object, and its JSON can have six
+/// bytes for one byte of it (a control character as `\u0001`).
 const LIST_LIMIT: usize = 32 << 20;
 /// The time after which the API server ends a watch. Periphery then
-/// reads the list again.
+/// watches again from the last resource version of the watch
+/// ([Kubernetes::watch_workloads]).
 const WATCH_SECONDS: u64 = 300;
 /// The largest event of a watch that Periphery reads, in bytes.
 const WATCH_EVENT_LIMIT: usize = 4 << 20;
@@ -962,12 +967,6 @@ impl Kubernetes {
       debug!("The mount of the {target} was told to stop: no delete");
       return Ok(());
     }
-    let mut options =
-      json!({ "kind": "DeleteOptions", "apiVersion": "v1" });
-    if let Some(version) = &object.metadata.resource_version {
-      options["preconditions"] =
-        json!({ "resourceVersion": version });
-    }
     for (key, value) in &object.data {
       changes.remove_entry(
         Path::new(key),
@@ -978,11 +977,9 @@ impl Kubernetes {
       changes.remove_entry(Path::new(key), true);
     }
     let (status, answer) = self
-      .send(
-        Method::DELETE,
-        &target.path(),
-        Some(("application/json", options.to_string())),
-        DEFAULT_TIMEOUT,
+      .delete_at(
+        target,
+        object.metadata.resource_version.as_deref(),
         &what,
       )
       .await?;
@@ -991,6 +988,92 @@ impl Kubernetes {
       return Ok(());
     }
     Err(refusal(&what, status, &answer))
+  }
+
+  /// Deletes the object of `target`, which no workload declares any
+  /// more. A workload that declared it is possibly still in the
+  /// cluster, as an owner of the object: Kubernetes then does not
+  /// delete the object, and the object keeps the keys of a source
+  /// that Periphery does not sync any more. A revocation in Cicada
+  /// does not get to it (refer to [crate::declared::kubernetes]).
+  ///
+  /// The function deletes only an object that Periphery made for
+  /// workloads: it has the label of Periphery ([MANAGED_BY_LABEL]),
+  /// and a workload as an owner ([OwnerKind]). An object of a mount
+  /// of the configuration has no such owner. The delete has the
+  /// version that the function read as its condition. The mount of
+  /// the object was told to stop before, and a sync of it that was in
+  /// progress possibly wrote the object after the read: the function
+  /// then reads the object again, [UNDECLARED_TRIES] times at most.
+  pub async fn delete_undeclared(
+    &self,
+    target: &ObjectTarget,
+  ) -> anyhow::Result<Undeclared> {
+    let what = format!("delete of the {target}");
+    for _ in 0..UNDECLARED_TRIES {
+      let Some(object) = self.get_object(target).await? else {
+        return Ok(Undeclared::Absent);
+      };
+      if ensure_managed(&object, target).is_err() {
+        return Ok(Undeclared::Kept("Periphery did not make it"));
+      }
+      let of_a_workload = object
+        .metadata
+        .owner_references
+        .iter()
+        .any(|reference| OwnerKind::of(reference).is_some());
+      if !of_a_workload {
+        return Ok(Undeclared::Kept(
+          "it has no workload as its owner",
+        ));
+      }
+      let (status, answer) = self
+        .delete_at(
+          target,
+          object.metadata.resource_version.as_deref(),
+          &what,
+        )
+        .await?;
+      match status {
+        status if status.is_success() => {
+          return Ok(Undeclared::Deleted);
+        }
+        StatusCode::NOT_FOUND => return Ok(Undeclared::Absent),
+        // A write after the read: the version is different.
+        StatusCode::CONFLICT => {}
+        status => return Err(refusal(&what, status, &answer)),
+      }
+    }
+    Err(anyhow!(
+      "{what}: the object changed before each of {UNDECLARED_TRIES} deletes"
+    ))
+  }
+
+  /// Sends the delete of the object of `target`, with the resource
+  /// version `version` as its condition: the delete applies only to
+  /// the object as Periphery read it. The result is the status and
+  /// the start of the answer.
+  async fn delete_at(
+    &self,
+    target: &ObjectTarget,
+    version: Option<&str>,
+    what: &str,
+  ) -> anyhow::Result<(StatusCode, String)> {
+    let mut options =
+      json!({ "kind": "DeleteOptions", "apiVersion": "v1" });
+    if let Some(version) = version {
+      options["preconditions"] =
+        json!({ "resourceVersion": version });
+    }
+    self
+      .send(
+        Method::DELETE,
+        &target.path(),
+        Some(("application/json", options.to_string())),
+        DEFAULT_TIMEOUT,
+        what,
+      )
+      .await
   }
 
   /// Restarts the workload the way `kubectl rollout restart` does:
@@ -1413,6 +1496,21 @@ impl Plan {
   }
 }
 
+/// What [Kubernetes::delete_undeclared] did with an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undeclared {
+  /// Periphery deleted the object.
+  Deleted,
+  /// The object is not there.
+  Absent,
+  /// The object stays, for this cause.
+  Kept(&'static str),
+}
+
+/// The most reads and deletes of an object that no workload declares
+/// any more ([Kubernetes::delete_undeclared]).
+const UNDECLARED_TRIES: usize = 3;
+
 /// The workloads a `rollout=` hook restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadKind {
@@ -1623,7 +1721,7 @@ impl std::error::Error for Refusal {}
 /// Tells if `error` is a request that the Kubernetes API rejected
 /// with the status 403: the Role of Periphery does not give the
 /// verb.
-fn is_forbidden(error: &anyhow::Error) -> bool {
+pub(crate) fn is_forbidden(error: &anyhow::Error) -> bool {
   error
     .downcast_ref::<Refusal>()
     .is_some_and(|refusal| refusal.status == StatusCode::FORBIDDEN)
@@ -1633,6 +1731,29 @@ fn is_forbidden(error: &anyhow::Error) -> bool {
 /// of it, see [crate::bounded::body_start].
 async fn body_start(response: reqwest::Response) -> String {
   crate::bounded::body_start(response, BODY_READ_LIMIT).await
+}
+
+/// The body of `response` if it has `limit` bytes at most, and
+/// `None` if it is larger. Periphery then stops the read: the caller
+/// asks for less ([Kubernetes::list_pages]). Unlike
+/// [crate::bounded::body_start], a body is never cut: a part of a
+/// list must not look as a list. An answer that stops before its
+/// end is an error that names `what`.
+async fn body_within(
+  mut response: reqwest::Response,
+  limit: usize,
+  what: &str,
+) -> anyhow::Result<Option<String>> {
+  let mut body = Vec::new();
+  while let Some(chunk) = response.chunk().await.map_err(|e| {
+    anyhow!("{what}: the answer stopped | {}", e.without_url())
+  })? {
+    if body.len() + chunk.len() > limit {
+      return Ok(None);
+    }
+    body.extend_from_slice(&chunk);
+  }
+  Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 /// The start of an answer, escaped, for one log line: at most
@@ -1789,6 +1910,19 @@ pub struct WorkloadMeta {
   pub name: String,
   /// The id that the cluster gave to the workload.
   pub uid: String,
+  /// The time when the cluster made the workload
+  /// (`creationTimestamp`). The value is `None` if the API server
+  /// gave no time that Periphery can read. Of two workloads that
+  /// declare one object differently, the older workload gives the
+  /// spec (refer to [crate::declared::kubernetes]): a workload
+  /// cannot choose this time.
+  pub created: Option<chrono::DateTime<chrono::Utc>>,
+  /// The workload is in its deletion (`deletionTimestamp`): it goes
+  /// after its finalizers. Kubernetes deletes the objects of a
+  /// deleted workload, or keeps them for an orphan delete. A
+  /// declaration that such a workload drops does not delete its object
+  /// (refer to [crate::declared::kubernetes]).
+  pub deleting: bool,
   pub annotations: HashMap<String, String>,
 }
 
@@ -1825,6 +1959,9 @@ struct ItemMeta {
   namespace: String,
   #[serde(default)]
   uid: String,
+  /// The time when the cluster made the object.
+  #[serde(default, rename = "creationTimestamp")]
+  creation_timestamp: Option<String>,
   /// The time when the deletion of the object started.
   #[serde(default, rename = "deletionTimestamp")]
   deletion_timestamp: Option<String>,
@@ -1839,7 +1976,25 @@ impl MetadataItem {
       namespace: self.metadata.namespace,
       name: self.metadata.name,
       uid: self.metadata.uid,
-      annotations: self.metadata.annotations.unwrap_or_default(),
+      created: self.metadata.creation_timestamp.as_deref().and_then(
+        |time| {
+          chrono::DateTime::parse_from_rfc3339(time)
+            .ok()
+            .map(|time| time.with_timezone(&chrono::Utc))
+        },
+      ),
+      deleting: self.metadata.deletion_timestamp.is_some(),
+      // Periphery reads only its own annotations of a workload (refer
+      // to crate::declared::kubernetes). The others, for example
+      // `kubectl.kubernetes.io/last-applied-configuration`, do not
+      // stay in its memory.
+      annotations: self
+        .metadata
+        .annotations
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, _)| key.starts_with(ANNOTATION_PREFIX))
+        .collect(),
     }
   }
 }
@@ -1858,8 +2013,6 @@ struct ItemList {
 /// A list that Periphery read to its end ([Kubernetes::list_items]).
 struct Listed {
   items: Vec<Value>,
-  /// The resource version of the list.
-  version: String,
   /// The time of the API server at its answer ([server_time]).
   at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -2239,23 +2392,29 @@ impl Kubernetes {
       "list of the {kind}s in {}",
       namespace.unwrap_or("all namespaces")
     );
-    let listed = self
-      .list_items(
+    // Each page becomes workloads as it comes: the result keeps only
+    // the annotations of Periphery, and not the JSON of all the pages.
+    let mut workloads = Vec::new();
+    let (version, _) = self
+      .list_pages(
         &Self::workloads_path(namespace, kind),
         &[],
         METADATA_LIST_ONLY,
         &what,
+        LIST_LIMIT,
+        |items| {
+          workloads.extend(
+            items
+              .into_iter()
+              .filter_map(|item| {
+                serde_json::from_value::<MetadataItem>(item).ok()
+              })
+              .map(|item| item.workload(kind)),
+          )
+        },
       )
       .await?;
-    let workloads = listed
-      .items
-      .into_iter()
-      .filter_map(|item| {
-        serde_json::from_value::<MetadataItem>(item).ok()
-      })
-      .map(|item| item.workload(kind))
-      .collect();
-    Ok((workloads, listed.version))
+    Ok((workloads, version))
   }
 
   /// Finds an owner of an object that is not a workload in the
@@ -2344,7 +2503,8 @@ impl Kubernetes {
     }
   }
 
-  /// Reads all the pages of the list at `path`.
+  /// Reads all the pages of the list at `path`
+  /// ([Self::list_pages]), and keeps their items.
   async fn list_items(
     &self,
     path: &str,
@@ -2352,12 +2512,44 @@ impl Kubernetes {
     accept: &str,
     what: &str,
   ) -> anyhow::Result<Listed> {
-    let limit = LIST_PAGE.to_string();
     let mut items = Vec::new();
+    let (_, at) = self
+      .list_pages(path, query, accept, what, LIST_LIMIT, |page| {
+        items.extend(page)
+      })
+      .await?;
+    Ok(Listed { items, at })
+  }
+
+  /// Reads all the pages of the list at `path`, and gives the items
+  /// of each page to `on_page` as the page comes. The result has the
+  /// resource version of the list, and the time of the API server at
+  /// its last answer ([server_time]).
+  ///
+  /// A page has [LIST_PAGE] items at most, and Periphery reads
+  /// `limit` bytes of an answer at most. A valid page can be larger:
+  /// a workload can have 256 KiB of annotations, and the API server
+  /// writes some characters of them with six bytes. Such a page is
+  /// not an error, else the workloads of one namespace could stop
+  /// Periphery from reading each list of their type. Periphery asks
+  /// for the same page again with half the number of items, to one
+  /// item. The page after it has [LIST_PAGE] items again.
+  async fn list_pages(
+    &self,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    what: &str,
+    limit: usize,
+    mut on_page: impl FnMut(Vec<Value>),
+  ) -> anyhow::Result<(String, Option<chrono::DateTime<chrono::Utc>>)>
+  {
+    let mut page = LIST_PAGE;
     let mut continue_token = None::<String>;
     loop {
+      let page_text = page.to_string();
       let mut query = query.to_vec();
-      query.push(("limit", limit.as_str()));
+      query.push(("limit", page_text.as_str()));
       if let Some(token) = &continue_token {
         query.push(("continue", token));
       }
@@ -2366,11 +2558,23 @@ impl Kubernetes {
         .await?;
       let status = response.status();
       let at = server_time(response.headers());
-      let body =
-        crate::bounded::body_start(response, LIST_LIMIT).await;
       if !status.is_success() {
+        let body = crate::bounded::body_start(response, limit).await;
         return Err(refusal(what, status, &body));
       }
+      let Some(body) = body_within(response, limit, what).await?
+      else {
+        if page == 1 {
+          return Err(anyhow!(
+            "{what}: one item of the list is larger than {limit} bytes"
+          ));
+        }
+        page = (page / 2).max(1);
+        debug!(
+          "[K8S] A page of the {what} is larger than {limit} bytes: Periphery asks for {page} items"
+        );
+        continue;
+      };
       let list = serde_json::from_str::<ItemList>(&body)
         .with_context(|| {
           format!(
@@ -2378,7 +2582,9 @@ impl Kubernetes {
             body.len()
           )
         })?;
-      items.extend(list.items.unwrap_or_default());
+      drop(body);
+      on_page(list.items.unwrap_or_default());
+      page = LIST_PAGE;
       match list
         .metadata
         .continue_token
@@ -2386,14 +2592,10 @@ impl Kubernetes {
       {
         Some(token) => continue_token = Some(token),
         None => {
-          return Ok(Listed {
-            items,
-            version: list
-              .metadata
-              .resource_version
-              .unwrap_or_default(),
+          return Ok((
+            list.metadata.resource_version.unwrap_or_default(),
             at,
-          });
+          ));
         }
       }
     }
@@ -2581,18 +2783,24 @@ impl Kubernetes {
   }
 
   /// Watches the workloads of `kind` in `namespace`, or in all
-  /// namespaces, from the resource version `version` of a list.
-  /// `on_event` gets each event. The function ends without an error
-  /// when the API server ends the watch, which it does after
-  /// [WATCH_SECONDS]. After each end, the caller reads the list
-  /// again: an error can tell that the resource version is expired.
+  /// namespaces, from the resource version `version`: the version of
+  /// a list, or the result of the watch before. `on_event` gets each
+  /// event. The function ends without an error when the API server
+  /// ends the watch, which it does after [WATCH_SECONDS]. The result
+  /// is then the last resource version of the watch: the next watch
+  /// starts from it, with no list. The watch asks for bookmarks: with
+  /// no change of a workload, a bookmark gives a new version.
+  ///
+  /// An error tells the caller to read the list again. The API server
+  /// keeps the versions of a short time only: for an older version,
+  /// the error is [Expired].
   pub async fn watch_workloads(
     &self,
     namespace: Option<&str>,
     kind: OwnerKind,
     version: &str,
     mut on_event: impl AsyncFnMut(WatchEvent),
-  ) -> anyhow::Result<()> {
+  ) -> anyhow::Result<String> {
     let what = format!(
       "watch of the {kind}s in {}",
       namespace.unwrap_or("all namespaces")
@@ -2605,6 +2813,7 @@ impl Kubernetes {
           ("watch", "1"),
           ("resourceVersion", version),
           ("timeoutSeconds", &seconds),
+          ("allowWatchBookmarks", "true"),
         ],
         METADATA_ONLY,
         Duration::from_secs(WATCH_SECONDS + 30),
@@ -2614,8 +2823,14 @@ impl Kubernetes {
     let status = response.status();
     if !status.is_success() {
       let body = body_start(response).await;
-      return Err(refusal(&what, status, &body));
+      let refused = refusal(&what, status, &body);
+      return Err(if status == StatusCode::GONE {
+        refused.context(Expired)
+      } else {
+        refused
+      });
     }
+    let mut version = version.to_string();
     // The events come as lines of JSON.
     let mut buffer = Vec::<u8>::new();
     loop {
@@ -2623,7 +2838,7 @@ impl Kubernetes {
         anyhow!("{what}: the stream stopped | {}", e.without_url())
       })?;
       let Some(chunk) = chunk else {
-        return Ok(());
+        return Ok(version);
       };
       buffer.extend_from_slice(&chunk);
       while let Some(end) =
@@ -2637,10 +2852,27 @@ impl Kubernetes {
           .with_context(|| {
             format!("{what}: an event is not valid JSON")
           })?;
+        // The version of an event and of a bookmark. The version of
+        // an error is not one of the workloads.
+        let seen = (line.event != "ERROR")
+          .then(|| {
+            line.object["metadata"]["resourceVersion"].as_str()
+          })
+          .flatten()
+          .filter(|seen| !seen.is_empty())
+          .map(str::to_string);
         match watch_event(line, kind) {
           Ok(Some(event)) => on_event(event).await,
           Ok(None) => {}
-          Err(why) => return Err(anyhow!("{what}: {why}")),
+          Err(WatchError::Expired(why)) => {
+            return Err(anyhow!("{what}: {why}").context(Expired));
+          }
+          Err(WatchError::Other(why)) => {
+            return Err(anyhow!("{what}: {why}"));
+          }
+        }
+        if let Some(seen) = seen {
+          version = seen;
         }
       }
       if buffer.len() > WATCH_EVENT_LIMIT {
@@ -2652,17 +2884,57 @@ impl Kubernetes {
   }
 }
 
+/// The API server does not have the resource version of a watch any
+/// more: the status 410 (`Expired`, `Gone`). This is not a fault: the
+/// API server keeps the versions of a short time only. The caller
+/// reads the list again, which gives a version that the API server
+/// has ([Kubernetes::watch_workloads]).
+#[derive(Debug)]
+pub struct Expired;
+
+impl std::fmt::Display for Expired {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("the resource version of the watch is too old")
+  }
+}
+
+/// Tells if `error` is the end of a watch from a version that the API
+/// server does not have any more ([Expired]).
+pub fn is_expired(error: &anyhow::Error) -> bool {
+  error.downcast_ref::<Expired>().is_some()
+}
+
+/// Tells if `error` is an answer of the API server with a status that
+/// is not a success ([refusal]): for a watch, the status of its
+/// start.
+pub fn is_refusal(error: &anyhow::Error) -> bool {
+  error.downcast_ref::<Refusal>().is_some()
+}
+
+/// Why a line of a watch ends the watch ([watch_event]).
+#[derive(Debug, PartialEq, Eq)]
+enum WatchError {
+  /// An `ERROR` event with the status 410 ([Expired]).
+  Expired(String),
+  /// Each other cause.
+  Other(String),
+}
+
 /// Reads one line of a watch. The result is `None` for an event that
 /// Periphery does not use (a bookmark). An `ERROR` event is an
 /// error: the caller reads the list again.
 fn watch_event(
   line: WatchLine,
   kind: OwnerKind,
-) -> Result<Option<WatchEvent>, String> {
+) -> Result<Option<WatchEvent>, WatchError> {
   let workload = || {
     serde_json::from_value::<MetadataItem>(line.object.clone())
       .map(|item| item.workload(kind))
-      .map_err(|e| format!("an event has no object metadata | {e}"))
+      .map_err(|e| {
+        WatchError::Other(format!(
+          "an event has no object metadata | {e}"
+        ))
+      })
   };
   match line.event.as_str() {
     "ADDED" | "MODIFIED" => {
@@ -2670,12 +2942,21 @@ fn watch_event(
     }
     "DELETED" => workload().map(WatchEvent::Gone).map(Some),
     "BOOKMARK" => Ok(None),
-    "ERROR" => Err(format!(
-      "the API server ended the watch with the status {} | {}",
-      line.object["code"],
-      excerpt(line.object["message"].as_str().unwrap_or_default())
-    )),
-    other => Err(format!("an event has the type {other:?}")),
+    "ERROR" => {
+      let why = format!(
+        "the API server ended the watch with the status {} | {}",
+        line.object["code"],
+        excerpt(line.object["message"].as_str().unwrap_or_default())
+      );
+      Err(if line.object["code"].as_u64() == Some(410) {
+        WatchError::Expired(why)
+      } else {
+        WatchError::Other(why)
+      })
+    }
+    other => Err(WatchError::Other(format!(
+      "an event has the type {other:?}"
+    ))),
   }
 }
 
@@ -4825,6 +5106,7 @@ mod tests {
         "namespace": "apps",
         "uid": format!("uid-{name}"),
         "resourceVersion": "5",
+        "creationTimestamp": "2026-11-27T09:08:07Z",
         "annotations": annotations,
         "managedFields": [{ "manager": "kubectl" }],
       },
@@ -4899,6 +5181,13 @@ mod tests {
     );
     assert_eq!(workloads[0].kind, OwnerKind::Deployment);
     assert_eq!(workloads[0].namespace, "apps");
+    // The time when the cluster made the workload decides which
+    // workload gives the spec of an object that two of them declare
+    // differently (refer to crate::declared::kubernetes).
+    assert_eq!(
+      workloads[0].created,
+      chrono::DateTime::from_timestamp(1_795_770_487, 0)
+    );
     let listed = received(&mut seen).await;
     assert_eq!(listed.method, "GET");
     assert_eq!(
@@ -4968,6 +5257,178 @@ mod tests {
         .unwrap_err();
       assert!(format!("{e:#}").contains(want), "{e:#}");
     }
+  }
+
+  /// A watch gives the last resource version of its events and of
+  /// its bookmarks: the next watch starts from it, with no list. The
+  /// watch asks for bookmarks. A version that the API server does not
+  /// have any more ends the watch with [Expired]: as an `ERROR` event
+  /// with the status 410, or as the status 410 of the answer. The
+  /// other errors are not [Expired].
+  #[tokio::test]
+  async fn a_watch_gives_the_version_for_the_next_watch() {
+    let of = |name: &str, version: &str| {
+      let mut item = workload_item(name, Value::Null);
+      item["metadata"]["resourceVersion"] = json!(version);
+      item
+    };
+    let events = leak(format!(
+      "{}\n{}\n{}\n",
+      json!({ "type": "ADDED", "object": of("a", "20") }),
+      json!({ "type": "MODIFIED", "object": of("a", "21") }),
+      json!({ "type": "BOOKMARK", "object": { "metadata": { "resourceVersion": "30" } } }),
+    ));
+    let deleted = leak(format!(
+      "{}\n",
+      json!({ "type": "DELETED", "object": of("a", "40") }),
+    ));
+    let error = |code: u16| {
+      leak(format!(
+        "{}\n",
+        json!({ "type": "ERROR", "object": { "kind": "Status", "code": code, "message": "too old resource version" } }),
+      ))
+    };
+    let (api, mut seen) = serve(vec![
+      (200, events),
+      (200, deleted),
+      (200, ""),
+      (200, error(410)),
+      (410, r#"{"kind":"Status","code":410,"reason":"Expired"}"#),
+      (200, error(500)),
+      (403, r#"{"kind":"Status","code":403}"#),
+    ])
+    .await;
+    let kubernetes = client(&api, "watch-versions");
+    async fn from(
+      kubernetes: &Kubernetes,
+      version: &str,
+    ) -> anyhow::Result<String> {
+      kubernetes
+        .watch_workloads(
+          Some("apps"),
+          OwnerKind::Deployment,
+          version,
+          async |_| {},
+        )
+        .await
+    }
+    assert_eq!(from(&kubernetes, "10").await.unwrap(), "30");
+    let watched = received(&mut seen).await;
+    assert_eq!(
+      watched.path,
+      "/apis/apps/v1/namespaces/apps/deployments?watch=1&resourceVersion=10&timeoutSeconds=300&allowWatchBookmarks=true"
+    );
+    assert_eq!(from(&kubernetes, "30").await.unwrap(), "40");
+    // No event: the version that the watch started from.
+    assert_eq!(from(&kubernetes, "40").await.unwrap(), "40");
+    for expired in [true, true, false, false] {
+      let e = from(&kubernetes, "40").await.unwrap_err();
+      assert_eq!(is_expired(&e), expired, "{e:#}");
+    }
+  }
+
+  /// A page of a list that is larger than the limit of a read is not
+  /// an error, and it is not cut: Periphery asks for the same page
+  /// again with half the number of items. The page after it has the
+  /// usual number of items again. Only one item that is larger than
+  /// the limit is an error. A workload keeps only the annotations of
+  /// Periphery.
+  #[tokio::test]
+  async fn a_page_larger_than_the_limit_comes_again_with_fewer_items()
+  {
+    const LIMIT: usize = 1200;
+    let page = |names: &[&str], next: &str| {
+      json!({
+        "metadata": { "resourceVersion": "21", "continue": next },
+        "items": names
+          .iter()
+          .map(|name| workload_item(name, json!({
+            "cicada.moghtech.com/environments": "app/prod",
+            "kubectl.kubernetes.io/last-applied-configuration": "{}",
+          })))
+          .collect::<Vec<_>>(),
+      })
+      .to_string()
+    };
+    let large = page(&["a", "b", "c", "d"], "after-a");
+    let first = page(&["a"], "after-a");
+    let last = page(&["b", "c"], "");
+    assert!(large.len() > LIMIT, "{}", large.len());
+    assert!(first.len() <= LIMIT && last.len() <= LIMIT);
+    let (api, mut seen) = serve(vec![
+      (200, leak(large.clone())),
+      (200, leak(first)),
+      (200, leak(last)),
+    ])
+    .await;
+    let kubernetes = client(&api, "large-page");
+    let path = "/apis/apps/v1/namespaces/apps/deployments";
+    let mut names = Vec::new();
+    let (version, _) = kubernetes
+      .list_pages(
+        path,
+        &[],
+        METADATA_LIST_ONLY,
+        "test",
+        LIMIT,
+        |items| {
+          names.extend(items.into_iter().map(|item| {
+            let workload =
+              serde_json::from_value::<MetadataItem>(item)
+                .unwrap()
+                .workload(OwnerKind::Deployment);
+            assert_eq!(
+              workload.annotations.keys().collect::<Vec<_>>(),
+              ["cicada.moghtech.com/environments"]
+            );
+            workload.name
+          }))
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(version, "21");
+    assert_eq!(names, ["a", "b", "c"]);
+    let mut paths = Vec::new();
+    for _ in 0..3 {
+      paths.push(received(&mut seen).await.path);
+    }
+    assert_eq!(
+      paths,
+      [
+        format!("{path}?limit=100"),
+        format!("{path}?limit=50"),
+        format!("{path}?limit=100&continue=after-a"),
+      ]
+    );
+
+    // An item larger than the limit: the pages of 100, 50, 25, 12,
+    // 6, 3 and 1 items are all too large.
+    let (api, mut seen) = serve(vec![(200, leak(large)); 7]).await;
+    let kubernetes = client(&api, "large-item");
+    let e = kubernetes
+      .list_pages(
+        path,
+        &[],
+        METADATA_LIST_ONLY,
+        "test",
+        LIMIT,
+        |_| panic!("a page"),
+      )
+      .await
+      .unwrap_err();
+    assert!(
+      format!("{e:#}").contains("one item of the list is larger"),
+      "{e:#}"
+    );
+    let mut limits = Vec::new();
+    for _ in 0..7 {
+      limits.push(received(&mut seen).await.path);
+    }
+    assert_eq!(
+      limits,
+      [100, 50, 25, 12, 6, 3, 1].map(|n| format!("{path}?limit={n}"))
+    );
   }
 
   /// The CronJobs and the Jobs are in the API group `batch`. The
@@ -5106,6 +5567,94 @@ mod tests {
         ("cronjob".to_string(), None, true),
         ("job".to_string(), None, true),
       ]
+    );
+  }
+
+  /// An object that no workload declares any more goes: Periphery
+  /// deletes it at the version that it read. A write after the read
+  /// gives a new read and a new delete. Periphery does not delete an
+  /// object that it did not make, nor an object with no workload as
+  /// its owner (the object of a mount of the configuration).
+  #[tokio::test]
+  async fn an_object_that_no_workload_declares_goes() {
+    let owned = leak(
+      owned_secret(json!([reference(
+        "Deployment",
+        "web",
+        "uid-web"
+      )]))
+      .to_string(),
+    );
+    let mut later = serde_json::from_str::<Value>(owned).unwrap();
+    later["metadata"]["resourceVersion"] = json!("43");
+    let later = leak(later.to_string());
+    let unowned = leak(owned_secret(json!([])).to_string());
+    let conflict =
+      r#"{"kind":"Status","code":409,"reason":"Conflict"}"#;
+    let (api, mut seen) = serve(vec![
+      // Deleted at the version read.
+      (200, owned),
+      (200, r#"{"kind":"Status","status":"Success"}"#),
+      // A write after the read: read again, delete again.
+      (200, owned),
+      (409, conflict),
+      (200, later),
+      (200, r#"{"kind":"Status","status":"Success"}"#),
+      // Not there.
+      (404, r#"{"kind":"Status","code":404}"#),
+      // Not made by Periphery, and with no workload as its owner.
+      (
+        200,
+        secret_json(false, "Opaque", &[("DB_PASSWORD", "theirs")]),
+      ),
+      (200, unowned),
+      // The Role has no delete.
+      (200, owned),
+      (403, r#"{"kind":"Status","code":403}"#),
+    ])
+    .await;
+    let kubernetes = client(&api, "undeclared");
+    let gone = target();
+    assert_eq!(
+      kubernetes.delete_undeclared(&gone).await.unwrap(),
+      Undeclared::Deleted
+    );
+    assert_eq!(received(&mut seen).await.method, "GET");
+    let deleted = received(&mut seen).await;
+    assert_eq!(deleted.method, "DELETE");
+    assert_eq!(
+      deleted.path,
+      "/api/v1/namespaces/apps/secrets/app-prod"
+    );
+    let options: Value = serde_json::from_str(&deleted.body).unwrap();
+    assert_eq!(options["preconditions"]["resourceVersion"], "42");
+
+    assert_eq!(
+      kubernetes.delete_undeclared(&gone).await.unwrap(),
+      Undeclared::Deleted
+    );
+    assert_eq!(
+      methods(&mut seen, 4).await,
+      ["GET", "DELETE", "GET", "DELETE"]
+    );
+
+    assert_eq!(
+      kubernetes.delete_undeclared(&gone).await.unwrap(),
+      Undeclared::Absent
+    );
+    assert_eq!(
+      kubernetes.delete_undeclared(&gone).await.unwrap(),
+      Undeclared::Kept("Periphery did not make it")
+    );
+    assert_eq!(
+      kubernetes.delete_undeclared(&gone).await.unwrap(),
+      Undeclared::Kept("it has no workload as its owner")
+    );
+    let e = kubernetes.delete_undeclared(&gone).await.unwrap_err();
+    assert!(format!("{e:#}").contains("403"), "{e:#}");
+    assert_eq!(
+      methods(&mut seen, 5).await,
+      ["GET", "GET", "GET", "GET", "DELETE"]
     );
   }
 
@@ -5657,7 +6206,6 @@ mod tests {
     // much later, and does not count.
     let listed = |time: Option<&str>| Listed {
       items: vec![pod("app", volume("app-config"), LONG_BEFORE)],
-      version: String::new(),
       at: time.map(at),
     };
     let waiting = |time: Option<&str>| {

@@ -106,8 +106,14 @@ struct Readiness {
   pending: Mutex<usize>,
   /// Set once every mount first reported ready, and never reset:
   /// a mount giving up later still leaves the contents which were
-  /// served (see [wait_ready]).
+  /// served (see [wait_settled]).
   is_ready: AtomicBool,
+  /// Set when the refused marker gets a cause that only a restart of
+  /// Periphery clears: a spec that it cannot read, or a mount given
+  /// up ([Readiness::spec_refused], [Readiness::given_up]). Never
+  /// reset. The `auto_shutdown` timer also starts from here
+  /// ([wait_settled]).
+  refused_for_good: AtomicBool,
   notify: Notify,
   /// Tells if the shutdown of the process started.
   shutting_down: fn() -> bool,
@@ -126,6 +132,7 @@ impl Readiness {
       follows_mounts,
       pending: Mutex::new(usize::MAX),
       is_ready: AtomicBool::new(false),
+      refused_for_good: AtomicBool::new(false),
       notify: Notify::new(),
       shutting_down,
     }
@@ -190,6 +197,14 @@ impl Readiness {
       clear_marker_at("ready", &self.ready);
     }
     self.refused.refused(what, why, self.shutting_down);
+    self.refuse_for_good();
+  }
+
+  /// Records that the refused marker has a cause that only a restart
+  /// of Periphery clears, and wakes [Readiness::wait_settled].
+  fn refuse_for_good(&self) {
+    self.refused_for_good.store(true, Ordering::SeqCst);
+    self.notify.notify_waiters();
   }
 
   /// Refer to [mount_given_up].
@@ -203,6 +218,32 @@ impl Readiness {
   fn spec_refused(&self, what: &str, why: &str) {
     if self.follows_mounts {
       self.refused.refused(what, why, self.shutting_down);
+      self.refuse_for_good();
+    }
+  }
+
+  /// Refer to [discover_refused].
+  fn discover_refused(&self, what: &str, why: &str) {
+    if self.follows_mounts {
+      self.refused.refused(what, why, self.shutting_down);
+    }
+  }
+
+  /// Refer to [discover_listed].
+  fn discover_listed(&self, what: &str, first: bool) {
+    self.refused.lifted(what, self.shutting_down);
+    if !first || !self.follows_mounts {
+      return;
+    }
+    let mut pending = self.pending();
+    *pending = pending.saturating_sub(1);
+    if *pending == 0 {
+      self.write_marker();
+    } else {
+      info!(
+        "Read the first list for {what} | waiting on {} more mount(s) or list(s)",
+        *pending
+      );
     }
   }
 
@@ -211,14 +252,17 @@ impl Readiness {
     self.refused.clear();
   }
 
-  /// Refer to [wait_ready].
-  async fn wait_ready(&self) {
+  /// Refer to [wait_settled].
+  async fn wait_settled(&self) -> Settled {
     loop {
-      // Register before checking, so a ready between the check and
+      // Register before checking, so a change between the check and
       // the await is never missed.
       let notified = self.notify.notified();
       if self.is_ready.load(Ordering::SeqCst) {
-        return;
+        return Settled::Ready;
+      }
+      if self.refused_for_good.load(Ordering::SeqCst) {
+        return Settled::RefusedForGood;
       }
       notified.await;
     }
@@ -247,8 +291,14 @@ static READINESS: LazyLock<Readiness> = LazyLock::new(|| {
 ///
 /// A Swarm secret driver waits for no mount. For such a Periphery,
 /// this function writes the ready marker immediately.
+///
+/// With `kubernetes_discover`, the count also has the first list of
+/// each type of workload with a necessary rule in the Role, in each
+/// namespace ([crate::declared::kubernetes::first_lists],
+/// [discover_listed]): without these lists, Periphery makes no
+/// object.
 pub fn init(total: usize) {
-  READINESS.init(total);
+  READINESS.init(total + crate::declared::kubernetes::first_lists());
 }
 
 /// Removes both markers. Called at startup before anything slow
@@ -294,6 +344,24 @@ pub fn mount_given_up(what: &str, why: &str) {
 /// this function makes no change.
 pub fn spec_refused(what: &str, why: &str) {
   READINESS.spec_refused(what, why);
+}
+
+/// Tells the refused marker that Periphery cannot read the list of
+/// the workloads `what` of `kubernetes_discover` (a type in a
+/// namespace), with the cause `why`: its Role has no list of a type
+/// with a necessary rule. Waiting does not give the rule. The marker
+/// tells this until a list of `what` ([discover_listed]). The markers
+/// of a Swarm secret driver do not follow this.
+pub fn discover_refused(what: &str, why: &str) {
+  READINESS.discover_refused(what, why);
+}
+
+/// Tells the markers that Periphery read the list of the workloads
+/// `what` of `kubernetes_discover`: the refused marker does not tell
+/// `what` any more ([discover_refused]). `first` is `true` for the
+/// first list of `what`, which the ready marker waits for ([init]).
+pub fn discover_listed(what: &str, first: bool) {
+  READINESS.discover_listed(what, first);
 }
 
 /// A refused marker: what is refused right now, and the file which
@@ -435,12 +503,31 @@ fn write_marker_unless(
   true
 }
 
-/// Resolves once every configured mount has reported ready for the
-/// first time (the point the ready marker is written), whether or
-/// not the marker file itself could be written. Drives the
-/// `auto_shutdown` timer.
-pub async fn wait_ready() {
-  READINESS.wait_ready().await;
+/// Why [wait_settled] resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+  /// Every configured mount reported ready for the first time: the
+  /// point the ready marker is written, whether or not the marker
+  /// file itself could be written.
+  Ready,
+  /// The refused marker has a cause that only a restart of
+  /// Periphery clears: a spec that it cannot read ([spec_refused]),
+  /// or a mount given up ([given_up], [mount_given_up]). The ready
+  /// marker does not come in this run.
+  RefusedForGood,
+}
+
+/// Resolves once every configured mount has reported ready
+/// ([Settled::Ready]), or once the refused marker has a cause that
+/// only a restart of Periphery clears ([Settled::RefusedForGood]).
+/// Drives the
+/// `auto_shutdown` timer: the mounts that synced keep their secrets
+/// on the host until the shutdown, also when a different mount or a
+/// hook cannot be set up. A cause that waiting can clear (a refusal
+/// of Core, a list of `kubernetes_discover` that the Role does not
+/// permit) does not end the wait.
+pub async fn wait_settled() -> Settled {
+  READINESS.wait_settled().await
 }
 
 /// Creates the marker's parent directories as needed: a configured
@@ -1136,8 +1223,63 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
+  /// With `kubernetes_discover`, the ready marker waits for the first
+  /// list of each type of workload with a necessary rule, as for the
+  /// first sync of a mount. A list that the Role does not permit is in
+  /// the refused marker until a list that the API gives. After the
+  /// first list, a refusal is told and the ready marker stays, as for
+  /// a mount after its first sync. The markers of a Swarm secret
+  /// driver do not follow the lists.
+  #[test]
+  fn the_markers_follow_the_lists_of_kubernetes_discover() {
+    let dir = crate::tests::util::temp_root("ready-discover");
+    let ready = |name: &str| dir.join(name).join("ready").is_file();
+    let refused = |name: &str| {
+      std::fs::read_to_string(dir.join(name).join("refused")).ok()
+    };
+    let (deployments, statefulsets) = (
+      "kubernetes_discover deployments in apps",
+      "kubernetes_discover statefulsets in apps",
+    );
+
+    // One mount, and the lists of two types.
+    let plain = readiness(&dir.join("plain"), false);
+    plain.init(3);
+    Token::of("environment app", plain).ready();
+    assert!(!ready("plain"));
+    plain.discover_refused(deployments, "no list of the deployments");
+    assert_eq!(
+      refused("plain").as_deref(),
+      Some("no list of the deployments\n")
+    );
+    plain.discover_listed(statefulsets, true);
+    assert!(!ready("plain"));
+    // The Role gets the rule: the first list lifts the refusal, and
+    // the marker waits for no more.
+    plain.discover_listed(deployments, true);
+    assert_eq!(refused("plain"), None);
+    assert!(ready("plain"));
+    plain.discover_refused(deployments, "no list again");
+    assert_eq!(refused("plain").as_deref(), Some("no list again\n"));
+    assert!(ready("plain"));
+    plain.discover_listed(deployments, false);
+    assert_eq!(refused("plain"), None);
+    assert!(ready("plain"));
+
+    // A driver: the ready marker at the start, and no refusal.
+    let driver = readiness(&dir.join("driver"), true);
+    driver.init(2);
+    assert!(ready("driver"));
+    driver.discover_refused(deployments, "no list");
+    assert_eq!(refused("driver"), None);
+    driver.discover_listed(deployments, true);
+    assert!(ready("driver"));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   /// After the shutdown starts, the count writes no marker, and
-  /// [Readiness::wait_ready] does not complete.
+  /// [Readiness::wait_settled] does not complete.
   #[test]
   fn the_count_writes_no_marker_in_the_shutdown() {
     let dir = crate::tests::util::temp_root("ready-count-shutdown");
@@ -1166,6 +1308,102 @@ mod tests {
     // The markers have no file, and no directory.
     assert!(!dir.join("plain").exists());
     assert!(!dir.join("driver").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The wait of the `auto_shutdown` timer ends when every mount is
+  /// ready, and also when the refused marker gets a cause that only a
+  /// restart clears: a spec that Periphery cannot read (a mount spec
+  /// or a hook spec), or a mount given up. The synced secrets of the
+  /// other mounts then do not stay on the host. A cause that waiting
+  /// can clear (a refusal of Core for a mount, a refusal of the
+  /// device, a list of `kubernetes_discover` that the Role does not
+  /// permit) does not end the wait. A Swarm secret driver is ready at
+  /// its start, and a spec changes nothing for it.
+  #[tokio::test]
+  async fn the_auto_shutdown_wait_ends_at_a_refusal_for_good() {
+    let dir = crate::tests::util::temp_root("ready-settled");
+    let settled = |readiness: &'static Readiness| async move {
+      tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        readiness.wait_settled(),
+      )
+      .await
+      .ok()
+    };
+
+    let plain = readiness(&dir.join("plain"), false);
+    plain.init(2);
+    Token::of("environment app", plain).refused("app: not granted");
+    plain.refused.refused(DEVICE, "device: disabled", || false);
+    plain.discover_refused(
+      "kubernetes_discover deployments in apps",
+      "no list of the deployments",
+    );
+    assert_eq!(settled(plain).await, None);
+    plain.spec_refused("hook spec 1", "hook spec 1: retries=many");
+    assert_eq!(settled(plain).await, Some(Settled::RefusedForGood));
+
+    // A mount that gives up while the wait goes on.
+    let gone = readiness(&dir.join("gone"), false);
+    gone.init(2);
+    Token::of("environment app", gone).ready();
+    let waiting = tokio::spawn(gone.wait_settled());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished());
+    gone.mount_given_up("filesystem conf", "conf: gave up");
+    assert_eq!(
+      tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        waiting
+      )
+      .await
+      .unwrap()
+      .unwrap(),
+      Settled::RefusedForGood
+    );
+
+    // Every mount ready.
+    let all = readiness(&dir.join("all"), false);
+    all.init(1);
+    Token::of("environment app", all).ready();
+    assert_eq!(settled(all).await, Some(Settled::Ready));
+
+    // A Swarm secret driver.
+    let driver = readiness(&dir.join("driver"), true);
+    driver.spec_refused("environment spec 1", "app: bad kind");
+    assert_eq!(settled(driver).await, None);
+    driver.init(1);
+    assert_eq!(settled(driver).await, Some(Settled::Ready));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// With `kubernetes_discover`, a mount of the configuration that
+  /// gives up keeps the ready marker withheld, also after the first
+  /// lists of the workloads: the readiness probe shows the failed
+  /// mount while Periphery keeps the objects of the workloads
+  /// (refer to `configured_mounts_end_the_process` in crate::mount).
+  #[test]
+  fn a_failed_mount_of_the_configuration_withholds_the_ready_marker()
+  {
+    let dir = crate::tests::util::temp_root("ready-discover-failed");
+    let discover = readiness(&dir, false);
+    // One mount of the configuration, and the list of one type.
+    discover.init(2);
+    discover.mount_given_up(
+      "kubernetes secret tls at \"apps/web-tls\"",
+      "apps/web-tls: not managed by Periphery",
+    );
+    discover.discover_listed(
+      "kubernetes_discover deployments in apps",
+      true,
+    );
+    assert!(!dir.join("ready").is_file());
+    assert_eq!(
+      std::fs::read_to_string(dir.join("refused")).unwrap(),
+      "apps/web-tls: not managed by Periphery\n"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

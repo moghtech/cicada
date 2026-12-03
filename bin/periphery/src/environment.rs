@@ -53,7 +53,7 @@ use crate::{
       Dir, Kind, WriteHold, set_owner_perm, truncate_file,
       write_preserving_inode,
     },
-    target::{Target, missing, on_tmpfs, truncate_files},
+    target::{Target, clears, missing, on_tmpfs, truncate_files},
     tmpfs,
   },
   hooks::SyncChanges,
@@ -284,12 +284,10 @@ fn clear_revoked(
 }
 
 /// Gets the cause for which a clear does not change the target of
-/// the mount. The target is not the target of its mount
-/// ([owned::own]), and it has contents. No sync of this start wrote
-/// them, and no record of a previous start names the target. They
-/// are possibly the files of a different application. The result is
-/// `None` for a target that a clear can change, and for a target
-/// with no contents.
+/// the mount ([owned::kept]): it is not the target of its mount
+/// ([owned::own]), and it has contents. An env file has contents when
+/// it is not empty, a secret directory when it has a file that is not
+/// empty.
 fn kept_from_a_clear(
   options: &EnvironmentMountOptions,
 ) -> Option<String> {
@@ -299,35 +297,26 @@ fn kept_from_a_clear(
     &periphery_config().default_mount_root,
   )
   .ok()?;
-  if owned::own(&target) {
-    return None;
-  }
-  // A target that cannot be read is not changed.
-  let held = match options.format {
-    EnvironmentFormat::EnvFile => std::fs::metadata(mountpoint)
-      .is_ok_and(|file| file.is_file() && file.len() > 0),
-    EnvironmentFormat::Dir => {
-      holds_contents(&target.open_dir().ok()?).unwrap_or(true)
-    }
-    EnvironmentFormat::Kubernetes => false,
-  };
-  held.then(|| {
-    format!(
-      "[ENV] Not clearing {mountpoint:?} | it is outside the mount root and has contents that no sync of this start wrote, and no record of a previous start is beside it: the contents are possibly not the mount's own | if a previous start of Periphery left them, remove them"
-    )
+  owned::kept(&target, owned::own(&target), "[ENV]", || {
+    Some(match options.format {
+      EnvironmentFormat::EnvFile => std::fs::metadata(mountpoint)
+        .is_ok_and(|file| file.is_file() && file.len() > 0),
+      EnvironmentFormat::Dir => {
+        holds_contents(&target.open_dir().ok()?).unwrap_or(true)
+      }
+      EnvironmentFormat::Kubernetes => false,
+    })
   })
 }
 
 /// Tells in the log that a clear does not change a target that is
 /// not the target of its mount ([kept_from_a_clear]).
 fn tell_kept(options: &EnvironmentMountOptions) {
-  match kept_from_a_clear(options) {
-    Some(why) => warn!("{why}"),
-    None => debug!(
-      "[ENV] Nothing of this start to clear at {:?}",
-      options.local_mountpoint
-    ),
-  }
+  owned::tell_kept(
+    kept_from_a_clear(options),
+    "[ENV]",
+    &options.local_mountpoint,
+  );
 }
 
 /// Empties the mount's file (or every secret file of a directory
@@ -363,7 +352,7 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
       // The directory of the file is not on a tmpfs: nothing of
       // the mount is there.
       EnvironmentFormat::EnvFile
-        if !clears(&target.parent, mountpoint) =>
+        if !clears(&target.parent, mountpoint, "[ENV]") =>
       {
         Ok(())
       }
@@ -383,7 +372,7 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
         let dir = target.open_dir().with_context(|| {
           format!("Failed to open directory {mountpoint:?}")
         })?;
-        if !clears(&dir, mountpoint) {
+        if !clears(&dir, mountpoint, "[ENV]") {
           Ok(())
         } else if owned::own(&target) {
           info!("[ENV] Clearing contents of {mountpoint:?}");
@@ -419,10 +408,12 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
 /// below the root (see [crate::filesystem::target]).
 ///
 /// The target is RAM backed, the same as the target of a tmpfs
-/// filesystem mount. A secret directory that is not on a tmpfs gets
-/// a tmpfs of its own ([tmpfs::ensure_ram_dir]). An env file must
-/// be in a directory on a tmpfs ([tmpfs::ensure_ram_parent]).
-/// Periphery writes no secret to a disk.
+/// filesystem mount. An env file must be in a directory on a tmpfs
+/// ([tmpfs::ensure_ram_parent]). A secret directory that is not on a
+/// tmpfs gets a tmpfs of its own, but only at the first write
+/// ([write]), after Cicada served the mount: the start covers no
+/// directory with a tmpfs (refer to [Step]). Periphery writes no
+/// secret to a disk.
 ///
 /// On success the mount set up its target (see
 /// [crate::mount::target_set_up]). A target that is not in the mount
@@ -439,22 +430,63 @@ pub(crate) fn ensure_target(
   ensure_target_below(
     options,
     &periphery_config().default_mount_root,
+    Step::Start,
   )?;
   crate::mount::target_set_up(&options.local_mountpoint);
   Ok(())
 }
 
-/// [ensure_target], `root` the mount root.
+/// The step that makes sure of the target of a mount
+/// ([ensure_target_below]).
+///
+/// A tmpfs that Periphery mounts on a directory covers the entries
+/// of that directory. A tmpfs filesystem mount mounts its tmpfs in
+/// its first sync, after Cicada answered with the files. A secret
+/// directory does the same: at the start of the mount, Cicada
+/// possibly refuses the mount, or does not answer. A tmpfs mounted
+/// then would cover the directory of the operator for a mount that
+/// writes nothing, and it would stay after Periphery stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+  /// The start of the mount ([ensure_target]): no tmpfs is mounted.
+  Start,
+  /// A write, after Cicada served the mount ([write]): a secret
+  /// directory that is not on a tmpfs gets one.
+  Write,
+}
+
+/// [ensure_target] (`step` [Step::Start]) and the check of each
+/// write ([Step::Write]), `root` the mount root.
 fn ensure_target_below(
   options: &EnvironmentMountOptions,
   root: &Path,
+  step: Step,
 ) -> anyhow::Result<()> {
   let mountpoint = &options.local_mountpoint;
   match options.format {
     EnvironmentFormat::EnvFile => {
       let target = Target::ensure(mountpoint, root)?;
+      // Outside the root: a symbolic link, a special file or a
+      // directory there is the operator's, and stops the mount.
+      target.refuse_other_than_a_file()?;
       target.clear_conflict(false)?;
       tmpfs::ensure_ram_parent(&target, mountpoint)?;
+    }
+    EnvironmentFormat::Dir if step == Step::Start => {
+      let target = Target::ensure(mountpoint, root)?;
+      target.ensure_dir()?;
+      let dir = target.open_dir().with_context(|| {
+        format!("Failed to open directory {mountpoint:?}")
+      })?;
+      // A directory that is not on a tmpfs gets one at the first
+      // write, which covers its entries: they are examined only on
+      // a tmpfs, where the write uses the directory as it is.
+      let ram = on_tmpfs(dir.as_file()).with_context(|| {
+        format!("Failed to statfs {mountpoint:?}")
+      })?;
+      if ram && !owned::own(&target) {
+        refuse_foreign_entries(&dir, mountpoint)?;
+      }
     }
     EnvironmentFormat::Dir => {
       let (uid, gid) =
@@ -498,31 +530,8 @@ pub(crate) fn left_by_a_previous_start(
     &periphery_config().default_mount_root,
   )
   .is_ok_and(|target| {
-    target.kind().is_ok_and(|kind| kind == Some(wanted))
-      && owned::own(&target)
+    owned::left_by_a_previous_start(&target, Some(wanted), owned::own)
   })
-}
-
-/// Tells if a clear can change the target in (or at) `dir`. Only a
-/// target on a tmpfs has the contents of a mount ([ensure_target]).
-/// A directory on a disk has nothing of the mount, and a clear must
-/// not change it.
-fn clears(dir: &Dir, mountpoint: &Path) -> bool {
-  match on_tmpfs(dir.as_file()) {
-    Ok(true) => true,
-    Ok(false) => {
-      debug!(
-        "[ENV] {mountpoint:?} is not on a tmpfs, nothing to clear"
-      );
-      false
-    }
-    Err(e) => {
-      warn!(
-        "[ENV] Failed to check whether {mountpoint:?} is on a tmpfs, not clearing | {e}"
-      );
-      false
-    }
-  }
 }
 
 /// A secret directory is brought to hold exactly the secrets on
@@ -693,10 +702,11 @@ fn write(
   let mountpoint = &options.local_mountpoint;
   let root = &periphery_config().default_mount_root;
   // Each pass makes sure that the target is RAM backed, as a pass of
-  // a tmpfs filesystem mount does: a tmpfs that is gone since the
-  // start is mounted again, and no secret goes to the directory
+  // a tmpfs filesystem mount does: the first write mounts the tmpfs
+  // of a secret directory that is not on one, a tmpfs that is gone
+  // since is mounted again, and no secret goes to the directory
   // below it.
-  ensure_target_below(options, root)?;
+  ensure_target_below(options, root, Step::Write)?;
   let target = Target::resolve(mountpoint, root)?;
   match content {
     Content::EnvFile(env_file) => {
@@ -1043,6 +1053,9 @@ fn content_of(
     EnvironmentFormat::EnvFile => {
       Content::EnvFile(env_file_of(entries)?)
     }
+    EnvironmentFormat::Dir if options.exact_names => {
+      Content::Dir(exact_dir_files(entries, &options.name))
+    }
     EnvironmentFormat::Dir => {
       Content::Dir(dir_files(entries, &options.name))
     }
@@ -1345,6 +1358,63 @@ fn dir_files(
     .collect()
 }
 
+/// The name of the file of the secret `name` in a secret directory
+/// with exact names ([EnvironmentMountOptions::exact_names]). Each
+/// name has a file of its own, and no other name has that file:
+///
+/// * `%`, `/`, NUL, and a `.` at the start of the name are written
+///   as `%` and two hexadecimal digits: `app/db` is `app%2Fdb`. The
+///   other characters stay, so a usual name (`DB_PASSWORD`) is its
+///   own file name. No file name starts with `.`, as each internal
+///   file of the sync does.
+/// * A name for which this gives no file name (an empty name, or
+///   more than [crate::filesystem::NAME_MAX] bytes) is `%%` and the
+///   SHA-256 of the name in hexadecimal. The first rule never gives
+///   `%%`.
+pub(crate) fn exact_file_name(name: &str) -> String {
+  let mut file = String::with_capacity(name.len());
+  for (index, c) in name.char_indices() {
+    match c {
+      '%' | '/' | '\0' => {
+        file.push_str(&format!("%{:02X}", c as u32))
+      }
+      '.' if index == 0 => file.push_str("%2E"),
+      c => file.push(c),
+    }
+  }
+  if crate::filesystem::is_plain_file_name(&file) {
+    return file;
+  }
+  use sha2::Digest as _;
+  format!(
+    "%%{}",
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(name))
+  )
+}
+
+/// The files of a secret directory with exact names
+/// ([EnvironmentMountOptions::exact_names]): each secret under
+/// [exact_file_name] of its name. No two secrets get one file, so
+/// [fold_entries] skips none of them.
+fn exact_dir_files(
+  entries: Vec<EnvironmentSecretEntry>,
+  environments: &str,
+) -> Vec<SecretFile> {
+  fold_entries(entries, environments, "file name", |name| {
+    let file = exact_file_name(name);
+    Some(Folded {
+      substituted: file != name,
+      name: file,
+    })
+  })
+  .into_iter()
+  .map(|(name, value)| SecretFile {
+    name: OsString::from(name),
+    value,
+  })
+  .collect()
+}
+
 /// The entries of a Kubernetes Secret mount: its secrets under the
 /// keys [secret_key_name] gives them, see [fold_entries].
 fn kubernetes_entries(
@@ -1625,6 +1695,138 @@ mod tests {
     let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
     assert_eq!(changes.changed(), 0);
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 3);
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// In a directory with exact names, a usual name is its own file
+  /// name, and no two names get one file: not a folded name and the
+  /// name it folds onto, not a name with `%` and an encoded name,
+  /// not a name with too many bytes. No file name is an internal
+  /// name of the sync.
+  #[test]
+  fn exact_file_names_give_each_name_its_own_file() {
+    assert_eq!(exact_file_name("DB_PASSWORD"), "DB_PASSWORD");
+    assert_eq!(exact_file_name("db.password"), "db.password");
+    assert_eq!(exact_file_name("with space"), "with space");
+    assert_eq!(exact_file_name("app/db"), "app%2Fdb");
+    assert_eq!(exact_file_name("a%2Fb"), "a%252Fb");
+    assert_eq!(exact_file_name("a\0b"), "a%00b");
+    assert_eq!(exact_file_name("."), "%2E");
+    assert_eq!(exact_file_name(".."), "%2E.");
+    assert_eq!(exact_file_name(".x.cicada-sync"), "%2Ex.cicada-sync");
+    let long = "k".repeat(300);
+    let hashed = exact_file_name(&long);
+    assert!(
+      hashed.starts_with("%%") && hashed.len() == 66,
+      "{hashed}"
+    );
+    assert!(exact_file_name("").starts_with("%%"));
+    let names = [
+      "app/db",
+      "app_db",
+      "app%2Fdb",
+      "a\0b",
+      "a/b",
+      "a_b",
+      ".",
+      "..",
+      "_",
+      "__",
+      "%2E",
+      ".x.cicada-sync",
+      &long,
+      &"k".repeat(301),
+      "",
+    ];
+    let files = names
+      .iter()
+      .map(|name| exact_file_name(name))
+      .collect::<std::collections::HashSet<_>>();
+    assert_eq!(files.len(), names.len(), "{files:?}");
+    for file in &files {
+      assert!(
+        crate::filesystem::is_plain_file_name(file)
+          && !file.starts_with('.'),
+        "{file}"
+      );
+    }
+  }
+
+  /// A directory with exact names writes each secret, also a secret
+  /// whose name folds onto the name of a different secret, and a
+  /// secret whose name is no file name. A usual directory skips
+  /// them (refer to `dir_files_fold_names_and_skip_collisions`).
+  #[test]
+  fn exact_dir_files_write_each_secret() {
+    let root = temp_root("dir-files-exact");
+    let mount = root.join("secrets");
+    let mut options = EnvironmentMountOptions::parse(&format!(
+      "app/prod|kind=dir|local={}",
+      mount.display()
+    ))
+    .unwrap();
+    let long = "k".repeat(256);
+    let names = ["a/b", "a_b", "c\0d", "c/d", long.as_str(), "x"];
+    let entries = || {
+      names
+        .iter()
+        .map(|name| EnvironmentSecretEntry {
+          name: name.to_string(),
+          value: format!("v:{name}"),
+          description: String::new(),
+        })
+        .collect::<Vec<_>>()
+    };
+    let files_of = |options: &EnvironmentMountOptions| {
+      let Content::Dir(files) =
+        content_of(entries(), options).unwrap()
+      else {
+        panic!("a secret directory");
+      };
+      let written = files
+        .iter()
+        .map(|file| {
+          (
+            file.name.to_str().unwrap().to_string(),
+            file.value.to_string(),
+          )
+        })
+        .collect::<Vec<_>>();
+      (files, written)
+    };
+    // The spec of a usual directory gives the folded names.
+    let (_, folded) = files_of(&options);
+    assert_eq!(
+      folded,
+      [
+        ("a_b".to_string(), "v:a_b".to_string()),
+        ("x".to_string(), "v:x".to_string()),
+      ]
+    );
+    options.exact_names = true;
+    let (files, written) = files_of(&options);
+    let expected = names
+      .iter()
+      .map(|name| (exact_file_name(name), format!("v:{name}")))
+      .collect::<Vec<_>>();
+    assert_eq!(written, expected);
+    assert_eq!(expected[0].0, "a%2Fb");
+    assert_eq!(expected[1].0, "a_b");
+    std::fs::create_dir(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
+    assert_eq!(changes.written, names.len());
+    assert_eq!(
+      std::fs::read_dir(&mount).unwrap().count(),
+      names.len()
+    );
+    for (file, value) in &expected {
+      assert_eq!(
+        &std::fs::read_to_string(mount.join(file)).unwrap(),
+        value
+      );
+    }
     crate::tests::util::remove_tree(&root).unwrap();
   }
 
@@ -2388,6 +2590,14 @@ mod tests {
       )
       .unwrap_err();
       assert!(format!("{err:#}").contains("owner"), "{err:#}");
+      // A new try gets the same error: the mount stops, and the
+      // refused marker tells the cause.
+      assert!(
+        err
+          .downcast_ref::<crate::filesystem::Unrecoverable>()
+          .is_some(),
+        "{err:#}"
+      );
       assert_eq!(std::fs::read_to_string(&second).unwrap(), "A=1\n");
       assert!(clear(options));
       assert_eq!(std::fs::read_to_string(&second).unwrap(), "");
@@ -2396,12 +2606,60 @@ mod tests {
     crate::tests::util::remove_tree(&root).unwrap();
   }
 
+  /// An env file that is not in the mount root, where the operator
+  /// has a symbolic link: the start of the mount refuses it for good,
+  /// and so does each pass. The link and the file at its end stay as
+  /// they are: Periphery writes no secret through the link, and does
+  /// not remove it.
+  #[test]
+  fn a_symbolic_link_at_an_env_file_stops_the_mount() {
+    let root = temp_root("env-file-link");
+    let theirs = root.join("theirs.env");
+    std::fs::write(&theirs, "THEIRS=1\n").unwrap();
+    let link = root.join("app.env");
+    std::os::unix::fs::symlink(&theirs, &link).unwrap();
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind=file|mount={}",
+          link.display()
+        ))
+        .unwrap(),
+      ));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let refused = |err: anyhow::Error| {
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+        && format!("{err:#}")
+          .contains("is a symbolic link or a special file")
+    };
+
+    assert!(refused(ensure_target(options).unwrap_err()));
+    let content =
+      Content::EnvFile(Zeroizing::new(String::from("A=1\n")));
+    assert!(refused(
+      write(options, &content, uid, gid, &mut SyncChanges::default())
+        .unwrap_err()
+    ));
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+      std::fs::read_to_string(&theirs).unwrap(),
+      "THEIRS=1\n"
+    );
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
   /// The target of an environment mount is RAM backed, the same as
   /// the target of a tmpfs filesystem mount. An env file must be in
   /// a directory on a tmpfs. A secret directory that is not on a
-  /// tmpfs gets a tmpfs of its own, and a Periphery that cannot mount
-  /// one stops the mount. Periphery writes nothing to the disk, and
-  /// a clear changes nothing there.
+  /// tmpfs gets a tmpfs of its own at its first write, and a
+  /// Periphery that cannot mount one stops the mount there. The
+  /// start of the mount mounts nothing, as a tmpfs filesystem mount
+  /// mounts its tmpfs only after its first fetch. Periphery writes
+  /// nothing to the disk, and a clear changes nothing there.
   #[test]
   fn a_target_on_a_disk_is_not_written() {
     let base = PathBuf::from("/var/tmp")
@@ -2434,7 +2692,7 @@ mod tests {
     };
 
     // An env file: the directory is not on a tmpfs.
-    let file = spec("env", "app.env");
+    let file = spec("file", "app.env");
     let err = ensure_target(file).unwrap_err();
     assert!(
       unrecoverable(&err)
@@ -2460,11 +2718,24 @@ mod tests {
       "keep"
     );
 
-    // A secret directory: Periphery mounts a tmpfs on it. Root can,
-    // and the test does not mount one.
+    // A secret directory: its first write mounts a tmpfs on it,
+    // and its start does not. Root can, and the test does not mount
+    // one.
     if !crate::filesystem::safe::is_root() {
       let dir = spec("dir", "secrets");
-      let err = ensure_target(dir).unwrap_err();
+      std::fs::write(base.join("secrets/site.conf"), "keep").unwrap();
+      ensure_target(dir).unwrap();
+      // The start examines no directory on a disk: the files that it
+      // has are under the tmpfs of the first write.
+      assert_eq!(
+        std::fs::read_to_string(base.join("secrets/site.conf"))
+          .unwrap(),
+        "keep"
+      );
+      std::fs::remove_file(base.join("secrets/site.conf")).unwrap();
+      let content = Content::Dir(files(&[("DB_PASSWORD", "pw")]));
+      let err =
+        write(dir, &content, uid, gid, &mut changes).unwrap_err();
       assert!(
         unrecoverable(&err)
           && format!("{err:#}").contains(
@@ -2472,8 +2743,6 @@ mod tests {
           ),
         "{err:#}"
       );
-      let content = Content::Dir(files(&[("DB_PASSWORD", "pw")]));
-      assert!(write(dir, &content, uid, gid, &mut changes).is_err());
       assert_eq!(
         std::fs::read_dir(base.join("secrets")).unwrap().count(),
         0
@@ -2497,7 +2766,8 @@ mod tests {
   /// Root or `CAP_SYS_ADMIN` is necessary: run the test as root, or
   /// in a user namespace
   /// (`unshare -rm <test binary> --ignored --exact ...`). A secret
-  /// directory that is not on a tmpfs gets a tmpfs of its own. The
+  /// directory that is not on a tmpfs gets a tmpfs of its own, at its
+  /// first write and not at its start. The
   /// directory of the test is not in the mount root, and it has the
   /// file of a different application. The tmpfs is on top of this
   /// file: no sync and no clear changes it, and it is there again
@@ -2533,18 +2803,31 @@ mod tests {
         .unwrap()
     };
 
-    // The tmpfs is new: it has nothing of the directory, and it is
-    // the directory of the mount with no examination.
+    // The start of the mount mounts nothing: Cicada possibly refuses
+    // the mount, and a tmpfs then covers the directory for nothing.
+    // The clear of such a refusal keeps the directory as it is.
     ensure_target(options).unwrap();
-    assert!(ram());
-    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 0);
-    assert!(owned::own(&target()));
-    assert!(base.join(".conf.d.cicada-mount").is_file());
+    assert!(!ram());
+    assert!(!owned::own(&target()));
+    assert!(
+      clear_revoked(options, &mut SyncChanges::default())
+        .unwrap_err()
+        .downcast_ref::<crate::mount::Kept>()
+        .is_some()
+    );
+    assert_eq!(std::fs::read_to_string(&site).unwrap(), "server {}");
+    // The first write: the tmpfs is new, it has nothing of the
+    // directory, and it is the directory of the mount with no
+    // examination.
     let mut changes = SyncChanges::default();
     let content = Content::Dir(files(&[("DB_PASSWORD", "pw")]));
     write(options, &content, uid, gid, &mut changes).unwrap();
+    assert!(ram());
+    assert!(owned::own(&target()));
+    assert!(base.join(".conf.d.cicada-mount").is_file());
     let secret = mount.join("DB_PASSWORD");
     assert_eq!(std::fs::read_to_string(&secret).unwrap(), "pw");
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 1);
     // The next start uses the tmpfs that is there. Its first sync
     // makes the path the directory of the mount in the memory of
     // that start.
@@ -2601,14 +2884,14 @@ mod tests {
     // Not the target of the mount: no record, and not in the mount
     // root.
     assert!(!left_by_a_previous_start(&at("secrets", "dir")));
-    assert!(!left_by_a_previous_start(&at("app.env", "env")));
+    assert!(!left_by_a_previous_start(&at("app.env", "file")));
     // With the record of ownership.
     adopted_by_a_sync(&root.join("secrets"));
     adopted_by_a_sync(&root.join("app.env"));
     assert!(left_by_a_previous_start(&at("secrets", "dir")));
-    assert!(left_by_a_previous_start(&at("app.env", "env")));
+    assert!(left_by_a_previous_start(&at("app.env", "file")));
     // A target of a different kind, and a target that is not there.
-    assert!(!left_by_a_previous_start(&at("secrets", "env")));
+    assert!(!left_by_a_previous_start(&at("secrets", "file")));
     assert!(!left_by_a_previous_start(&at("app.env", "dir")));
     assert!(!left_by_a_previous_start(&at("missing", "dir")));
     // A Kubernetes Secret.
@@ -2923,7 +3206,7 @@ mod tests {
       ))
     };
 
-    let env_file = spec("env", "app.env");
+    let env_file = spec("file", "app.env");
     ensure_target(env_file).unwrap();
     std::fs::write(root.join("app.env"), "DB_PASSWORD=hunter2\n")
       .unwrap();
@@ -2991,7 +3274,7 @@ mod tests {
       changes
     };
 
-    let env_file = spec("env", "app.env");
+    let env_file = spec("file", "app.env");
     ensure_target(env_file).unwrap();
     assert!(!clear(env_file), "never written");
     assert_eq!(cleared(env_file), SyncChanges::default());
@@ -3036,7 +3319,7 @@ mod tests {
     std::fs::create_dir_all(&root).unwrap();
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
-    for (kind, rel) in [("env", "app.env"), ("dir", "secrets")] {
+    for (kind, rel) in [("file", "app.env"), ("dir", "secrets")] {
       let options: &'static EnvironmentMountOptions =
         Box::leak(Box::new(
           EnvironmentMountOptions::parse(&format!(
@@ -3240,7 +3523,7 @@ mod tests {
     assert!(
       Target::resolve(&dir_mount.local_mountpoint, &root).is_err()
     );
-    ensure_target_below(&dir_mount, &root).unwrap();
+    ensure_target_below(&dir_mount, &root, Step::Write).unwrap();
     sync_dir(&dir_mount);
     assert!(root.join("app").symlink_metadata().unwrap().is_dir());
     assert_eq!(
@@ -3253,7 +3536,7 @@ mod tests {
     crate::tests::util::remove_tree(&root.join("app/prod")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("app/prod"))
       .unwrap();
-    ensure_target_below(&dir_mount, &root).unwrap();
+    ensure_target_below(&dir_mount, &root, Step::Write).unwrap();
     sync_dir(&dir_mount);
     assert!(
       root.join("app/prod").symlink_metadata().unwrap().is_dir()
@@ -3266,8 +3549,8 @@ mod tests {
       root.join("app/.env"),
     )
     .unwrap();
-    let file_mount = spec("env", "app/.env");
-    ensure_target_below(&file_mount, &root).unwrap();
+    let file_mount = spec("file", "app/.env");
+    ensure_target_below(&file_mount, &root, Step::Write).unwrap();
     let target =
       Target::resolve(&file_mount.local_mountpoint, &root).unwrap();
     write_preserving_inode(

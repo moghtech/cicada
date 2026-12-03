@@ -6,11 +6,20 @@ use std::{
 };
 
 use anyhow::anyhow;
-use cicada_client::entities::filesystem::{
-  FilesystemId, FilesystemRecord,
+use cicada_client::{
+  api::read::{KeysRefusal, MAX_KEY_BYTES, MAX_KEYS, check_keys},
+  entities::filesystem::{FilesystemId, FilesystemRecord},
 };
 
-use crate::config::periphery_config;
+use crate::{
+  config::periphery_config,
+  spec::{
+    SEPARATORS, cause, later_words, names_for_an_error, parameter_at,
+    parameter_in_a_value, parse_bool_value, parse_kv_pairs,
+    reads_as_key, second_parameter_error, shown, shown_in_a_label,
+    shown_name,
+  },
+};
 
 #[derive(Debug, Clone)]
 pub struct FilesystemMountOptions {
@@ -225,8 +234,10 @@ fn specs_need_ws<'a>(
 
 /// The configured `default_sync_interval`. Periphery does not start
 /// with a value that it cannot read ([check_config]). The fallback
-/// is only for a caller before that check.
-fn default_sync_interval() -> Duration {
+/// is only for a caller before that check. It is also the shortest
+/// sync interval that a workload can give in its annotations
+/// ([crate::declared::kubernetes]).
+pub(crate) fn default_sync_interval() -> Duration {
   let interval = &periphery_config().default_sync_interval;
   parse_duration(interval).unwrap_or_else(|e| {
     warn!(
@@ -241,39 +252,6 @@ fn default_sync_interval() -> Duration {
 /// other config fields that take one.
 pub use cicada_client::entities::config::parse_duration;
 
-/// Splits a spec's parameters (everything after the first `|`) into
-/// `(key, value)` pairs, in order, repeats included (the hook specs
-/// take a repeatable `header=`).
-///
-/// A parameter with no `=` is an error: `app|rw` must not have a
-/// different effect from `app|rw=true`. The error shows the
-/// parameter only when it reads as a parameter name
-/// ([reads_as_key]). An empty parameter (`app|`) is not an error.
-pub(crate) fn parse_kv_pairs(
-  rest: &str,
-) -> anyhow::Result<Vec<(&str, &str)>> {
-  let mut pairs = Vec::new();
-  for kv_pair in rest.split('|') {
-    let kv_pair = kv_pair.trim();
-    if kv_pair.is_empty() {
-      continue;
-    }
-    let Some((key, value)) = kv_pair.split_once('=') else {
-      return Err(if reads_as_key(kv_pair) {
-        anyhow!(
-          "Invalid spec parameter '{kv_pair}' | it has no value: write '{kv_pair}=<value>'"
-        )
-      } else {
-        anyhow!(
-          "Invalid spec parameter (not shown: it does not read as a parameter name) | it has no '=': a parameter is key=value"
-        )
-      });
-    };
-    pairs.push((key.trim(), value.trim()));
-  }
-  Ok(pairs)
-}
-
 /// Reads the parameters of a spec (`rest`) with no check. A
 /// parameter with no `=` is not in the result. If a parameter is in
 /// the spec two times, the result has its last value.
@@ -287,82 +265,6 @@ fn lossy_kv_map(rest: &str) -> HashMap<&str, &str> {
     .filter_map(|parameter| parameter.trim().split_once('='))
     .map(|(key, value)| (key.trim(), value.trim()))
     .collect()
-}
-
-/// Whether a spec segment that is not a known parameter may be
-/// shown in a log line: only when it reads as a parameter name
-/// (lowercase letters and `_`, at most 20), a typo of one. Anything
-/// else may be a credential that lost its key: `Authorization:
-/// Bearer ...` pasted without `header=`, or a token whose base64
-/// `=` padding makes the segment parse as `token=` with the token
-/// as its key.
-pub(crate) fn reads_as_key(text: &str) -> bool {
-  !text.is_empty()
-    && text.len() <= 20
-    && text
-      .bytes()
-      .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-}
-
-/// Writes the value of a spec parameter for an error. The result is
-/// the value only when it reads as one value: at most 64 bytes, with
-/// no space, no `=`, and no control character. A different text is
-/// possibly a credential, for example from a spec with no `|` before
-/// its next parameter (`timeout=5s bearer=...`). The result then
-/// gives only the number of its characters.
-pub(crate) fn shown(value: &str) -> String {
-  let one_value = value.len() <= 64
-    && !value
-      .chars()
-      .any(|c| c.is_whitespace() || c.is_control() || c == '=');
-  if one_value {
-    value.to_string()
-  } else {
-    format!("<not shown: {} characters>", value.chars().count())
-  }
-}
-
-/// Writes the cause of a value that Periphery cannot read. The
-/// error `e` of the parser has the text of the value. The result is
-/// that error only when the value reads as one value ([shown]). If
-/// not, the result is `expected`.
-pub(crate) fn cause(
-  value: &str,
-  e: &anyhow::Error,
-  expected: &str,
-) -> String {
-  if shown(value) == value {
-    format!("{e:#}")
-  } else {
-    expected.to_string()
-  }
-}
-
-/// Writes the value of a spec parameter for the label of the spec:
-/// [spec_label], and the label of a hook spec. The rule is the rule
-/// of [shown], with two differences for the values of a correct
-/// spec. A list can have spaces before and after each `,` and `+`:
-/// the result has the list with no spaces. A value can be long, as a
-/// list of names or a path is.
-pub(crate) fn shown_in_a_label(value: &str) -> String {
-  let compact = value
-    .split_inclusive([',', '+'])
-    .map(|part| match part.strip_suffix([',', '+']) {
-      Some(item) => {
-        format!("{}{}", item.trim(), &part[item.len()..])
-      }
-      None => part.trim().to_string(),
-    })
-    .collect::<String>();
-  let one_value = compact.len() <= 4096
-    && !compact
-      .chars()
-      .any(|c| c.is_whitespace() || c.is_control() || c == '=');
-  if one_value {
-    compact
-  } else {
-    format!("<not shown: {} characters>", value.chars().count())
-  }
 }
 
 /// Writes a mount spec for the log and for the refused marker. A
@@ -405,83 +307,6 @@ pub(crate) fn spec_label(spec: &str) -> String {
     }
   }
   label
-}
-
-/// The characters that start a word in the value of a parameter,
-/// other than a space ([`later_words`]). Some operators put `,` or
-/// `;` between two parameters. An operator can also get `\` for `|`:
-/// the two are on one key.
-pub(crate) const SEPARATORS: [char; 3] = [',', ';', '\\'];
-
-/// Gives the position of each word of `value` after its first word.
-/// A word starts after a space, and after a character of
-/// `separators`.
-fn later_words<'a>(
-  value: &'a str,
-  separators: &'a [char],
-) -> impl Iterator<Item = usize> + 'a {
-  let separates =
-    move |c: char| c.is_whitespace() || separators.contains(&c);
-  let mut at = 0;
-  std::iter::from_fn(move || {
-    let next = value[at..].find(separates)?;
-    let rest = value[at + next..].trim_start_matches(separates);
-    at = value.len() - rest.len();
-    Some(at)
-  })
-}
-
-/// Tells the parameter of `known` that `text` starts with: the name
-/// of the parameter as the parser reads it, then `=`. `=` can come
-/// after spaces. A name with capital letters is not a parameter
-/// (`UID=` in the name of a file).
-fn parameter_at<'a>(
-  text: &str,
-  known: &[&'a str],
-) -> Option<&'a str> {
-  known.iter().copied().find(|name| {
-    text
-      .strip_prefix(name)
-      .is_some_and(|after| after.trim_start().starts_with('='))
-  })
-}
-
-/// Finds a second parameter in the value of a parameter. A second
-/// parameter is a parameter of `known` at the start of a word that
-/// is not the first word of the value ([`later_words`],
-/// [`parameter_at`]). The result is the name of that parameter.
-///
-/// Periphery reads such a text as one value (`local=x.env uid=1000`,
-/// `timeout=5s,bearer=...`). As a result, the second parameter has
-/// no effect, and the first one has a value that its author did not
-/// give. A word with `=` that is not a parameter of `known` is not
-/// found: a path and a url can have such a word.
-pub(crate) fn parameter_in_a_value<'a>(
-  value: &str,
-  known: &[&'a str],
-  separators: &[char],
-) -> Option<&'a str> {
-  later_words(value, separators)
-    .find_map(|at| parameter_at(&value[at..], known))
-}
-
-/// Makes the error of a spec that has the parameter `found` in the
-/// value of the parameter `key` ([parameter_in_a_value]). The error
-/// has `key` only when it reads as a parameter name
-/// ([reads_as_key]). It does not have the value.
-pub(crate) fn second_parameter_error(
-  key: &str,
-  found: &str,
-) -> anyhow::Error {
-  if reads_as_key(key) {
-    anyhow!(
-      "Invalid spec parameter {key}= | its value has '{found}=' in it: put '|' before {found}="
-    )
-  } else {
-    anyhow!(
-      "Invalid spec parameter (not shown: it does not read as a parameter name) | its value has '{found}=' in it: put '|' before {found}="
-    )
-  }
 }
 
 /// Makes sure that no value of a mount spec has a second parameter
@@ -569,51 +394,6 @@ fn word_with_an_equals_sign(text: &str) -> Option<usize> {
         .unwrap_or(word.len());
       word[..end].contains('=')
     })
-}
-
-/// Tells if `url` reads as one url, for a label and for an error.
-/// The url has no control character. Its text before the query has
-/// no space, no `=` and no `\`, and its fragment has none. The query
-/// is not examined: [mogh_logger::redact_url_credentials] does not
-/// show it. A different text is possibly more than a url
-/// (`tcp://proxy:2375 token`, `https://x/hook&bearer=...`).
-pub(crate) fn reads_as_a_url(url: &str) -> bool {
-  let (head, tail) = match url.find(['?', '#']) {
-    Some(at) => url.split_at(at),
-    None => (url, ""),
-  };
-  let fragment =
-    tail.split_once('#').map_or("", |(_, fragment)| fragment);
-  let plain = |text: &str| {
-    !text.contains(|c: char| {
-      c.is_whitespace() || matches!(c, '=' | '\\')
-    })
-  };
-  !url.contains(char::is_control) && plain(head) && plain(fragment)
-}
-
-/// Writes a url for an error. The result is the url with its
-/// credentials and its query redacted, and only when the text reads
-/// as one url ([reads_as_a_url]). If not, the result gives only the
-/// number of its characters.
-pub(crate) fn shown_url(url: &str) -> String {
-  if reads_as_a_url(url) {
-    mogh_logger::redact_url_credentials(url)
-  } else {
-    format!("<not shown: {} characters>", url.chars().count())
-  }
-}
-
-/// Writes the name of a filesystem that Core does not list, for an
-/// error. A name with `=` is not shown: it is possibly not a name
-/// (`token=...`, the text after a `;` in a variable). The result
-/// then gives only the number of its characters.
-pub(crate) fn shown_name(name: &str) -> String {
-  if name.contains(|c: char| c == '=' || c.is_control()) {
-    format!("<not shown: {} characters>", name.chars().count())
-  } else {
-    name.to_string()
-  }
 }
 
 /// The names of each parameter of a mount spec, for [spec_label].
@@ -727,13 +507,6 @@ pub(crate) fn canonical_key_names(value: &str) -> String {
   names.join(",")
 }
 
-/// The maximum number of names in `keys=`. Core refuses a read with
-/// more names in its `keys`.
-const MAX_KEYS: usize = 1024;
-/// The maximum length of a name in `keys=`, in bytes. No secret has
-/// a longer name, and Core refuses a read with such a name.
-const MAX_KEY_BYTES: usize = 1024;
-
 /// The words of an error for a name that env syntax cannot hold
 /// ([mogh_env_parser::representable_env_name]).
 pub(crate) const NOT_AN_ENV_NAME: &str = "a name in an env file does not start with '#', 'export ' or a byte order mark, and has no '=' and no line break";
@@ -788,9 +561,10 @@ fn selections(rest: &str) -> anyhow::Result<usize> {
 ///
 /// A value with no name is an error: a mount with no secrets has no
 /// use. A secret with `,` or `|` in its name cannot be in the list.
-/// More than [MAX_KEYS] names, or a name of more than
-/// [MAX_KEY_BYTES] bytes, is also an error: Core refuses a read with
-/// such `keys`, and the mount cannot complete a sync.
+/// A list that Core refuses in the `keys` of a read is also an error
+/// ([check_keys]: more than [MAX_KEYS] names, a name of more than
+/// [MAX_KEY_BYTES] bytes, a name with a NUL character). With such
+/// `keys`, the mount cannot complete a sync.
 ///
 /// In a secret directory, each name must get a file of its own. In
 /// a Kubernetes Secret, each name must get a key of its own
@@ -831,20 +605,20 @@ fn parse_keys(
   {
     return Err(second_parameter_error(key, found));
   }
-  if names.len() > MAX_KEYS {
-    return Err(anyhow!(
-      "Invalid {key}= | it gives {} names: the maximum is {MAX_KEYS}",
-      names.len()
-    ));
-  }
-  // The name is not in the message: it is too long for a line.
-  if let Some(name) =
-    names.iter().find(|name| name.len() > MAX_KEY_BYTES)
-  {
-    return Err(anyhow!(
-      "Invalid {key}= | a name has {} bytes: no secret has a name of more than {MAX_KEY_BYTES} bytes",
-      name.len()
-    ));
+  // The rules of Core for the keys of a read. The name is not in the
+  // message: it is too long for a line, or it has a NUL character.
+  if let Err(refusal) = check_keys(&names) {
+    return Err(match refusal {
+      KeysRefusal::TooMany(count) => anyhow!(
+        "Invalid {key}= | it gives {count} names: the maximum is {MAX_KEYS}"
+      ),
+      KeysRefusal::TooLong(bytes) => anyhow!(
+        "Invalid {key}= | a name has {bytes} bytes: no secret has a name of more than {MAX_KEY_BYTES} bytes"
+      ),
+      KeysRefusal::Nul => anyhow!(
+        "Invalid {key}= | a name has a NUL character: no secret has one"
+      ),
+    });
   }
   let mut written = HashMap::<String, &str>::new();
   for name in &names {
@@ -892,36 +666,14 @@ fn parse_keys(
   Ok(Some(names))
 }
 
-/// Reads a boolean parameter: `true` or `false`, in capital or small
-/// letters. The result is `default` for a spec with no such
-/// parameter. A different value is an error. If Periphery used the
-/// default for it, an error in the spelling (`interpolated=flase`)
-/// gives the opposite effect.
+/// Reads the boolean parameter `key` of a mount spec (`kv_map`), by
+/// the rule of [parse_bool_value].
 fn parse_bool(
   kv_map: &HashMap<&str, &str>,
   key: &str,
   default: bool,
 ) -> anyhow::Result<bool> {
   parse_bool_value(key, kv_map.get(key).copied(), default)
-}
-
-/// Refer to [parse_bool].
-pub(crate) fn parse_bool_value(
-  key: &str,
-  value: Option<&str>,
-  default: bool,
-) -> anyhow::Result<bool> {
-  match value {
-    None => Ok(default),
-    Some(value) => match value.to_ascii_lowercase().as_str() {
-      "true" => Ok(true),
-      "false" => Ok(false),
-      _ => Err(anyhow!(
-        "Invalid {key}={} | expected true or false",
-        shown(value)
-      )),
-    },
-  }
 }
 
 /// The parameters a tmpfs or FUSE filesystem mount takes, aliases
@@ -1070,29 +822,6 @@ fn refuse_unknown_params(
     "The {mount} mount does not take the spec parameter(s) {} | {hint}",
     names_for_an_error(&unknown)
   ))
-}
-
-/// Writes the names of the parameters `unknown` for an error:
-/// `'kyes=', 'uuid='`. A name is in the text only when it reads as a
-/// parameter name ([reads_as_key]). The text gives the number of the
-/// other names.
-pub(crate) fn names_for_an_error(unknown: &[&str]) -> String {
-  let shown = unknown
-    .iter()
-    .filter(|key| reads_as_key(key))
-    .map(|key| format!("'{key}='"))
-    .collect::<Vec<_>>();
-  let hidden = unknown.len() - shown.len();
-  match (shown.is_empty(), hidden) {
-    (false, 0) => shown.join(", "),
-    (false, _) => format!(
-      "{} and {hidden} more (not shown: they do not read as parameter names)",
-      shown.join(", ")
-    ),
-    (true, _) => format!(
-      "{hidden} parameter(s) (not shown: they do not read as parameter names)"
-    ),
-  }
 }
 
 /// The first of `keys` present in a spec, with the key as the spec
@@ -1994,22 +1723,21 @@ impl From<EnvironmentFormat> for cicada_client::api::ws::MountKind {
   }
 }
 
+/// Reads the value of `kind=` (or `format=`) of an environment spec:
+/// `dir`, `file`, or `kubernetes` (`k8s`), in capital or small
+/// letters. These are the values of the docs. A different value is
+/// an error, also a word that names a layout in a different way:
+/// `files` is one letter from `file`, and would give a directory
+/// where the spec has a file in mind.
 impl FromStr for EnvironmentFormat {
   type Err = anyhow::Error;
   fn from_str(s: &str) -> Result<Self, Self::Err> {
     match s.to_ascii_lowercase().as_str() {
-      "env" | "envfile" | "env-file" | "env_file" | "file" => {
-        Ok(EnvironmentFormat::EnvFile)
-      }
-      "dir" | "directory" | "files" | "secrets" => {
-        Ok(EnvironmentFormat::Dir)
-      }
-      "kubernetes" | "k8s" | "kubernetes-secret"
-      | "kubernetes_secret" | "k8s-secret" => {
-        Ok(EnvironmentFormat::Kubernetes)
-      }
+      "dir" => Ok(EnvironmentFormat::Dir),
+      "file" => Ok(EnvironmentFormat::EnvFile),
+      "kubernetes" | "k8s" => Ok(EnvironmentFormat::Kubernetes),
       other => Err(anyhow!(
-        "Unexpected environment mount kind: {} | expected file, dir or kubernetes",
+        "Unexpected environment mount kind: {} | expected dir, file or kubernetes (k8s)",
         shown(other)
       )),
     }
@@ -2084,6 +1812,15 @@ pub struct EnvironmentMountOptions {
   /// A mount with names changes only when one of these secrets
   /// changes: a change of a different secret runs no change hook.
   pub keys: Option<Vec<String>>,
+  /// `true` for a secret directory whose files Periphery alone
+  /// reads by the exact names of the secrets: the mount of the Swarm
+  /// secrets that name one secret each ([crate::declared::swarm]).
+  /// Each secret then has a file of its own
+  /// ([crate::environment::exact_file_name]), also a secret whose
+  /// name is no file name or folds onto the name of a different
+  /// secret. No spec gives it: the folded names of the other
+  /// directories are what the applications read.
+  pub exact_names: bool,
   /// The file the merged env file is written to, or the
   /// directory the secret files are written into. For a Kubernetes
   /// Secret, `<namespace>/<name>`: never a path on the device, but
@@ -2201,6 +1938,7 @@ impl EnvironmentMountOptions {
       format,
       kubernetes: None,
       keys,
+      exact_names: false,
       local_mountpoint,
       uid,
       gid,
@@ -2306,6 +2044,7 @@ impl EnvironmentMountOptions {
         owners: Vec::new(),
       }),
       keys,
+      exact_names: false,
       environments,
       format: EnvironmentFormat::Kubernetes,
       uid: None,
@@ -3097,9 +2836,10 @@ mod tests {
   fn parses_secret_directory_specs() {
     let root = periphery_config().default_mount_root.clone();
 
-    // An env file has a `kind=` of its own.
+    // An env file has a `kind=` of its own, also as `format=` and in
+    // capital letters.
     for spec in
-      ["env1|kind=file", "env1|format=EnvFile", "env1|kind=env"]
+      ["env1|kind=file", "env1|format=File", "env1|kind=FILE"]
     {
       let options = EnvironmentMountOptions::parse(spec).unwrap();
       assert_eq!(
@@ -3129,7 +2869,7 @@ mod tests {
     }
 
     let options = EnvironmentMountOptions::parse(
-      "env1|format=Directory|mount=app1|mode=0644|uid=1000",
+      "env1|format=Dir|mount=app1|mode=0644|uid=1000",
     )
     .unwrap();
     assert_eq!(options.format, EnvironmentFormat::Dir);
@@ -3467,6 +3207,23 @@ mod tests {
         && !message.contains("nnnn"),
       "{message}"
     );
+    // A name with a NUL character (a TOML string holds one as
+    // `\u0000`): no secret has one, and Core refuses the read. Each
+    // layout refuses it, also the two that would write the name with
+    // `_` in the place of the NUL.
+    for spec in [
+      "app/prod|keys=A,B\0C",
+      "app/prod|kind=file|keys=B\0C",
+      "app/prod|kind=kubernetes|namespace=apps|keys=B\0C",
+    ] {
+      let e = EnvironmentMountOptions::parse(spec).unwrap_err();
+      let message = format!("{e:#}");
+      assert!(
+        message.contains("a name has a NUL character")
+          && !message.contains("B\0C"),
+        "{spec:?}: {message}"
+      );
+    }
     // An env file can have a name of this length. It is too long for
     // the name of a file in a secret directory.
     assert!(
@@ -3715,6 +3472,55 @@ mod tests {
       FilesystemMountOptions::parse("app|kind=nfs", &filesystems)
         .is_err()
     );
+  }
+
+  /// An environment spec takes the values of `kind=` (or `format=`)
+  /// that the docs give: `dir`, `file`, `kubernetes` and `k8s`, in
+  /// capital or small letters. A different word for a layout is an
+  /// error that names them: `files`, one letter from `file`, gave a
+  /// directory.
+  #[test]
+  fn an_environment_spec_takes_the_documented_kinds_only() {
+    for (kind, format) in [
+      ("dir", EnvironmentFormat::Dir),
+      ("DIR", EnvironmentFormat::Dir),
+      ("file", EnvironmentFormat::EnvFile),
+      ("File", EnvironmentFormat::EnvFile),
+      ("kubernetes", EnvironmentFormat::Kubernetes),
+      ("k8s", EnvironmentFormat::Kubernetes),
+      ("K8s", EnvironmentFormat::Kubernetes),
+    ] {
+      assert_eq!(
+        kind.parse::<EnvironmentFormat>().unwrap(),
+        format,
+        "{kind}"
+      );
+    }
+    for kind in [
+      "files",
+      "env",
+      "envfile",
+      "env-file",
+      "env_file",
+      "directory",
+      "secrets",
+      "kubernetes-secret",
+      "kubernetes_secret",
+      "k8s-secret",
+    ] {
+      for parameter in ["kind", "format"] {
+        let spec = format!("app/prod|{parameter}={kind}");
+        let e = EnvironmentMountOptions::parse(&spec).unwrap_err();
+        let message = format!("{e:#}");
+        assert!(
+          message.contains(&format!(
+            "Unexpected environment mount kind: {kind}"
+          )) && message
+            .contains("expected dir, file or kubernetes (k8s)"),
+          "{spec}: {message}"
+        );
+      }
+    }
   }
 
   /// A parameter that is in a spec two times is an error, also with
@@ -4574,26 +4380,6 @@ mod tests {
         )) && !error.contains("tok3n"),
         "{spec:?}: {error}"
       );
-    }
-  }
-
-  /// A segment that is no known parameter is shown only when it
-  /// reads as a parameter name: anything else may be a credential
-  /// that lost its key.
-  #[test]
-  fn only_parameter_names_are_shown() {
-    for key in ["rw", "intepolated", "content_type", "token"] {
-      assert!(reads_as_key(key), "{key}");
-    }
-    for secret in [
-      "",
-      "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
-      "dGhpcyBpcyBhIHRva2VuIQ",
-      "ghp_0123456789abcdef",
-      "bearer:tok",
-      "a_parameter_name_too_long",
-    ] {
-      assert!(!reads_as_key(secret), "{secret}");
     }
   }
 
