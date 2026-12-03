@@ -622,6 +622,37 @@ dependencies = [
 [[package]]
 name = "cicada_client"
 version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b3468f823335514cfb10d5e65c85060dfbcf70eaae3b60aaaa7c2dbeef56d19"
+dependencies = [
+ "async_timing_util",
+ "chrono",
+ "data-encoding",
+ "futures-util",
+ "http",
+ "hyper-util",
+ "mogh_auth_client",
+ "mogh_error",
+ "mogh_logger",
+ "mogh_pki",
+ "mogh_resolver",
+ "rand 0.10.4",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "strum",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "typeshare-annotation",
+]
+
+[[package]]
+name = "cicada_client"
+version = "0.31.0"
 dependencies = [
  "async_timing_util",
  "axum",
@@ -661,7 +692,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client",
+ "cicada_client 0.31.0",
  "colored",
  "dashmap",
  "data-encoding",
@@ -711,7 +742,7 @@ dependencies = [
 name = "cicada_e2e"
 version = "0.0.0"
 dependencies = [
- "cicada_client",
+ "cicada_client 0.31.0",
  "libc",
  "mogh_error",
  "mogh_resolver",
@@ -724,9 +755,29 @@ dependencies = [
 [[package]]
 name = "cicada_loader"
 version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d73763ef9b378c28f27706d598de5b3761659c99894c56a8af67225db9d24764"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.30.0",
+ "envy",
+ "libc",
+ "mogh_env_parser",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "toml",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "cicada_loader"
+version = "0.31.0"
+dependencies = [
+ "anyhow",
+ "cicada_client 0.31.0",
  "envy",
  "libc",
  "mogh_env_parser",
@@ -746,7 +797,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "cicada_client",
+ "cicada_client 0.31.0",
  "colored",
  "data-encoding",
  "dotenvy",
@@ -3719,7 +3770,7 @@ version = "5.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df5edbb368f47075170b79789e4ad9cdf049c690725e2971e9a5819c61e531e0"
 dependencies = [
- "cicada_loader",
+ "cicada_loader 0.30.0",
  "colored",
  "indexmap 2.14.2",
  "mogh_env_parser",

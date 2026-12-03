@@ -53,7 +53,7 @@ cmd = '''
 bin=$(cargo test -p cicada_periphery --no-run 2>&1 | sed -n 's/.*unittests src\/main.rs (\(.*\))$/\1/p') &&
 bin=$(realpath "$bin") &&
 unshare -rm "$bin" --ignored --exact --test-threads=1 filesystem::tmpfs::tests::a_tmpfs_that_stays_in_this_namespace_is_refused filesystem::tmpfs::tests::a_tmpfs_is_mounted_on_the_directory_reached environment::tests::a_secret_directory_on_a_disk_gets_a_tmpfs filesystem::tmpfs::sync::tests::the_final_push_reads_no_directory_below_a_tmpfs_that_is_gone &&
-docker run --rm -v "$bin:/cperiphery-tests:ro" debian:trixie-slim /cperiphery-tests --ignored --exact --test-threads=1 filesystem::target::tests::a_leftover_directory_of_another_user_is_refused mount::tests::tolerates_root_owned_by_another_uid filesystem::owned::tests::a_record_of_a_different_user_does_not_count
+docker run --rm -v "$bin:/cperiphery-tests:ro" debian:trixie-slim /cperiphery-tests --ignored --exact --test-threads=1 filesystem::target::tests::a_leftover_directory_of_another_user_is_refused mount::tests::tolerates_root_owned_by_another_uid filesystem::owned::tests::a_record_of_a_different_user_does_not_count filesystem::safe::tests::a_file_of_a_different_user_is_replaced_as_root
 '''
 
 [e2e]
