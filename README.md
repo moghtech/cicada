@@ -2,7 +2,7 @@
 
 Secure configuration distribution.
 
-🦗 [See the docs](https://mogh.tech/cicada)
+🦗 [See the docs](https://docs.mogh.tech/cicada)
 
 🦗 [Setup Cicada Core](https://docs.mogh.tech/cicada/docs/setup)
 

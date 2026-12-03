@@ -1,7 +1,7 @@
 # Cicada Terraform / OpenTofu provider
 
 A [Terraform](https://www.terraform.io) / [OpenTofu](https://opentofu.org) provider for
-[Cicada](https://mogh.tech/cicada), built on the Cicada Core
+[Cicada](https://docs.mogh.tech/cicada), built on the Cicada Core
 [read](https://docs.rs/cicada_client/latest/cicada_client/api/read/index.html) /
 [write](https://docs.rs/cicada_client/latest/cicada_client/api/write/index.html) API.
 

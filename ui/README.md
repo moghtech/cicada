@@ -1,6 +1,6 @@
 # Cicada UI
 
-The browser UI for [Cicada](https://mogh.tech/cicada) Core — a React + [Mantine](https://mantine.dev) app built with Vite, talking to Core through the TypeScript client in [`client/ts`](../client/ts).
+The browser UI for [Cicada](https://docs.mogh.tech/cicada) Core — a React + [Mantine](https://mantine.dev) app built with Vite, talking to Core through the TypeScript client in [`client/ts`](../client/ts).
 
 ## Development
 
