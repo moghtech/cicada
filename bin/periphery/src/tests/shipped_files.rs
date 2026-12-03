@@ -386,7 +386,8 @@ fn mounts_of(active: &str) -> Vec<(String, String)> {
 ///   proxy is only on the managers, gives only the service API,
 ///   and is on a network that only Periphery is on. A client of
 ///   the proxy can make services, and this gives the client
-///   control of the swarm.
+///   control of the swarm. The network is encrypted: the requests
+///   to the proxy are HTTP without TLS between the nodes.
 #[test]
 fn the_volume_stack_file_fits_a_swarm() {
   let file = "compose/periphery.volume.stack.yaml";
@@ -482,6 +483,14 @@ fn the_volume_stack_file_fits_a_swarm() {
       && active.matches("    networks:\n").count() == 1,
     "{file}: only Periphery is on the network of the proxy"
   );
+  // The requests to the proxy are HTTP without TLS, and the proxy
+  // gives control of the swarm: the overlay encrypts them.
+  assert!(
+    active.contains(
+      "\nnetworks:\n  swarm-proxy:\n    driver: overlay\n    driver_opts:\n      encrypted: \"true\"\n"
+    ),
+    "{file}: the network of the proxy is encrypted"
+  );
 }
 
 /// The stack file with the secret driver
@@ -573,10 +582,21 @@ fn the_secret_stack_file_fits_a_swarm() {
   ] {
     assert!(docs.contains(shown), "the docs page must show {shown}");
   }
-  let drivers = docs
-    .lines()
-    .filter_map(|line| line.strip_prefix("    driver: "))
-    .collect::<Vec<_>>();
+  // The drivers of the secrets: a top-level `secrets:` of a stack
+  // gives them. The `driver:` of a network (the encrypted overlay of
+  // the proxy) is not one.
+  let mut section = "";
+  let mut drivers = Vec::new();
+  for line in docs.lines() {
+    if !line.starts_with(' ') && line.ends_with(':') {
+      section = line;
+    }
+    if section == "secrets:"
+      && let Some(name) = line.strip_prefix("    driver: ")
+    {
+      drivers.push(name);
+    }
+  }
   let sources = docs
     .lines()
     .filter(|line| {

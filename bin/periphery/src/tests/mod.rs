@@ -65,18 +65,21 @@ async fn auto_shutdown_waits_for_readiness() {
   // Enabled, but no mount has reported ready yet.
   assert!(pending(Some(Duration::ZERO)).await);
 
-  // One mount, reporting ready: wait_ready resolves (whether or
+  // One mount, reporting ready: wait_settled resolves (whether or
   // not the marker file itself could be written).
   ready::init(1);
   let token = ready::Token::new("test mount".to_string());
   assert!(pending(Some(Duration::ZERO)).await);
   token.ready();
-  tokio::time::timeout(
-    Duration::from_millis(100),
-    ready::wait_ready(),
-  )
-  .await
-  .expect("wait_ready should resolve once every mount is ready");
+  assert_eq!(
+    tokio::time::timeout(
+      Duration::from_millis(100),
+      ready::wait_settled(),
+    )
+    .await
+    .expect("wait_settled should resolve once every mount is ready"),
+    ready::Settled::Ready
+  );
 
   // And the delay is counted from there.
   let start = std::time::Instant::now();
@@ -87,4 +90,55 @@ async fn auto_shutdown_waits_for_readiness() {
   .await
   .expect("auto shutdown should fire after the delay");
   assert!(start.elapsed() >= Duration::from_millis(50));
+}
+
+/// The auto shutdown timer also starts when the refused marker gets
+/// a cause that only a restart clears (refer to
+/// [ready::wait_settled]): the secrets of the mounts that synced do
+/// not stay on the host. The delay counts from there, and the line
+/// of the shutdown tells from when.
+#[tokio::test]
+async fn auto_shutdown_also_counts_from_a_refusal_for_good() {
+  use std::future::{pending, ready as settled};
+  // The delay starts only after the wait.
+  assert!(
+    tokio::time::timeout(
+      Duration::from_millis(100),
+      auto_shutdown_once_settled(Some(Duration::ZERO), pending()),
+    )
+    .await
+    .is_err()
+  );
+  // Disabled: never, also after a refusal.
+  assert!(
+    tokio::time::timeout(
+      Duration::from_millis(100),
+      auto_shutdown_once_settled(
+        None,
+        settled(ready::Settled::RefusedForGood)
+      ),
+    )
+    .await
+    .is_err()
+  );
+  for (reason, since) in [
+    (
+      ready::Settled::RefusedForGood,
+      "since a mount or a hook could not be set up",
+    ),
+    (ready::Settled::Ready, "since all mounts became ready"),
+  ] {
+    let start = std::time::Instant::now();
+    let told = tokio::time::timeout(
+      Duration::from_secs(5),
+      auto_shutdown_once_settled(
+        Some(Duration::from_millis(50)),
+        settled(reason),
+      ),
+    )
+    .await
+    .expect("auto shutdown should fire after the delay");
+    assert!(start.elapsed() >= Duration::from_millis(50));
+    assert_eq!(told, since);
+  }
 }

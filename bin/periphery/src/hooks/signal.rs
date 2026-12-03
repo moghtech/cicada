@@ -78,7 +78,7 @@ pub fn parse_signal(signal: &str) -> anyhow::Result<Signal> {
     _ => {
       return Err(anyhow!(
         "Unknown signal \"{}\" | use a name like HUP, USR1 or TERM, or a number",
-        crate::options::shown(raw)
+        crate::spec::shown(raw)
       ));
     }
   };
@@ -141,7 +141,7 @@ impl KillAction {
       let pid = pid.parse::<i32>().map_err(|e| {
         anyhow!(
           "Invalid process=pid:{} | {e}",
-          crate::options::shown(pid)
+          crate::spec::shown(pid)
         )
       })?;
       if pid <= 1 {
@@ -178,8 +178,8 @@ impl KillAction {
         // second text.
         warn!(
           "Hook spec target process={} is longer than the {COMM_LEN} bytes the kernel keeps | matching {:?}",
-          crate::options::shown_name(target),
-          crate::options::shown_name(&target[..end])
+          crate::spec::shown_name(target),
+          crate::spec::shown_name(&target[..end])
         );
         &target[..end]
       } else {

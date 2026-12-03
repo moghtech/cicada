@@ -280,10 +280,10 @@ fn check_url(url: &str, authorization: bool) -> anyhow::Result<Url> {
 
 /// Writes the path of a `file:` value for an error and a warning of
 /// the parser. A path with `=` is not shown
-/// ([crate::options::shown_name]): it is possibly a path and a
+/// ([crate::spec::shown_name]): it is possibly a path and a
 /// second text (`file:/run/token x=...`).
 fn shown_path(path: &Path) -> String {
-  crate::options::shown_name(&path.display().to_string())
+  crate::spec::shown_name(&path.display().to_string())
 }
 
 /// [check_url] for the (trimmed) contents of an `http=file:` url
@@ -313,7 +313,8 @@ impl HttpAction {
   /// service account token, say), or which local API path a unix
   /// socket hook calls. The operator chose to source the url
   /// there, as from any file others may write, so that only warns
-  /// at startup.
+  /// at startup. A url such a file holds at startup that the hook
+  /// cannot call only warns too: the mount has not synced it yet.
   pub(super) fn parse(
     target: &str,
     params: &mut HookParams<'_>,
@@ -335,7 +336,7 @@ impl HttpAction {
         method.trim().to_ascii_uppercase().as_bytes(),
       )
       .map_err(|_| {
-        anyhow!("Invalid method={}", crate::options::shown(method))
+        anyhow!("Invalid method={}", crate::spec::shown(method))
       })?,
       None => Method::POST,
     };
@@ -350,7 +351,7 @@ impl HttpAction {
         .map_err(|e| {
           anyhow!(
             "Invalid header name \"{}\" | {e}",
-            crate::options::shown(name.trim())
+            crate::spec::shown(name.trim())
           )
         })?;
       let value = ValueSource::parse(value.trim());
@@ -394,31 +395,43 @@ impl HttpAction {
     let url = match url_file {
       // Errors carry the url with its credentials and query
       // redacted: the refusal is logged. A text with a space is not
-      // shown (crate::options::shown_url).
+      // shown (crate::spec::shown_url).
       None => UrlSource::Literal(
         check_target(target, authorization, unix.is_some()).map_err(
           |e| {
             anyhow!(
               "Invalid http= url {:?} | {e}",
-              crate::options::shown_url(target)
+              crate::spec::shown_url(target)
             )
           },
         )?,
       ),
       Some(path) => {
-        // Read now too, so a bad url fails at startup. A file not
-        // there yet (or empty) may be one of this periphery's own
-        // mounts, synced after the hooks are parsed: the hook is
-        // kept, and its runs fail (retried like any failure) until
-        // the file holds a url.
+        // Read now too, so a bad url in the operator's own file
+        // fails at startup. A file not there yet (or empty) may be
+        // one of this periphery's own mounts, synced after the
+        // hooks are parsed: the hook is kept, and its runs fail
+        // (retried like any failure) until the file holds a url.
         match read_value_file(&path, VALUE_FILE_LIMIT) {
           Ok(contents) if !contents.trim().is_empty() => {
-            check_file_url(
+            match check_file_url(
               &path,
               contents.trim(),
               authorization,
               unix.is_some(),
-            )?;
+            ) {
+              Ok(_) => {}
+              // Inside a mount, the file holds what an earlier run
+              // synced, and its writers set it, not the operator:
+              // the mount writes it again after the hooks are
+              // parsed, and the hook is parsed once per process. A
+              // refusal would outlive the fix of the url in Cicada,
+              // so the hook is kept as for a file not there yet.
+              Err(e) if in_a_mount(&path, ctx) => warn!(
+                "[HOOK] {e:#} | the file is inside a mount, which writes it after the hooks are read: the hook fails until it holds a url"
+              ),
+              Err(e) => return Err(e),
+            }
           }
           Ok(_) => warn!(
             "[HOOK] The url file http=file:{} is empty | the hook fails until it holds a url",
@@ -438,7 +451,7 @@ impl HttpAction {
         HeaderValue::from_str(content_type.trim()).map_err(|e| {
           anyhow!(
             "Invalid content_type={} | {e}",
-            crate::options::shown(content_type)
+            crate::spec::shown(content_type)
           )
         })
       })
@@ -494,7 +507,7 @@ impl HttpAction {
       // message, not a failure the first time the hook fires.
       // The path is in an error only when it reads as one value:
       // a different text possibly has the next parameter in it.
-      let path = crate::options::shown(&ca.display().to_string());
+      let path = crate::spec::shown(&ca.display().to_string());
       let pem = std::fs::read(ca)
         .with_context(|| format!("Failed to read ca=\"{path}\""))?;
       let certificates = Certificate::from_pem_bundle(&pem)

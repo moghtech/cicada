@@ -230,7 +230,7 @@ impl ServiceAction {
     if !valid_service_name(name) {
       return Err(anyhow!(
         "Invalid service={} | a service name is letters, digits, '-' and '_', at most 63 characters, starting and ending with a letter or digit; a stack's service is named <stack>_<service>",
-        crate::options::shown(name)
+        crate::spec::shown(name)
       ));
     }
     let host = ContainerHost::of(params, ctx)?;

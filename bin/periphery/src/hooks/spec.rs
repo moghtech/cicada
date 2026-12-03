@@ -31,10 +31,13 @@ use super::{
   exec::ExecAction, http::HttpAction, rollout::RolloutAction,
   service::ServiceAction, signal::KillAction,
 };
-use crate::options::{
-  SEPARATORS, cause, names_for_an_error, parameter_in_a_value,
-  parse_bool_value, parse_duration, parse_kv_pairs, reads_as_a_url,
-  reads_as_key, second_parameter_error, shown, shown_in_a_label,
+use crate::{
+  options::parse_duration,
+  spec::{
+    SEPARATORS, cause, names_for_an_error, parameter_in_a_value,
+    parse_bool_value, parse_kv_pairs, reads_as_a_url, reads_as_key,
+    second_parameter_error, shown, shown_in_a_label,
+  },
 };
 
 /// What parsing a spec needs from the periphery config.
@@ -596,6 +599,17 @@ pub(crate) fn parse_hook_duration(
   parse_duration(value)
 }
 
+/// The end of the error of a text that does not start as a hook
+/// spec: no `|` in it, or a first segment with `=`. In a text of
+/// specs (`CICADA_HOOKS`, the `HOOKS` line of an env file) `;` and
+/// newlines separate the specs, also inside a value. The spec of
+/// such a value ends there, and the rest of the value comes to the
+/// parser as a spec of its own, eg. `charset=utf-8` of
+/// `content_type=text/plain; charset=utf-8`. The parser cannot tell
+/// where a spec came from, so the error says what possibly
+/// happened.
+const CUT_BY_A_SEPARATOR: &str = "in CICADA_HOOKS a ';' or a newline ends a spec, also in a value: if this is the rest of such a value, give that hook in the hooks list of a config file";
+
 impl Hook {
   pub fn parse(
     spec: &str,
@@ -604,13 +618,13 @@ impl Hook {
     let spec = spec.trim();
     let Some((selectors, rest)) = spec.split_once('|') else {
       return Err(anyhow!(
-        "No action in hook spec | expected <mounts>|<action>=<target>|param=value, eg. app|container=app"
+        "No action in hook spec | expected <mounts>|<action>=<target>|param=value, eg. app|container=app | {CUT_BY_A_SEPARATOR}"
       ));
     };
     let selectors = selectors.trim();
     if selectors.contains('=') {
       return Err(anyhow!(
-        "Hook spec starts with a parameter instead of the mounts it applies to | start it with mount names (or * for every mount), then '|'"
+        "Hook spec starts with a parameter instead of the mounts it applies to | start it with mount names (or * for every mount), then '|' | {CUT_BY_A_SEPARATOR}"
       ));
     }
     let selectors =
@@ -1013,6 +1027,45 @@ mod tests {
     );
     // Credentials alone are Basic authentication, and allowed.
     assert!(parse("app|http=https://u:p@x/").is_ok());
+  }
+
+  /// In CICADA_HOOKS a `;` or a newline separates two specs, also
+  /// inside a value. The rest of such a value comes to the parser
+  /// as a spec of its own, whose error says what possibly happened:
+  /// the label of such a text shows nothing of it, and the operator
+  /// reads one refused spec more than the hooks they gave.
+  #[test]
+  fn the_rest_of_a_value_cut_by_a_separator_is_told() {
+    let hooks = "app|http=http://x/|content_type=text/plain; charset=utf-8\n\
+      app|http=http://x/|content_type=text/plain; charset=utf-8|retries=1\n\
+      nginx|exec=sh -c 'nginx -t; nginx -s reload'";
+    let rests = hooks
+      .lines()
+      .flat_map(|line| line.split(';').skip(1))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      rests,
+      [
+        " charset=utf-8",
+        " charset=utf-8|retries=1",
+        " nginx -s reload'"
+      ]
+    );
+    for rest in rests {
+      let error = format!("{:#}", parse(rest).unwrap_err());
+      assert!(
+        error.contains(
+          "in CICADA_HOOKS a ';' or a newline ends a spec, also in a value"
+        ),
+        "{rest}: {error}"
+      );
+      // The label shows nothing of the cut value.
+      assert!(hook_label(rest).starts_with(REDACTED), "{rest}");
+    }
+    // A spec that starts as one, but has no action, is told what it
+    // lacks only.
+    let error = format!("{:#}", parse("app|signal=HUP").unwrap_err());
+    assert!(!error.contains("CICADA_HOOKS"), "{error}");
   }
 
   #[test]
@@ -1996,7 +2049,9 @@ mod tests {
     let spec = format!("app|http=file:{}", file.display());
 
     // Read at parse time: a url the file holds is checked then,
-    // and a bad one refuses the spec, naming only the file.
+    // and a bad one refuses the spec, naming only the file. This
+    // file is outside the mounts, the operator's: one inside a
+    // mount only warns (a_bad_url_in_a_mount_only_warns_at_startup).
     std::fs::write(
       &file,
       "https://hooks.slack.com/services/T0/B0/token-one\n",
@@ -2092,5 +2147,66 @@ mod tests {
       )
       .is_ok()
     );
+  }
+
+  /// At startup, a url file inside a mount holds what an earlier run
+  /// of the mount synced: the mount writes it again after the hooks
+  /// are parsed, and a hook is parsed once per process. A url there
+  /// that the hook cannot call keeps the hook, with a warning, as a
+  /// file not there yet does. Refused, the hook stayed refused (and
+  /// Periphery unhealthy) after the url was fixed in Cicada and
+  /// synced. Outside the mounts the file is the operator's, and a
+  /// bad url in it still refuses the spec.
+  #[test]
+  fn a_bad_url_in_a_mount_only_warns_at_startup() {
+    use crate::tests::util::Logged;
+    let dir = crate::tests::util::temp_root("hook-spec-mounted-url");
+    let file = dir.join("SLACK_WEBHOOK_URL");
+    let mountpoints = [dir.clone()];
+    let mounted = ParseContext {
+      mountpoints: &mountpoints,
+      ..ctx()
+    };
+    for (url, rest) in [
+      // No scheme, as a writer of the secret may store it.
+      ("hooks.slack.com/services/T0/B0/token-one", ""),
+      ("ftp://host/token-two", ""),
+      // Credentials next to bearer=.
+      ("https://u:token-three@host/hook", "|bearer=t"),
+    ] {
+      std::fs::write(&file, url).unwrap();
+      let spec = format!("app|http=file:{}{rest}", file.display());
+      let logged = Logged::start();
+      let parsed = Hook::parse(&spec, &mounted);
+      let warned = logged.lines(tracing::Level::WARN);
+      drop(logged);
+      assert!(parsed.is_ok(), "{spec}: {:#}", parsed.unwrap_err());
+      assert!(
+        warned.iter().any(|line| {
+          line.contains("Invalid url in http=file:")
+            && line.ends_with("the hook fails until it holds a url")
+        }),
+        "{spec}: {warned:#?}"
+      );
+      assert!(
+        warned.iter().all(|line| !line.contains("token-")),
+        "{warned:#?}"
+      );
+      // The same file outside the mounts is refused.
+      let err = format!("{:#}", parse(&spec).unwrap_err());
+      assert!(
+        err.contains("Invalid url in http=file:")
+          && !err.contains("token-"),
+        "{spec}: {err}"
+      );
+    }
+    // A url it can call: no warning about the url.
+    std::fs::write(&file, "https://hooks.example/reload").unwrap();
+    let logged = Logged::start();
+    let spec = format!("app|http=file:{}", file.display());
+    assert!(Hook::parse(&spec, &mounted).is_ok());
+    assert!(logged.lines(tracing::Level::WARN).is_empty());
+    drop(logged);
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -223,7 +223,7 @@ impl ContainerHost {
       if rest.is_empty() {
         return Err(anyhow!(
           "Invalid container host {:?} | no address",
-          crate::options::shown_url(host)
+          crate::spec::shown_url(host)
         ));
       }
       let address = rest.rsplit_once('@').map_or(rest, |(_, a)| a);
@@ -239,7 +239,7 @@ impl ContainerHost {
     }
     Err(anyhow!(
       "Invalid container host {:?} | expected unix:///path/to/engine.sock, tcp://host:2375 or http://host:2375",
-      crate::options::shown_url(host)
+      crate::spec::shown_url(host)
     ))
   }
 
@@ -296,13 +296,13 @@ fn http_base(url: &str, host: &str) -> anyhow::Result<String> {
   let mut url = reqwest::Url::parse(url).map_err(|e| {
     anyhow!(
       "Invalid container host {:?} | {e}",
-      crate::options::shown_url(host)
+      crate::spec::shown_url(host)
     )
   })?;
   if !url.username().is_empty() || url.password().is_some() {
     warn!(
       "Ignoring the credentials in container host {:?} | the engine's API takes none, and they would be logged",
-      crate::options::shown_url(host)
+      crate::spec::shown_url(host)
     );
   }
   let _ = url.set_username("");
@@ -382,8 +382,8 @@ fn stop_timeout(key: &str, value: &str) -> anyhow::Result<u64> {
     .map_err(|e| {
       anyhow!(
         "Invalid hook spec parameter {key}={} | {}",
-        crate::options::shown(value),
-        crate::options::cause(
+        crate::spec::shown(value),
+        crate::spec::cause(
           value,
           &e,
           "expected a time like 30s or 5m"
@@ -421,7 +421,7 @@ impl ContainerAction {
         if !valid_container_name(target) {
           return Err(anyhow!(
             "Invalid container={} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>",
-            crate::options::shown(target)
+            crate::spec::shown(target)
           ));
         }
         ContainerTarget::Name(target.to_string())

@@ -40,7 +40,7 @@ impl RolloutAction {
         WorkloadKind::parse(kind).ok_or_else(|| {
           anyhow!(
             "Invalid rollout={} | expected deployment/<name>, statefulset/<name> or daemonset/<name>",
-            crate::options::shown(target)
+            crate::spec::shown(target)
           )
         })?,
         name.trim(),
@@ -50,7 +50,7 @@ impl RolloutAction {
     if !valid_name(name) {
       return Err(anyhow!(
         "Invalid rollout={} | the name must be a lowercase DNS subdomain name (alphanumerics, '-' and '.')",
-        crate::options::shown(target)
+        crate::spec::shown(target)
       ));
     }
     let namespace = params
@@ -62,7 +62,7 @@ impl RolloutAction {
         } else {
           Err(anyhow!(
             "Invalid namespace={} | a namespace is a lowercase DNS label (alphanumerics and '-', at most 63 characters)",
-            crate::options::shown(namespace)
+            crate::spec::shown(namespace)
           ))
         }
       })

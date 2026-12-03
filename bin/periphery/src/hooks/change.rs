@@ -36,6 +36,11 @@ pub struct SyncChanges {
   /// rewriting it) sees periphery's own bytes, not what the target
   /// held before: its before state was recorded by the write.
   written_paths: HashSet<PathBuf>,
+  /// The target-relative paths that entries were renamed to since
+  /// the changes were last reported ([SyncChanges::moved_to]). What
+  /// is at such a path, or below such a directory, was somewhere
+  /// else before, and no write records it.
+  moved_paths: HashSet<PathBuf>,
   /// `true` if a sync made the target itself: a Kubernetes object
   /// that was not there ([SyncChanges::made_target]).
   made: bool,
@@ -118,9 +123,23 @@ impl SyncChanges {
     self.made = false;
   }
 
-  /// `count` entries renamed.
+  /// An entry renamed to `path` (relative to the target).
+  pub fn moved_to(&mut self, path: &Path) {
+    self.moved += 1;
+    self.moved_paths.insert(path.to_path_buf());
+  }
+
+  /// `count` entries renamed, for a test that needs no path.
+  #[cfg(test)]
   pub fn moved(&mut self, count: usize) {
     self.moved += count;
+  }
+
+  /// Whether a rename put the entry at `path` (relative to the
+  /// target) in its place, itself or a directory that contains it,
+  /// since the changes were last reported.
+  pub fn moved_onto(&self, path: &Path) -> bool {
+    self.moved_paths.iter().any(|moved| path.starts_with(moved))
   }
 
   /// Adds what `other` recorded after these.
@@ -132,6 +151,7 @@ impl SyncChanges {
     self.held_contents |= other.held_contents;
     self.made |= other.made;
     self.written_paths.extend(other.written_paths);
+    self.moved_paths.extend(other.moved_paths);
   }
 
   /// How many entries changed on disk.

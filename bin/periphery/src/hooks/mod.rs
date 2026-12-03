@@ -58,7 +58,7 @@ pub(crate) use container::ContainerHost;
 #[cfg(test)]
 pub(crate) use http::testing;
 pub(crate) use rollout::RolloutAction;
-pub(crate) use schedule::{MAX_DEBOUNCE, MAX_WAIT_FACTOR};
+pub(crate) use schedule::{MAX_DEBOUNCE, MAX_WAIT_FACTOR, backoff};
 pub(crate) use service::{
   DEFAULT_TIMEOUT as SERVICE_TIMEOUT, ServiceAction,
 };
@@ -289,10 +289,10 @@ impl RunOutput {
   }
 }
 
-/// How the dispatcher ships a finished run's report:
-/// [report_to_core], a no-op with `disable_hook_reports`, or a
-/// recorder in tests.
-type ReportFn = Arc<dyn Fn(ReportHookRun) + Send + Sync>;
+/// How a finished run's report is shipped: [report_to_core], a
+/// no-op with `disable_hook_reports` (see [reporter]), or a recorder
+/// in tests.
+pub(crate) type ReportFn = Arc<dyn Fn(ReportHookRun) + Send + Sync>;
 
 /// Ships one finished run to Core (`ReportHookRun`), for the device
 /// page's hook log: fire and forget on a blocking task (the request
@@ -308,14 +308,110 @@ fn report_to_core(report: ReportHookRun) {
   });
 }
 
-/// Sends the report of a run that no hook of the configuration made.
-/// The run is a restart that followed a change of a declared mount
-/// (refer to [crate::declared::restart]). The report goes to Core as
-/// the report of a hook run, unless `disable_hook_reports` is set.
-/// The caller is in the context of the runtime.
-pub(crate) fn report(report: ReportHookRun) {
-  if !crate::config::periphery_config().disable_hook_reports {
-    report_to_core(report);
+/// The reporter of the configuration: [report_to_core], or a no-op
+/// with `disable_hook_reports`. The change hooks and the restarts
+/// that declared mounts ask for (refer to [crate::declared::restart])
+/// both report their runs through it, so the opt-out is read in one
+/// place for both. The reporter is called in the context of the
+/// runtime.
+pub(crate) fn reporter() -> ReportFn {
+  if crate::config::periphery_config().disable_hook_reports {
+    Arc::new(|_| {})
+  } else {
+    Arc::new(report_to_core)
+  }
+}
+
+/// One attempt of an action that a change caused: a run of a hook
+/// ([run_once]), or a restart that a declared mount asks for
+/// ([crate::declared::restart]). The two run an attempt, tell its
+/// failure and report it the same way.
+pub(crate) struct Attempt {
+  /// Which attempt at the change this is, counting from 1.
+  number: u32,
+  /// The most attempts the change gets: its retries and the first.
+  of: u32,
+  /// What the action records as it works, for the report.
+  pub output: RunOutput,
+  started: Instant,
+}
+
+impl Attempt {
+  /// The attempt `number` of at most `of`, starting now.
+  pub(crate) fn start(number: u32, of: u32) -> Attempt {
+    Attempt {
+      number,
+      of,
+      output: RunOutput::new(),
+      started: Instant::now(),
+    }
+  }
+
+  /// How long the attempt has run.
+  pub(crate) fn elapsed(&self) -> Duration {
+    self.started.elapsed()
+  }
+
+  /// Waits for `action`, the action of the attempt, which records to
+  /// [Attempt::output]: at most `bound` when one is given, with a
+  /// panic contained. A panic must not end the run with no report:
+  /// the slot of a hook would stay running, and a declared restart
+  /// would stop with no line about it. The result is the failure as
+  /// the log and the report tell it, `None` when the action worked.
+  pub(crate) async fn finish(
+    &self,
+    action: impl Future<Output = anyhow::Result<()>>,
+    bound: Option<Duration>,
+  ) -> Option<String> {
+    let run = std::panic::AssertUnwindSafe(action).catch_unwind();
+    let result = match bound {
+      Some(bound) => {
+        tokio::time::timeout(bound, run).await.map_err(|_| bound)
+      }
+      None => Ok(run.await),
+    };
+    match result {
+      Ok(Ok(Ok(()))) => None,
+      Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+      Ok(Err(_)) => Some("the action panicked".to_string()),
+      Err(bound) => Some(format!("timed out after {bound:?}")),
+    }
+  }
+
+  /// The report of the attempt to Core, for the Hook Runs section of
+  /// the device page: `hook` and `action` as the log lines show them,
+  /// the change, and `failed` as [Attempt::finish] gave it.
+  /// Everything in it is as redacted as the log lines with the same
+  /// text.
+  pub(crate) fn report(
+    &self,
+    hook: String,
+    action: String,
+    change: &HookChange,
+    failed: Option<String>,
+  ) -> ReportHookRun {
+    ReportHookRun {
+      hook,
+      action,
+      trigger: change.trigger.wire(),
+      mounts: change
+        .mounts
+        .iter()
+        .map(|mount| mount.name.clone())
+        .collect(),
+      mountpoints: change
+        .mounts
+        .iter()
+        .map(|mount| mount.mountpoint.to_string_lossy().into_owned())
+        .collect(),
+      environments: change.environment_list(),
+      attempt: self.number,
+      max_attempts: self.of,
+      duration_ms: self.elapsed().as_millis().min(u64::MAX as u128)
+        as u64,
+      error: failed,
+      output: self.output.text(),
+    }
   }
 }
 
@@ -443,12 +539,7 @@ pub fn init(
   let event_mounts = event_mounts(filesystems.iter().copied());
   // Each finished run is reported to Core for the device page's
   // hook log, unless the config opts out.
-  let report: ReportFn =
-    if crate::config::periphery_config().disable_hook_reports {
-      Arc::new(|_| {})
-    } else {
-      Arc::new(report_to_core)
-    };
+  let report = reporter();
   let dispatcher = DISPATCHER.get_or_init(|| {
     Arc::new(Dispatcher::new(
       hooks,
@@ -862,10 +953,10 @@ impl Dispatcher {
 }
 
 /// One attempt of a hook: the action under its timeout bound, with
-/// a panic contained, spanned and logged, and the finished run
-/// shipped to Core through `report`. Returns what the loop needs to
-/// book the completion: the hook, the launch generation, and the
-/// failure if any.
+/// a panic contained ([Attempt::finish]), spanned and logged, and
+/// the finished run shipped to Core through `report`. Returns what
+/// the loop needs to book the completion: the hook, the launch
+/// generation, and the failure if any.
 ///
 /// An attempt that works is logged twice: as it starts, and done,
 /// with its duration. No action adds a line of its own saying the
@@ -891,29 +982,21 @@ async fn run_once(
       "[HOOK] Running '{}' for {} (attempt {})",
       hook.label, launch.change, launch.attempt
     );
-    let output = RunOutput::new();
-    let started = Instant::now();
-    let run = std::panic::AssertUnwindSafe(
-      hook.action.run(&launch.change, &output),
-    )
-    .catch_unwind();
-    let result = match hook.action.timeout_bound() {
-      Some(bound) => {
-        tokio::time::timeout(bound, run).await.map_err(|_| bound)
-      }
-      None => Ok(run.await),
-    };
-    let failed = match result {
-      Ok(Ok(Ok(()))) => None,
-      Ok(Ok(Err(e))) => Some(format!("{e:#}")),
-      Ok(Err(_)) => Some("the action panicked".to_string()),
-      Err(bound) => Some(format!("timed out after {bound:?}")),
-    };
+    let attempt = Attempt::start(
+      launch.attempt,
+      hook.retries.unwrap_or(DEFAULT_RETRIES).saturating_add(1),
+    );
+    let failed = attempt
+      .finish(
+        hook.action.run(&launch.change, &attempt.output),
+        hook.action.timeout_bound(),
+      )
+      .await;
     match &failed {
       None => info!(
         "[HOOK] '{}' done in {:.1?}",
         hook.label,
-        started.elapsed()
+        attempt.elapsed()
       ),
       Some(e) => {
         // The description last, see the MountSync span.
@@ -926,33 +1009,12 @@ async fn run_once(
     // carrying the same text: the label (the sanitized spec), the
     // description, the output the action recorded, and failures
     // built from them.
-    report(ReportHookRun {
-      hook: hook.label.clone(),
-      action: hook.action.describe(),
-      trigger: launch.change.trigger.wire(),
-      mounts: launch
-        .change
-        .mounts
-        .iter()
-        .map(|mount| mount.name.clone())
-        .collect(),
-      mountpoints: launch
-        .change
-        .mounts
-        .iter()
-        .map(|mount| mount.mountpoint.to_string_lossy().into_owned())
-        .collect(),
-      environments: launch.change.environment_list(),
-      attempt: launch.attempt,
-      max_attempts: hook
-        .retries
-        .unwrap_or(DEFAULT_RETRIES)
-        .saturating_add(1),
-      duration_ms: started.elapsed().as_millis().min(u64::MAX as u128)
-        as u64,
-      error: failed.clone(),
-      output: output.text(),
-    });
+    report(attempt.report(
+      hook.label.clone(),
+      hook.action.describe(),
+      &launch.change,
+      failed.clone(),
+    ));
     (launch.hook, launch.generation, failed)
   }
   .instrument(span)

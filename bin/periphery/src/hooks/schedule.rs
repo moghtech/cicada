@@ -297,8 +297,11 @@ impl Scheduler {
   }
 }
 
-/// The delay before retrying after the `attempt`th failed run.
-fn backoff(attempt: u32) -> Duration {
+/// The delay before retrying after the `attempt`th failed run. The
+/// restarts that declared mounts ask for wait the same (see
+/// [crate::declared::restart]): their `retries=` is documented as
+/// the one of the change hooks.
+pub(crate) fn backoff(attempt: u32) -> Duration {
   FIRST_BACKOFF
     .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
     .min(MAX_BACKOFF)
