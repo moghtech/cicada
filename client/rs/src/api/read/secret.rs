@@ -511,13 +511,17 @@ pub fn get_environments_fingerprint() {}
 /// An opaque fingerprint over everything the environments' secret
 /// material depends on: the resolved environment ids and their
 /// ancestors (in order), every active local secret, the secret
-/// mapping chains, and the mappings' remote store state (metadata
-/// only — no secret value is read, and the read is not audited as
-/// a content read). Any change that can alter what
+/// mapping chains, and the mappings' remote store state (no secret
+/// value is returned, and the read is not audited as a content
+/// read). Any change that can alter what
 /// GetEnvironmentEnvFile or interpolation would serve moves the
 /// fingerprint, so pollers (periphery mounts) skip content reads
 /// while it holds still. With `keys`, the fingerprint is only for
 /// an export with the same `keys`.
+/// The remote state is read from metadata only. The exception is a
+/// request with `keys` for a Map mode mapping, whose metadata cannot
+/// tell which name changed: Core then reads the mapped secret once
+/// for each change of it.
 /// Remote state is cached per mapping for the provider's
 /// `cache_ttl_secs`, the same freshness content reads have.
 /// Response: [GetEnvironmentsFingerprintResponse].
@@ -534,12 +538,13 @@ pub struct GetEnvironmentsFingerprint {
   /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
-  /// The names of the local secrets that are a part of the
-  /// fingerprint. The fingerprint is then for an export with the
-  /// same `keys`: a change of a different local secret does not
-  /// move it. The secret mappings and their remote state are a part
-  /// of each fingerprint. If the list is empty, each local secret
-  /// is a part of the fingerprint. Default: empty.
+  /// The names of the secrets that are a part of the fingerprint.
+  /// The fingerprint is then for an export with the same `keys`: a
+  /// change of a different secret does not move it, also when a
+  /// secret mapping gives that secret. A change of the mapping
+  /// itself or of its provider moves each fingerprint. If the list
+  /// is empty, each secret is a part of the fingerprint. Default:
+  /// empty.
   /// At most 1024 names, of at most 1024 bytes each: more is a 400.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub keys: Vec<String>,

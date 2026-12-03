@@ -9,6 +9,7 @@
 use cicada_client::{
   api::write::{UpdateProvider, UpdateSecretMapping},
   entities::{
+    environment::EnvironmentRecord,
     provider::{ProviderKind, ProviderRecord},
     secret_mapping::{SecretMappingMode, SecretMappingRecord},
   },
@@ -250,6 +251,156 @@ pub(super) async fn provider_cache_suite() {
   }
   sp::delete_provider(provider.id.0.clone()).await.unwrap();
   sp::delete_provider(provider.id.0.clone()).await.unwrap();
+}
+
+/// The fingerprint with `keys` moves for the mapped names in `keys`
+/// alone, as it does for the local secrets:
+/// - Path mode: from the metadata, no value is read;
+/// - Map mode: the stored secret holds every name, so a change reads
+///   it once, however many mounts ask. A mapped name that comes or
+///   goes moves the fingerprint too;
+/// - a map that cannot be read falls back to its whole state, so the
+///   change is never missed.
+///
+/// Without `keys` each change moves the fingerprint, and no value is
+/// read for it.
+pub(super) async fn keyed_fingerprint_suite() {
+  let vault = MockVault::start().await;
+  let token_path = std::env::temp_dir()
+    .join(format!("cicada-keyfp-{}", new_id()))
+    .to_string_lossy()
+    .to_string();
+  std::fs::write(&token_path, "keyfp-token").unwrap();
+  let provider = sp::create_provider(sp::CreateProviderQuery {
+    id: new_id(),
+    name: String::from("keyfp-vault"),
+    kind: ProviderKind::Vault,
+    endpoint: vault.endpoint(),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    token_path: Some(token_path),
+    certificate_path: None,
+    certificate_key_path: None,
+    jwt_path: None,
+    encryption_key: None,
+    credential: None,
+    // Every fingerprint reads the remote state afresh.
+    cache_ttl_secs: 0,
+    poll_interval_secs: 300,
+  })
+  .await
+  .unwrap();
+  let mapped = async |name: &str, mode, path: &str| {
+    let env = environment(name).await;
+    sm::create_secret_mapping(sm::CreateSecretMappingQuery {
+      id: new_id(),
+      name: String::from(name),
+      environment: id_uuid(&env).unwrap(),
+      provider: id_uuid(&provider.id).unwrap(),
+      position: 0,
+      mode,
+      path: String::from(path),
+      field: None,
+    })
+    .await
+    .unwrap();
+    crate::db::query::environment::get_environment(&env.0)
+      .await
+      .unwrap()
+  };
+  let fingerprint = async |env: &EnvironmentRecord, keys: &[&str]| {
+    let keys =
+      keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+    let (state, _) = crate::api::read::secret::environments_state(
+      std::slice::from_ref(env),
+      &keys,
+    )
+    .await
+    .unwrap();
+    assert!(!state.volatile);
+    state.fingerprint
+  };
+
+  // ==== Path mode ====
+
+  vault.put("kv/keyfp/DB", json!({ "value": "db1" }));
+  vault.put("kv/keyfp/API", json!({ "value": "api1" }));
+  let path =
+    mapped("keyfp-path", SecretMappingMode::Path, "kv/keyfp").await;
+  let (db, each) = (
+    fingerprint(&path, &["DB"]).await,
+    fingerprint(&path, &[]).await,
+  );
+  vault.put("kv/keyfp/API", json!({ "value": "api2" }));
+  vault.put("kv/keyfp/NEW", json!({ "value": "new" }));
+  assert_eq!(fingerprint(&path, &["DB"]).await, db);
+  assert_ne!(fingerprint(&path, &[]).await, each);
+  vault.put("kv/keyfp/DB", json!({ "value": "db2" }));
+  assert_ne!(fingerprint(&path, &["DB"]).await, db);
+  assert!(vault.reads().is_empty(), "metadata only");
+
+  // ==== Map mode ====
+
+  let location = "kv/keyfp-map";
+  vault.put(location, json!({ "DB": "db1", "API": "api1" }));
+  let map =
+    mapped("keyfp-map", SecretMappingMode::Map, location).await;
+  let each = fingerprint(&map, &[]).await;
+  assert!(vault.reads().is_empty(), "no keys: metadata only");
+  let db = fingerprint(&map, &["DB"]).await;
+  let late = fingerprint(&map, &["DB", "LATE"]).await;
+  assert_eq!(vault.reads().len(), 1, "one read for both key lists");
+
+  // Another name changes: one read, whatever number of mounts ask,
+  // and their fingerprint holds still.
+  vault.put(location, json!({ "DB": "db1", "API": "api2" }));
+  let asked = futures_util::future::join_all(
+    (0..8).map(|_| fingerprint(&map, &["DB"])),
+  )
+  .await;
+  assert!(asked.iter().all(|print| *print == db));
+  assert_eq!(vault.reads().len(), 2);
+  assert_ne!(fingerprint(&map, &[]).await, each);
+
+  // The named one changes.
+  vault.put(location, json!({ "DB": "db2", "API": "api2" }));
+  let moved = fingerprint(&map, &["DB"]).await;
+  assert_ne!(moved, db);
+  // A named name comes, and goes.
+  let absent = fingerprint(&map, &["DB", "LATE"]).await;
+  assert_ne!(absent, late);
+  vault
+    .put(location, json!({ "DB": "db2", "API": "api2", "LATE": "" }));
+  assert_ne!(fingerprint(&map, &["DB", "LATE"]).await, absent);
+  assert_eq!(fingerprint(&map, &["DB"]).await, moved);
+  vault.put(location, json!({ "DB": "db2" }));
+  assert_eq!(fingerprint(&map, &["DB", "LATE"]).await, absent);
+
+  // The map cannot be read after a change (the mock answers 404
+  // once): the fingerprint moves, as it does without keys.
+  vault.put(location, json!({ "DB": "db3" }));
+  vault.race(location, json!({ "DB": "db3" }));
+  let fallback = fingerprint(&map, &["DB"]).await;
+  assert_ne!(fallback, moved);
+  // Readable again: by name again.
+  let named = fingerprint(&map, &["DB"]).await;
+  assert_ne!(named, fallback);
+  vault.put(location, json!({ "DB": "db3", "API": "api3" }));
+  assert_eq!(fingerprint(&map, &["DB"]).await, named);
+
+  for _ in 0..2 {
+    sp::delete_provider(provider.id.0.clone()).await.unwrap();
+  }
+  purge_env(&path.id).await;
+  purge_env(&map.id).await;
 }
 
 /// An update changing nothing (the fields to change set on top).

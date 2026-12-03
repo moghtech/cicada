@@ -724,13 +724,15 @@ pub(crate) async fn environments_fingerprint(
 /// compatible API reports an environment through both, its
 /// version derived from the fingerprint and timed by the change.
 ///
-/// With `keys`, only the local secrets with these names are a part
-/// of the fingerprint and of the latest change. The fingerprint is
-/// then for an export with the same `keys`, and `keys` that select
-/// every local secret give the fingerprint without `keys`. The
-/// mappings and their remote state are a part of each fingerprint:
-/// a mapping can give each name. If `keys` is empty, each local
-/// secret is a part.
+/// With `keys`, only the secrets with these names are a part of the
+/// fingerprint: the local ones (the latest change leaves the others
+/// out too), and of each mapping the remote state of these names, as
+/// far as its store can tell them apart
+/// ([selected_remote_state](crate::secret_providers::selected_remote_state)).
+/// The fingerprint is then for an export with the same `keys`. The
+/// records of the mappings and of their providers are a part of each
+/// fingerprint: a changed one can give each name. If `keys` is
+/// empty, each secret is a part.
 pub(crate) async fn environments_state(
   environments: &[EnvironmentRecord],
   keys: &[String],
@@ -786,8 +788,8 @@ pub(crate) async fn environments_state(
           provider.updated_at
         )
         .ok();
-        match crate::secret_providers::mapping_remote_state(
-          mapping, provider,
+        match crate::secret_providers::selected_remote_state(
+          mapping, provider, keys,
         )
         .await
         {

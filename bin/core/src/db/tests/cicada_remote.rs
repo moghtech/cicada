@@ -338,9 +338,17 @@ async fn fingerprint(
   client: &Client,
   environment: &str,
 ) -> cicada_client::api::read::GetEnvironmentsFingerprintResponse {
+  keyed_fingerprint(client, environment, &[]).await
+}
+
+async fn keyed_fingerprint(
+  client: &Client,
+  environment: &str,
+  keys: &[&str],
+) -> cicada_client::api::read::GetEnvironmentsFingerprintResponse {
   GetEnvironmentsFingerprint {
     environments: vec![String::from(environment)],
-    keys: Vec::new(),
+    keys: keys.iter().map(|key| key.to_string()).collect(),
   }
   .resolve(&read_args(client.clone()))
   .await
@@ -1407,7 +1415,25 @@ async fn remote_secrets(
     fingerprint(admin_client, "crs-local").await.fingerprint,
     before.fingerprint
   );
+  // With keys, a change of another remote secret is not one.
+  let shared =
+    keyed_fingerprint(admin_client, "crs-local", &["SHARED"]).await;
+  let db =
+    keyed_fingerprint(admin_client, "crs-local", &["DB"]).await;
+  assert!(!shared.volatile && !db.volatile);
   set_secrets(admin, &remote_prod, "DB=pw2\n").await;
+  assert_eq!(
+    keyed_fingerprint(admin_client, "crs-local", &["SHARED"])
+      .await
+      .fingerprint,
+    shared.fingerprint
+  );
+  assert_ne!(
+    keyed_fingerprint(admin_client, "crs-local", &["DB"])
+      .await
+      .fingerprint,
+    db.fingerprint
+  );
   let after = fingerprint(admin_client, "crs-local").await;
   let after_signed =
     fingerprint(admin_client, "crs-local-signed").await;

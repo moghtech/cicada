@@ -858,6 +858,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, secret_mapping_update_suite());
   suite!(suites, mapped_secret_list_suite());
   suite!(suites, provider_cache_suite());
+  suite!(suites, keyed_fingerprint_suite());
   suite!(suites, schema_checks_suite());
   // After the schema checks, whose plans read the statistics
   // of the tables these suites add rows to.

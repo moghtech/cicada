@@ -319,7 +319,7 @@ pub(crate) trait Fetch {
   ) -> anyhow::Result<Vec<EnvVar>>;
   /// `(fingerprint, volatile)`, see
   /// [GetEnvironmentsFingerprint]. With `keys`, a change of a
-  /// different local secret does not move the fingerprint.
+  /// different secret does not move the fingerprint.
   fn fingerprint(
     &self,
     environments: &[String],

@@ -22,8 +22,7 @@
 //! For such a mount, Periphery reads the entries of these secrets
 //! from Core, in each layout, and writes the env file itself
 //! ([env_file_of]). The fingerprint of the mount is for these
-//! local secrets and for the secret mappings of the environments. A
-//! change of a different local secret gives no read.
+//! secrets: a change of a different secret gives no read.
 //!
 //! Core does the merging either way: the environments apply in
 //! order, later ones winning on secret name collisions, and

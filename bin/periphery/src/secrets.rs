@@ -18,11 +18,10 @@ use crate::options::Transport;
 /// (some mapping's remote state is not fingerprintable), so
 /// callers must fall back to reading contents every sync.
 ///
-/// With `keys`, the fingerprint is for the local secrets with these
-/// names only: a change of a different local secret does not move
-/// it. Each change of a secret mapping of the environments moves
-/// it. A Core that does not know `keys` gives the fingerprint of
-/// each secret.
+/// With `keys`, the fingerprint is for the secrets with these names
+/// only: a change of a different secret does not move it, whether
+/// the secret is local or comes from a secret mapping. A Core that
+/// does not know `keys` gives the fingerprint of each secret.
 #[instrument(
   "EnvironmentsFingerprint",
   skip_all,

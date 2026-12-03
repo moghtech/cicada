@@ -15,8 +15,11 @@ use cicada_client::entities::{
   secret_mapping::{SecretMappingMode, SecretMappingRecord},
 };
 use dashmap::DashMap;
+use hkdf::hmac::{Hmac, KeyInit as _, Mac as _};
 use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
+use sha2::Sha256;
+use tokio::sync::Mutex;
 
 use crate::clients::{
   ProviderCredential, barbican::Barbican, cicada, vault,
@@ -209,8 +212,12 @@ pub struct ProviderCache {
   /// Remote state descriptions (change detection), see
   /// [mapping_remote_state].
   remote_states: DashMap<String, (Vec<(String, String)>, Fresh)>,
+  /// What each name of a Map mode mapping held at its last remote
+  /// state, see [name_digests].
+  digests: DashMap<String, Arc<Mutex<Option<NameDigests>>>>,
   /// Cicada mapping failures (by mapping id, then which call:
-  /// "map" / "state"), see [MAX_FAILURE_TTL].
+  /// "map" / "state"), and the failed map reads of [name_digests]
+  /// ("digests") for every kind, see [MAX_FAILURE_TTL].
   failures: DashMap<(String, &'static str), (String, Fresh)>,
 }
 
@@ -226,6 +233,7 @@ impl ProviderCache {
     self.values.remove(mapping_id);
     self.listings.remove(mapping_id);
     self.remote_states.remove(mapping_id);
+    self.digests.remove(mapping_id);
     self.failures.retain(|(id, _), _| id != mapping_id);
   }
 
@@ -241,7 +249,8 @@ impl ProviderCache {
   /// The remote states stay: metadata only (no value is ever read
   /// for them), they are the baseline the next state read compares
   /// with, and a dropped one would read as a remote change, dropping
-  /// content still fresh.
+  /// content still fresh. The digests of the names stay for the same
+  /// reason: no value comes back out of them.
   pub fn evict_expired(&self) {
     self.maps.retain(|_, (_, fetched)| fetched.fresh());
     self.values.retain(|_, values| {
@@ -280,7 +289,7 @@ impl ProviderCache {
     fetched.serves(stamp).then(|| names.clone())
   }
 
-  /// A cached Cicada failure of the call, fetched under the records
+  /// A cached failure of the call, fetched under the records
   /// of `stamp` and still fresh.
   fn failure(
     &self,
@@ -295,7 +304,7 @@ impl ProviderCache {
       .then(|| anyhow!("{message} (cached failure)").into())
   }
 
-  /// Cache a Cicada call's failure for the mapping's TTL (at most
+  /// Cache a call's failure for the mapping's TTL (at most
   /// [MAX_FAILURE_TTL]), unless it is a hop limit refusal or seen
   /// while serving a forwarded request (both depend on the request,
   /// not the remote).
@@ -651,6 +660,162 @@ pub async fn mapping_remote_state(
   Ok(state)
 }
 
+/// [mapping_remote_state] for a reader of the names in `keys` alone:
+/// a change of another name does not move it, as far as the store
+/// can tell the names apart. Without `keys` it is the whole state.
+///
+/// - Path mode keeps each name as its own stored secret, so the
+///   state holds one entry per name: the others are left out.
+/// - Map mode keeps every name in one stored secret, whose metadata
+///   cannot tell which name changed: the map is read once when that
+///   metadata moves ([name_digests]). When this read fails the whole
+///   state stands in, so no change is missed.
+pub async fn selected_remote_state(
+  mapping: &SecretMappingRecord,
+  provider: &ProviderRecord,
+  keys: &[String],
+) -> mogh_error::Result<Vec<(String, String)>> {
+  // Always the whole state first: it is what notices a remote
+  // change, and drops the content cached before it.
+  let mut state = mapping_remote_state(mapping, provider).await?;
+  // An empty state is a store that holds nothing for the mapping:
+  // there is no map to read either.
+  if keys.is_empty() || state.is_empty() {
+    return Ok(state);
+  }
+  match mapping.mode {
+    SecretMappingMode::Path => {
+      state.retain(|(stored, _)| {
+        path_state_name(provider.kind, &mapping.path, stored)
+          .is_some_and(|name| keys.iter().any(|key| key == name))
+      });
+      Ok(state)
+    }
+    SecretMappingMode::Map => {
+      let digests = match name_digests(mapping, provider, &state)
+        .await
+      {
+        Ok(digests) => digests,
+        Err(e) => {
+          debug!(
+            "Secret mapping '{}' could not be read by name, its whole remote state is fingerprinted | {:#}",
+            mapping.name, e.error
+          );
+          return Ok(state);
+        }
+      };
+      let mut selected = keys
+        .iter()
+        .filter_map(|key| {
+          digests.get(key).map(|digest| (key.clone(), digest.clone()))
+        })
+        .collect::<Vec<_>>();
+      selected.sort();
+      selected.dedup();
+      Ok(selected)
+    }
+  }
+}
+
+/// The name a Path mode mapping serves the stored secret as, from
+/// its entry in the remote state: Vault reports the names under the
+/// path of the mapping, Barbican the stored names, which start with
+/// the path.
+fn path_state_name<'a>(
+  kind: ProviderKind,
+  path: &str,
+  stored: &'a str,
+) -> Option<&'a str> {
+  match kind {
+    ProviderKind::Barbican => stored.strip_prefix(path),
+    _ => Some(stored),
+  }
+}
+
+/// The digests of a Map mode mapping's values by name, and the
+/// remote state and records they were read at.
+struct NameDigests {
+  stamp: Stamp,
+  state: Vec<(String, String)>,
+  digests: Arc<HashMap<String, String>>,
+}
+
+/// A digest of each value of a Map mode mapping by name, read again
+/// only when the remote state is not `state` any more: what a
+/// change costs the store is one read of the map, which the mounts
+/// made before when they read their secrets again.
+///
+/// The digests are keyed (HMAC-SHA256) with a random key of this
+/// process: a fingerprint made of them tells nothing about a value.
+/// After a restart of Core every fingerprint made of them has
+/// moved, and the mounts compare their secrets once.
+async fn name_digests(
+  mapping: &SecretMappingRecord,
+  provider: &ProviderRecord,
+  state: &[(String, String)],
+) -> mogh_error::Result<Arc<HashMap<String, String>>> {
+  static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+  let cache = provider_cache();
+  let stamp = Stamp::of(mapping, provider);
+  let slot = cache
+    .digests
+    .entry(mapping.id.0.clone())
+    .or_default()
+    .clone();
+  // Held across the read: the mounts poll at about the same time
+  // after a change, and one read answers all of them.
+  let mut slot = slot.lock().await;
+  if let Some(known) = slot.as_ref()
+    && known.stamp == stamp
+    && known.state == state
+  {
+    return Ok(known.digests.clone());
+  }
+  if let Some(failure) =
+    cache.failure(&mapping.id.0, "digests", stamp)
+  {
+    return Err(failure);
+  }
+  let ttl = Duration::from_secs(provider.cache_ttl_secs);
+  // A map cached by a fetch that began before the remote change and
+  // ended after it would hide the change for as long as the state
+  // stays: the map is read now. The mounts whose names did change
+  // are then served this one.
+  cache.maps.remove(&mapping.id.0);
+  let map = match cached_map(mapping, provider, ttl).await {
+    Ok(map) => map,
+    Err(e) => {
+      cache.remember_failure(
+        &mapping.id.0,
+        "digests",
+        Fresh::now(ttl, stamp),
+        &e,
+      );
+      return Err(e);
+    }
+  };
+  let key = KEY.get_or_init(rand::random);
+  let digests = map
+    .iter()
+    .map(|(name, value)| {
+      let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .expect("HMAC takes a key of any length");
+      mac.update(value.as_bytes());
+      let digest =
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
+      (name.clone(), digest)
+    })
+    .collect::<HashMap<_, _>>();
+  let digests = Arc::new(digests);
+  *slot = Some(NameDigests {
+    stamp,
+    state: state.to_vec(),
+    digests: digests.clone(),
+  });
+  Ok(digests)
+}
+
 /// [mapping_remote_state] fetched from the remote store.
 async fn remote_state(
   mapping: &SecretMappingRecord,
@@ -915,6 +1080,21 @@ mod tests {
   use super::*;
 
   const HOUR: Duration = Duration::from_secs(3600);
+
+  #[test]
+  fn path_states_are_matched_by_the_served_name() {
+    let barbican = |stored| {
+      path_state_name(ProviderKind::Barbican, "app/", stored)
+    };
+    assert_eq!(barbican("app/DB"), Some("DB"));
+    assert_eq!(barbican("DB"), None);
+    // Vault's are relative to the path already, also when a name
+    // starts like it.
+    let vault =
+      |stored| path_state_name(ProviderKind::Vault, "app/", stored);
+    assert_eq!(vault("DB"), Some("DB"));
+    assert_eq!(vault("app/DB"), Some("app/DB"));
+  }
 
   /// The stamp of records last updated `seconds` after the epoch.
   fn stamp(seconds: i64) -> Stamp {
