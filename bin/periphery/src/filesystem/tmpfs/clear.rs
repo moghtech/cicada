@@ -5,7 +5,7 @@ use crate::{
   filesystem::{
     owned,
     safe::{Dir, Kind, truncate_file},
-    target::{Target, missing, on_tmpfs, truncate_files},
+    target::{Target, clears, missing, truncate_files},
   },
 };
 
@@ -43,18 +43,18 @@ pub(crate) fn left_by_a_previous_start(mountpoint: &Path) -> bool {
   left_below(mountpoint, &periphery_config().default_mount_root)
 }
 
-/// [left_by_a_previous_start], with the mount root `root`.
+/// [left_by_a_previous_start], with the mount root `root`. The kind
+/// of the target is each kind: the mount knows it only after a fetch.
 fn left_below(mountpoint: &Path, root: &Path) -> bool {
   Target::resolve(mountpoint, root).is_ok_and(|target| {
-    target.kind().is_ok_and(|kind| kind.is_some()) && ours(&target)
+    owned::left_by_a_previous_start(&target, None, ours)
   })
 }
 
 /// Gets the cause for which a clear does not change the target at
-/// `mountpoint`. The target is not in the mount root, it is not the
-/// target of its mount ([ours]), and it has contents. The result is
-/// `None` for a target that a clear can change, and for a target
-/// with no contents.
+/// `mountpoint` ([owned::kept]): it is not the target of its mount
+/// ([ours]), and it has contents. A directory has contents when a
+/// file below it is not empty, a file when it is not empty.
 pub(super) fn kept(mountpoint: &Path) -> Option<String> {
   kept_below(mountpoint, &periphery_config().default_mount_root)
 }
@@ -62,28 +62,21 @@ pub(super) fn kept(mountpoint: &Path) -> Option<String> {
 /// [kept], with the mount root `root`.
 fn kept_below(mountpoint: &Path, root: &Path) -> Option<String> {
   let target = Target::resolve(mountpoint, root).ok()?;
-  if ours(&target) {
-    return None;
-  }
-  // A target that cannot be read is not changed.
-  let held = match target.kind().ok()?? {
-    Kind::Dir => {
-      let dir = target.open_dir().ok()?;
-      dir.entries().map_or(true, |entries| {
-        entries
-          .iter()
-          .any(|name| dir.holds_contents(name).unwrap_or(true))
-      })
-    }
-    Kind::File => {
-      std::fs::metadata(mountpoint).is_ok_and(|file| file.len() > 0)
-    }
-    Kind::Other => false,
-  };
-  held.then(|| {
-    format!(
-      "[TMPFS] Not clearing {mountpoint:?} | it is outside the mount root and has contents that no sync of this start wrote, and no record of a previous start is beside it: the contents are possibly not the mount's own | if a previous start of Periphery left them, remove them"
-    )
+  owned::kept(&target, ours(&target), "[TMPFS]", || {
+    Some(match target.kind().ok()?? {
+      Kind::Dir => {
+        let dir = target.open_dir().ok()?;
+        dir.entries().map_or(true, |entries| {
+          entries
+            .iter()
+            .any(|name| dir.holds_contents(name).unwrap_or(true))
+        })
+      }
+      Kind::File => {
+        std::fs::metadata(mountpoint).is_ok_and(|file| file.len() > 0)
+      }
+      Kind::Other => false,
+    })
   })
 }
 
@@ -129,19 +122,18 @@ fn clear_below(mountpoint: &Path, root: &Path) -> bool {
   // previous start names it: what is there is possibly not the
   // mount's.
   if !ours(&target) {
-    match kept_below(mountpoint, root) {
-      Some(why) => warn!("{why}"),
-      None => debug!(
-        "[TMPFS] Nothing of this start to clear at {mountpoint:?}"
-      ),
-    }
+    owned::tell_kept(
+      kept_below(mountpoint, root),
+      "[TMPFS]",
+      mountpoint,
+    );
     return false;
   }
   let mut held = false;
   match target.kind() {
     Ok(Some(Kind::Dir)) => match target.open_dir() {
       Ok(dir) => {
-        if clears(&dir, mountpoint)
+        if clearing(&dir, mountpoint)
           && remove_base(&dir, &super::sync::base_file_name(None))
           && let Err(e) = truncate_files(&dir, mountpoint, &mut held)
         {
@@ -156,7 +148,7 @@ fn clear_below(mountpoint: &Path, root: &Path) -> bool {
     },
     Ok(Some(Kind::File)) => {
       let base = super::sync::base_file_name(Some(&target.name));
-      if clears(&target.parent, mountpoint)
+      if clearing(&target.parent, mountpoint)
         && remove_base(&target.parent, &base)
       {
         match truncate_file(&target.parent, &target.name) {
@@ -179,26 +171,13 @@ fn clear_below(mountpoint: &Path, root: &Path) -> bool {
 }
 
 /// Whether the target in (or at) `dir` is cleared: only on a
-/// tmpfs, see [clear].
-fn clears(dir: &Dir, mountpoint: &Path) -> bool {
-  match on_tmpfs(dir.as_file()) {
-    Ok(true) => {
-      info!("[TMPFS] Clearing contents of {mountpoint:?}");
-      true
-    }
-    Ok(false) => {
-      debug!(
-        "[TMPFS] {mountpoint:?} is not on a tmpfs, nothing to clear"
-      );
-      false
-    }
-    Err(e) => {
-      warn!(
-        "[TMPFS] Failed to check whether {mountpoint:?} is on a tmpfs, not clearing | {e}"
-      );
-      false
-    }
+/// tmpfs ([clears]), see [clear]. Told when it is.
+fn clearing(dir: &Dir, mountpoint: &Path) -> bool {
+  let clearing = clears(dir, mountpoint, "[TMPFS]");
+  if clearing {
+    info!("[TMPFS] Clearing contents of {mountpoint:?}");
   }
+  clearing
 }
 
 /// Removes the persisted sync state `name` from `dir`, which must
@@ -263,7 +242,10 @@ mod tests {
     let root = base.join("root");
     std::fs::create_dir_all(root.join("tree/sub")).unwrap();
     // The clear only touches a tmpfs.
-    if !super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap()
+    if !crate::filesystem::target::on_tmpfs(
+      Dir::open(&root).unwrap().as_file(),
+    )
+    .unwrap()
     {
       std::fs::remove_dir_all(&base).unwrap();
       return;
@@ -343,7 +325,10 @@ mod tests {
     let root = base.join("root");
     std::fs::create_dir_all(&root).unwrap();
     // The clear only touches a tmpfs.
-    if !super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap()
+    if !crate::filesystem::target::on_tmpfs(
+      Dir::open(&root).unwrap().as_file(),
+    )
+    .unwrap()
     {
       std::fs::remove_dir_all(&base).unwrap();
       return;
@@ -429,8 +414,10 @@ mod tests {
       b"secret"
     );
 
-    let on_tmpfs =
-      super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap();
+    let on_tmpfs = crate::filesystem::target::on_tmpfs(
+      Dir::open(&root).unwrap().as_file(),
+    )
+    .unwrap();
     let held = clear_below(&root.join("real"), &root);
     assert_eq!(held, on_tmpfs, "emptied only on a tmpfs");
     if on_tmpfs {

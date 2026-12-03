@@ -195,7 +195,7 @@ pub(super) fn apply_moves(
     root.rename(&tmp, &dir, name).with_context(|| {
       format!("Failed to move {tmp:?} to {new:?}")
     })?;
-    changes.moved(1);
+    changes.moved_to(&new);
   }
 
   holds
@@ -1131,6 +1131,9 @@ mod tests {
     // a, and a/x, a move of its own, carried along.
     assert_eq!(moved.moved, 2);
     assert_eq!(ino(&root.join("b")), a_ino);
+    // The record has where each entry went.
+    assert!(moved.moved_onto(Path::new("b/x")));
+    assert!(!moved.moved_onto(Path::new("a/x")));
 
     // An rw pass with a scan (which never holds them) prunes them.
     let scanned = scan_local(&dir, LIMIT).unwrap();

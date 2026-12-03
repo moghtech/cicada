@@ -33,7 +33,7 @@ use std::{
 
 use anyhow::Context as _;
 
-use crate::filesystem::NAME_MAX;
+use crate::filesystem::{NAME_MAX, Unrecoverable};
 
 /// The lock that keeps the contents of a file stable for a reader.
 /// A function that rewrites a file or truncates it holds this lock
@@ -543,7 +543,7 @@ pub(crate) fn set_owner_perm(
     file.metadata().context("Failed to read file metadata")?;
   if metadata.uid() != uid || metadata.gid() != gid {
     std::os::unix::fs::fchown(file, Some(uid), Some(gid))
-      .with_context(|| format!("Failed to set owner {uid}:{gid}"))?;
+      .map_err(|e| owner_error(e, metadata.uid(), uid, gid))?;
   }
   if metadata.mode() & 0o7777 != perm {
     file
@@ -553,6 +553,36 @@ pub(crate) fn set_owner_perm(
       })?;
   }
   Ok(())
+}
+
+/// The error of an `fchown` to `uid:gid` of a file that `owner`
+/// owns. A Periphery that is not root can give its own file only to
+/// itself and to one of its own groups. For a mount whose `uid=` or
+/// `gid=` names a different one, each write gets `EPERM`, and a new
+/// try gets it again. The error is then [Unrecoverable], with the
+/// way out: the mount stops, and the refused marker tells the cause.
+/// A file of a different user gets `EPERM` too. That user made the
+/// file, and a new try can pass after a change of it: the error
+/// stays one that the mount tries again.
+fn owner_error(
+  e: io::Error,
+  owner: u32,
+  uid: u32,
+  gid: u32,
+) -> anyhow::Error {
+  // SAFETY: geteuid has no conditions, and it gives no error.
+  let periphery = unsafe { libc::geteuid() };
+  let cannot_give = e.raw_os_error() == Some(libc::EPERM)
+    && !is_root()
+    && owner == periphery;
+  let e = anyhow::Error::from(e)
+    .context(format!("Failed to set owner {uid}:{gid}"));
+  if !cannot_give {
+    return e;
+  }
+  e.context(Unrecoverable).context(format!(
+    "Periphery runs as uid {periphery}, not as root, and giving the files of a mount to uid {uid} / gid {gid} needs root | run Periphery as root, or remove uid= / gid= from the mount spec (a gid= of a group of the Periphery user needs no root)"
+  ))
 }
 
 /// Owner write access held on a file or directory, for an
@@ -726,11 +756,14 @@ impl WriteOutcome {
 /// atomically, see [replace].
 ///
 /// Never follows symlinks: a symlink at `name` is an error (the
-/// caller's prune removes it; a race after that loses), and the
+/// caller's prune removes it, or the caller refuses it at a file
+/// target outside the mount root; a race after that loses), and the
 /// descriptor opened is the one that gets read, written, chowned
-/// and chmodded. Nor hard links: a regular file with other names
-/// is not the mount's own (see [is_linked]), and is replaced by
-/// rename, leaving the other names' inode as it was.
+/// and chmodded. Nor hard links, nor a file of a different user: a
+/// regular file with other names, or one that neither this
+/// Periphery nor the mount's owner `uid` owns, is not the mount's
+/// own (see [not_own]), and is replaced by rename, leaving its inode
+/// as it was.
 pub(crate) fn write_preserving_inode(
   dir: &Dir,
   name: &OsStr,
@@ -739,11 +772,34 @@ pub(crate) fn write_preserving_inode(
   gid: u32,
   perm: u32,
 ) -> anyhow::Result<WriteOutcome> {
+  // SAFETY: geteuid has no conditions, and it gives no error.
+  let periphery = unsafe { libc::geteuid() };
+  write_with_owners(dir, name, data, uid, gid, perm, [periphery, uid])
+}
+
+/// [write_preserving_inode], with `owners` the users whose files a
+/// write may change in place: this Periphery and the mount's owner.
+/// A test gives users of its own, because a test that is not root
+/// cannot make a file of a different user.
+fn write_with_owners(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+  owners: [u32; 2],
+) -> anyhow::Result<WriteOutcome> {
   match dir.open_file(Path::new(name), libc::O_RDWR, 0) {
     Ok(mut file) => {
-      let Some(current) = current(&mut file, name, data)? else {
-        drop(file);
-        return replace_linked(dir, name, data, uid, gid, perm);
+      let current = match current(&mut file, name, data, owners)? {
+        Ok(current) => current,
+        Err(not_own) => {
+          drop(file);
+          return replace_not_own(
+            dir, name, data, uid, gid, perm, not_own,
+          );
+        }
       };
       let outcome = rewrite(&mut file, name, data, current)?;
       set_owner_perm(&file, uid, gid, perm).with_context(|| {
@@ -761,7 +817,9 @@ pub(crate) fn write_preserving_inode(
       if e.kind() == io::ErrorKind::PermissionDenied
         && !is_root() =>
     {
-      match rewrite_read_only(dir, name, data, uid, gid, perm)? {
+      match rewrite_read_only(
+        dir, name, data, uid, gid, perm, owners,
+      )? {
         Some(outcome) => Ok(outcome),
         None => replace_existing(dir, name, data, uid, gid, perm),
       }
@@ -809,8 +867,43 @@ fn is_linked(metadata: &std::fs::Metadata) -> bool {
   metadata.is_file() && metadata.nlink() > 1
 }
 
+/// Why a regular file at a name is not the mount's own: a write
+/// does not change its inode, but replaces the name by rename (see
+/// [replace_not_own]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotOwn {
+  /// It has other names ([is_linked]).
+  Linked,
+  /// A user other than this Periphery and the mount's owner owns
+  /// it (its uid).
+  Owner(u32),
+}
+
+/// Tells if the regular file behind `metadata` is not the mount's
+/// own, and why. `owners` are the users whose files a write may
+/// change in place: this Periphery and the mount's owner (`uid=`).
+///
+/// A file of a different user is that user's. The target of a mount
+/// that is not in the mount root can be in a directory that other
+/// users can write (`/dev/shm`), and such a user can make the file
+/// at the target before Periphery does. A write in place would give
+/// them the contents through a descriptor that they opened before,
+/// and each subsequent value too, because a write in place keeps
+/// the inode. Periphery writes no contents into the inode of such
+/// a file.
+fn not_own(
+  metadata: &std::fs::Metadata,
+  owners: [u32; 2],
+) -> Option<NotOwn> {
+  if is_linked(metadata) {
+    return Some(NotOwn::Linked);
+  }
+  let owner = metadata.uid();
+  (!owners.contains(&owner)).then_some(NotOwn::Owner(owner))
+}
+
 /// What the open regular file `name` holds, compared to `data`
-/// (see [Current]), or None when it has other names ([is_linked]),
+/// (see [Current]), or why it is not the mount's own ([not_own]),
 /// before anything is read. The file is the mount user's, so its
 /// size is theirs to choose (a sparse 1 TiB file costs nothing to
 /// make): it is compared first, and only a file of `data`'s length
@@ -820,7 +913,8 @@ fn current(
   file: &mut File,
   name: &OsStr,
   data: &[u8],
-) -> anyhow::Result<Option<Current>> {
+  owners: [u32; 2],
+) -> anyhow::Result<Result<Current, NotOwn>> {
   let metadata = file
     .metadata()
     .with_context(|| format!("Failed to stat {name:?}"))?;
@@ -829,14 +923,14 @@ fn current(
       "{name:?} is not a regular file, refusing to write it"
     ));
   }
-  if is_linked(&metadata) {
-    return Ok(None);
+  if let Some(not_own) = not_own(&metadata, owners) {
+    return Ok(Err(not_own));
   }
   let size = metadata.len();
   let same = size == data.len() as u64
     && same_bytes(file, data)
       .with_context(|| format!("Failed to read {name:?}"))?;
-  Ok(Some(Current { size, same }))
+  Ok(Ok(Current { size, same }))
 }
 
 /// Whether reading `file` on from its position yields exactly
@@ -906,8 +1000,8 @@ fn rewrite(
 /// touched at all (see [set_owner_perm] on why that matters); the
 /// owner write bit is lifted only to rewrite one that differs, and
 /// the exact mode asserted right after. `None` when the file is not
-/// periphery's to chmod, or cannot even be read. One with other
-/// names ([is_linked]) is replaced, never chmodded.
+/// periphery's to chmod, or cannot even be read. One that is not the
+/// mount's own ([not_own]) is replaced, never chmodded.
 fn rewrite_read_only(
   dir: &Dir,
   name: &OsStr,
@@ -915,14 +1009,21 @@ fn rewrite_read_only(
   uid: u32,
   gid: u32,
   perm: u32,
+  owners: [u32; 2],
 ) -> anyhow::Result<Option<WriteOutcome>> {
   let rel = Path::new(name);
   let Ok(mut file) = dir.open_file(rel, libc::O_RDONLY, 0) else {
     return Ok(None);
   };
-  let Some(current) = current(&mut file, name, data)? else {
-    drop(file);
-    return replace_linked(dir, name, data, uid, gid, perm).map(Some);
+  let current = match current(&mut file, name, data, owners)? {
+    Ok(current) => current,
+    Err(not_own) => {
+      drop(file);
+      return replace_not_own(
+        dir, name, data, uid, gid, perm, not_own,
+      )
+      .map(Some);
+    }
   };
   if current.same {
     set_owner_perm(&file, uid, gid, perm).with_context(|| {
@@ -953,28 +1054,36 @@ fn rewrite_read_only(
   }))
 }
 
-/// Says that `name` has other names ([is_linked]) and is `done`
-/// (replaced, unlinked) rather than written into or truncated.
-fn warn_linked(name: &OsStr, done: &str) {
-  warn!(
-    "{name:?} has other hard links, so it is not this mount's own file | it is {done}, and the file it links to left as it is"
-  );
+/// Says that `name` is not the mount's own file ([not_own]) and is
+/// `done` (replaced, unlinked) rather than written into or
+/// truncated.
+fn warn_not_own(name: &OsStr, not_own: NotOwn, done: &str) {
+  match not_own {
+    NotOwn::Linked => warn!(
+      "{name:?} has other hard links, so it is not this mount's own file | it is {done}, and the file it links to left as it is"
+    ),
+    NotOwn::Owner(owner) => warn!(
+      "{name:?} is a file of uid {owner}, which is not this Periphery or the owner of the mount, so it is not this mount's own file | it is {done}, and the file of that user left as it is | that user can write the directory of the target, or wrote the file before Periphery"
+    ),
+  }
 }
 
-/// [replace_existing] of a file with other names ([is_linked]):
-/// the rename drops this name's link, the inode keeps its contents,
-/// owner and mode under its other names. Unprivileged, with the
-/// directory's write bit held for the rename (a rewrite in place
-/// needs none, so the callers may not have lifted it).
-fn replace_linked(
+/// [replace_existing] of a file that is not the mount's own
+/// ([not_own]): the rename drops this name, and the inode keeps its
+/// contents, owner and mode (under its other names, or for who holds
+/// it open). Unprivileged, with the directory's write bit held for
+/// the rename (a rewrite in place needs none, so the callers may not
+/// have lifted it).
+fn replace_not_own(
   dir: &Dir,
   name: &OsStr,
   data: &[u8],
   uid: u32,
   gid: u32,
   perm: u32,
+  not_own: NotOwn,
 ) -> anyhow::Result<WriteOutcome> {
-  warn_linked(name, "replaced");
+  warn_not_own(name, not_own, "replaced");
   let hold = if is_root() {
     None
   } else {
@@ -1294,7 +1403,7 @@ pub(crate) fn truncate_file(
     if truncated {
       return Ok(held);
     }
-    warn_linked(name, "unlinked");
+    warn_not_own(name, NotOwn::Linked, "unlinked");
     let hold = if is_root() {
       None
     } else {
@@ -1697,6 +1806,207 @@ mod tests {
     .unwrap_err();
     assert!(format!("{err:#}").contains("owner"), "{err:#}");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A Periphery that is not root cannot give its files to a
+  /// different user, and a new try does not change that: the error is
+  /// Unrecoverable, and it tells the way out. This is so for a new
+  /// file, for a file that the write changes in place, and for the
+  /// owner alone. Its own uid and gid are no error.
+  #[test]
+  fn an_owner_that_periphery_cannot_give_is_unrecoverable() {
+    if is_root() {
+      // Root can give a file to each user.
+      return;
+    }
+    let root = temp_root("owner-not-given");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let unrecoverable = |err: &anyhow::Error| {
+      err.downcast_ref::<Unrecoverable>().is_some()
+        && format!("{err:#}").contains("remove uid= / gid=")
+        && format!("{err:#}").contains("Failed to set owner")
+    };
+    let write = |name: &str, uid: u32| {
+      write_preserving_inode(
+        &dir,
+        OsStr::new(name),
+        b"secret",
+        uid,
+        gid,
+        0o400,
+      )
+    };
+
+    // A new file, and a file that the write changes in place.
+    let err = write("new", uid + 1).unwrap_err();
+    assert!(unrecoverable(&err), "{err:#}");
+    std::fs::write(root.join("present"), "old").unwrap();
+    let err = write("present", uid + 1).unwrap_err();
+    assert!(unrecoverable(&err), "{err:#}");
+    // The owner alone.
+    let file = File::open(root.join("present")).unwrap();
+    let err = set_owner_perm(&file, uid + 1, gid, 0o600).unwrap_err();
+    assert!(unrecoverable(&err), "{err:#}");
+    // Periphery's own uid and gid.
+    write("present", uid).unwrap();
+    set_owner_perm(&file, uid, gid, 0o600).unwrap();
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The finding this guards: a different user makes the file at the
+  /// target first (in `/dev/shm`, say) and holds it open. A write in
+  /// place would give that user the secrets through the descriptor,
+  /// and each subsequent value too. A file that neither Periphery nor
+  /// the owner of the mount owns is replaced by rename: the
+  /// descriptor keeps the contents of that user. The test cannot make
+  /// a file of a different user, so it names the owners whose files a
+  /// write changes in place ([write_with_owners]): its own uid is not
+  /// one of them. `a_file_of_a_different_user_is_replaced_as_root`
+  /// does the same as root, with a real file of a different user.
+  #[test]
+  fn a_file_of_a_different_user_never_gets_the_contents() {
+    use std::io::Read as _;
+    let root = temp_root("foreign-owner");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let ino = |name: &str| root.join(name).metadata().unwrap().ino();
+    let held = |file: &mut File| {
+      let mut text = String::new();
+      file.seek(SeekFrom::Start(0)).unwrap();
+      file.read_to_string(&mut text).unwrap();
+      text
+    };
+    let write = |name: &str, owners: [u32; 2]| {
+      write_with_owners(
+        &dir,
+        OsStr::new(name),
+        b"secret",
+        uid,
+        gid,
+        0o400,
+        owners,
+      )
+      .unwrap()
+    };
+    let others = [uid + 1, uid + 2];
+
+    // A file that the write can open for writing.
+    std::fs::write(root.join("token"), "theirs").unwrap();
+    let before = ino("token");
+    let mut theirs = File::open(root.join("token")).unwrap();
+    assert_eq!(
+      write("token", others),
+      WriteOutcome::Replaced {
+        previous_empty: false
+      }
+    );
+    assert_eq!(std::fs::read(root.join("token")).unwrap(), b"secret");
+    assert_ne!(ino("token"), before);
+    assert_eq!(held(&mut theirs), "theirs");
+    // Each subsequent write goes to the file of the mount.
+    let mine = ino("token");
+    assert_eq!(
+      write_preserving_inode(
+        &dir,
+        OsStr::new("token"),
+        b"rotated",
+        uid,
+        gid,
+        0o400
+      )
+      .unwrap(),
+      WriteOutcome::Replaced {
+        previous_empty: false
+      }
+    );
+    assert_eq!(ino("token"), mine);
+    assert_eq!(held(&mut theirs), "theirs");
+
+    // A file with no write bit: unprivileged, the write compares it
+    // through a read handle first (see rewrite_read_only).
+    std::fs::write(root.join("read-only"), "theirs").unwrap();
+    std::fs::set_permissions(
+      root.join("read-only"),
+      Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    let before = ino("read-only");
+    let mut theirs = File::open(root.join("read-only")).unwrap();
+    write("read-only", others);
+    assert_eq!(
+      std::fs::read(root.join("read-only")).unwrap(),
+      b"secret"
+    );
+    assert_ne!(ino("read-only"), before);
+    assert_eq!(held(&mut theirs), "theirs");
+
+    // The file of an owner is written in place: the descriptor that
+    // the test holds is then the one of the mount's own file.
+    std::fs::write(root.join("own"), "old").unwrap();
+    let before = ino("own");
+    let mut own = File::open(root.join("own")).unwrap();
+    write("own", [uid + 1, uid]);
+    assert_eq!(ino("own"), before);
+    assert_eq!(held(&mut own), "secret");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// Root only (the docker step of `run test-periphery-privileged`):
+  /// [a_file_of_a_different_user_never_gets_the_contents] with a
+  /// real file of a different user, through
+  /// [write_preserving_inode] and the owners it gives.
+  #[test]
+  #[ignore]
+  fn a_file_of_a_different_user_is_replaced_as_root() {
+    use std::io::Read as _;
+    assert!(is_root(), "run as root");
+    let root = temp_root("foreign-owner-root");
+    let dir = Dir::open(&root).unwrap();
+    let path = root.join("token");
+    std::fs::write(&path, "theirs").unwrap();
+    std::os::unix::fs::chown(&path, Some(1234), Some(1234)).unwrap();
+    let before = path.metadata().unwrap().ino();
+    let mut theirs = File::open(&path).unwrap();
+
+    // Written for the owner 0, by Periphery as root.
+    write_preserving_inode(
+      &dir,
+      OsStr::new("token"),
+      b"secret",
+      0,
+      0,
+      0o400,
+    )
+    .unwrap();
+    let after = path.metadata().unwrap();
+    assert_ne!(after.ino(), before);
+    assert_eq!((after.uid(), after.mode() & 0o7777), (0, 0o400));
+    assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+    let mut text = String::new();
+    theirs.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "theirs");
+
+    // The owner of the mount is that user: the file is the mount's,
+    // and the write keeps its inode.
+    std::os::unix::fs::chown(&path, Some(1234), Some(1234)).unwrap();
+    let mine = path.metadata().unwrap().ino();
+    write_preserving_inode(
+      &dir,
+      OsStr::new("token"),
+      b"rotated",
+      1234,
+      1234,
+      0o400,
+    )
+    .unwrap();
+    assert_eq!(path.metadata().unwrap().ino(), mine);
+
     std::fs::remove_dir_all(&root).unwrap();
   }
 

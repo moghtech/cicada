@@ -532,6 +532,10 @@ pub(super) fn ensure_file_target(
 ) -> anyhow::Result<(bool, Target)> {
   let mountpoint = &options.local_mountpoint;
   let target = Target::ensure(mountpoint, root)?;
+  // Outside the root: a symbolic link, a special file or a directory
+  // there is the operator's, and stops the mount. Below the root,
+  // clear_conflict removes it.
+  target.refuse_other_than_a_file()?;
   target.clear_conflict(false)?;
   ensure_ram_parent(&target, mountpoint)?;
   let fresh = match target.parent.stat(&target.name) {
@@ -542,7 +546,8 @@ pub(super) fn ensure_file_target(
       ));
     }
     Ok(_) => {
-      // Symlink or special file: not ours, replace it.
+      // Symlink or special file below the root (one outside it is
+      // refused above): not ours, replace it.
       target.parent.unlink(&target.name).with_context(|| {
         format!("Failed to remove {mountpoint:?}")
       })?;
@@ -872,6 +877,54 @@ mod tests {
       "4242"
     );
     assert!(!base.join(".nginx.cicada-revoked").exists());
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// A single file target that is not in the mount root, where the
+  /// operator has a symbolic link: the mount stops for good, and the
+  /// link stays. Periphery removed it before. Below the root, a link
+  /// in the place of the file is removed, and the target is fresh.
+  #[test]
+  fn a_symbolic_link_at_a_file_target_outside_the_root_stops_the_mount()
+   {
+    let base = crate::tests::util::temp_root("tmpfs-file-link");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    // A file target must be on a tmpfs, which the test cannot mount.
+    if !on_tmpfs(Dir::open(&base).unwrap().as_file()).unwrap() {
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let theirs = base.join("theirs.pem");
+    std::fs::write(&theirs, "theirs").unwrap();
+    let options = |mountpoint: PathBuf| FilesystemMountOptions {
+      rw: false,
+      ..crate::tests::util::filesystem_options(mountpoint)
+    };
+
+    let link = base.join("leaf.pem");
+    std::os::unix::fs::symlink(&theirs, &link).unwrap();
+    let err = ensure_file_target(&options(link.clone()), &root)
+      .err()
+      .expect("the link was taken");
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+        && format!("{err:#}")
+          .contains("is a symbolic link or a special file"),
+      "{err:#}"
+    );
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+
+    let below = root.join("leaf.pem");
+    std::os::unix::fs::symlink(&theirs, &below).unwrap();
+    let (fresh, _) =
+      ensure_file_target(&options(below.clone()), &root).unwrap();
+    assert!(fresh);
+    assert!(below.symlink_metadata().is_err());
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
 
     crate::tests::util::remove_tree(&base).unwrap();
   }

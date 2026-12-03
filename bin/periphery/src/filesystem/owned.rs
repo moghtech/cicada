@@ -51,7 +51,7 @@ use std::{
 
 use crate::filesystem::{
   NAME_MAX,
-  safe::{hidden_name, is_absent},
+  safe::{Kind, hidden_name, is_absent},
   target::Target,
 };
 
@@ -105,6 +105,73 @@ pub(crate) fn own(target: &Target) -> bool {
   target.below_root()
     || locked(&OWN).contains(target.path())
     || recorded(target)
+}
+
+/// Gets the cause for which a clear does not change `target`: it is
+/// not the target of its mount (`ours` is false), and it has
+/// contents. No sync of this start wrote them, and no record of a
+/// previous start names the target: they are possibly the files of
+/// a different application. The result is `None` for a target that
+/// a clear can change, and for a target with no contents.
+///
+/// `held` tells if the target has contents, in the way of the layout
+/// of the mount. `None` is for a target that cannot be read, which
+/// a clear does not change either. `ours` is [own] for an environment
+/// mount, and [own] or the sync state of a previous start for a
+/// tmpfs filesystem mount. `tag` starts the text (`[ENV]`,
+/// `[TMPFS]`).
+///
+/// The clears of the two mount kinds use this one rule: they keep
+/// the same targets, and they tell it with the same words.
+pub(crate) fn kept(
+  target: &Target,
+  ours: bool,
+  tag: &str,
+  held: impl FnOnce() -> Option<bool>,
+) -> Option<String> {
+  if ours {
+    return None;
+  }
+  held()?.then(|| {
+    format!(
+      "{tag} Not clearing {:?} | it is outside the mount root and has contents that no sync of this start wrote, and no record of a previous start is beside it: the contents are possibly not the mount's own | if a previous start of Periphery left them, remove them",
+      target.path()
+    )
+  })
+}
+
+/// Tells in the log that a clear did not change a target that is not
+/// the target of its mount: the warning of [kept], or (`kept` is
+/// `None`) that the target has nothing of this start.
+pub(crate) fn tell_kept(
+  kept: Option<String>,
+  tag: &str,
+  mountpoint: &Path,
+) {
+  match kept {
+    Some(why) => warn!("{why}"),
+    None => {
+      debug!("{tag} Nothing of this start to clear at {mountpoint:?}")
+    }
+  }
+}
+
+/// Tells if a previous start of Periphery made `target`: it is
+/// there, of the kind that the mount writes (`wanted`; each kind for
+/// `None`, a mount of a filesystem knows its kind only after a
+/// fetch), and it is the target of its mount (`ours`, which reads
+/// only a target that is there). The stops of the two mount kinds
+/// clear such a target (refer to [crate::mount]).
+pub(crate) fn left_by_a_previous_start(
+  target: &Target,
+  wanted: Option<Kind>,
+  ours: impl FnOnce(&Target) -> bool,
+) -> bool {
+  let there = match target.kind() {
+    Ok(Some(kind)) => wanted.is_none_or(|wanted| kind == wanted),
+    Ok(None) | Err(_) => false,
+  };
+  there && ours(target)
 }
 
 /// Records in memory that the target is the target of its mount, for
@@ -175,9 +242,15 @@ fn recorded(target: &Target) -> bool {
 
 /// Reads the record of the target: the device number and the inode
 /// number that it has. A symbolic link with the name of the record
-/// is not a record. A file of a different user is not a record. In
+/// is not a record. A file of a different user is not a record: in
 /// a directory that each user can write (`/dev/shm`), a different
-/// user then cannot make the target the target of a mount.
+/// user cannot make a record that makes a target the target of a
+/// mount. Such a directory is no safe place for a target all the
+/// same, because that user can make the target first. Periphery
+/// writes into no file of such a user
+/// ([crate::filesystem::safe::write_preserving_inode]), and the
+/// start warns for such a directory
+/// ([crate::filesystem::target::changeable_by_others]).
 fn read(target: &Target) -> Option<(u64, u64)> {
   let file = target
     .parent
@@ -432,6 +505,56 @@ mod tests {
     assert!(has_base());
     std::os::unix::fs::chown(&state, Some(1234), Some(1234)).unwrap();
     assert!(!has_base());
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// The rule of a clear for a target that is not in the mount root,
+  /// one for the two mount kinds ([kept], [left_by_a_previous_start]).
+  /// A clear keeps only contents that are not the mount's own, and
+  /// tells it with the words that the log and the end to end checks
+  /// read ("Not clearing"). A target that cannot be read is not kept
+  /// either: the clear cannot change it. A previous start made a
+  /// target that is there, of the kind of the mount, and the mount's
+  /// own.
+  #[test]
+  fn a_clear_keeps_only_contents_that_are_not_the_mounts() {
+    let base = crate::tests::util::temp_root("owned-kept");
+    std::fs::create_dir_all(root(&base)).unwrap();
+    std::fs::create_dir_all(base.join("outside/secrets")).unwrap();
+    let secrets = target(&base, "outside/secrets");
+
+    assert_eq!(kept(&secrets, true, "[ENV]", || Some(true)), None);
+    assert_eq!(kept(&secrets, false, "[ENV]", || Some(false)), None);
+    assert_eq!(kept(&secrets, false, "[ENV]", || None), None);
+    for tag in ["[ENV]", "[TMPFS]"] {
+      let why = kept(&secrets, false, tag, || Some(true)).unwrap();
+      assert!(
+        why.starts_with(&format!(
+          "{tag} Not clearing {:?} | it is outside the mount root",
+          secrets.path()
+        )),
+        "{why}"
+      );
+    }
+
+    assert!(!left_by_a_previous_start(
+      &secrets,
+      Some(Kind::Dir),
+      own
+    ));
+    adopt(&secrets);
+    restarted(&secrets);
+    assert!(left_by_a_previous_start(&secrets, Some(Kind::Dir), own));
+    assert!(left_by_a_previous_start(&secrets, None, own));
+    assert!(!left_by_a_previous_start(
+      &secrets,
+      Some(Kind::File),
+      own
+    ));
+    // Not there: whatever the mount's own says.
+    let missing = target(&base, "outside/missing");
+    assert!(!left_by_a_previous_start(&missing, None, |_| true));
 
     crate::tests::util::remove_tree(&base).unwrap();
   }

@@ -24,7 +24,9 @@
 //!
 //! Outside the root, the configured mountpoint is the operator's
 //! and is resolved normally: it may legitimately go through a
-//! symlink.
+//! symlink. The directories on the way to it must be ones that only
+//! root and this periphery can change, and the start warns for one
+//! that is not ([changeable_by_others]).
 //!
 //! Also here, what every mount kind does at its target: whether it
 //! is RAM backed ([on_tmpfs]), mounting a tmpfs on it
@@ -224,6 +226,44 @@ impl Target {
     } else {
       Dir::open(&self.path)
     }
+  }
+
+  /// Refuses what is at a file target (an env file, a single file of
+  /// a filesystem) that is not in the mount root, if it is not a
+  /// regular file: a symbolic link, a special file or a directory.
+  /// Outside the root the path is the operator's, and such an entry
+  /// is not a file of the mount. Periphery writes a file target only
+  /// as a regular file (never through a symbolic link), and it
+  /// removes nothing outside the root that is not the mount's own
+  /// (refer to [crate::filesystem::owned]). A new try does not
+  /// correct this, so the error is [Unrecoverable], with the
+  /// correction. Nothing at the target is no error. Below the root,
+  /// [Target::clear_conflict] removes such an entry.
+  pub(crate) fn refuse_other_than_a_file(
+    &self,
+  ) -> anyhow::Result<()> {
+    if self.below_root {
+      return Ok(());
+    }
+    let what = match self.parent.kind(&self.name) {
+      Ok(Kind::File) => return Ok(()),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+      Err(e) => {
+        return Err(e).with_context(|| {
+          format!("Failed to read metadata of {:?}", self.path)
+        });
+      }
+      Ok(Kind::Dir) => "a directory",
+      Ok(Kind::Other) => "a symbolic link or a special file",
+    };
+    Err(
+      anyhow::anyhow!(
+        "{:?} is {what}, where the mount writes a file | it is outside the mount root {:?}, and Periphery writes a file target only as a regular file and removes nothing there that is not a mount's own: replace it with a regular file, or remove it, then restart Periphery",
+        self.path,
+        self.root
+      )
+      .context(Unrecoverable),
+    )
   }
 
   /// Clears an entry of the wrong kind at the target: a directory
@@ -426,6 +466,64 @@ fn own_uid() -> u32 {
   unsafe { libc::geteuid() }
 }
 
+/// Gets the directories on the way to a target that is not in the
+/// mount root (`mountpoint`) which a user other than root and this
+/// periphery can change, each with the cause: a different owner, or
+/// write permission for the group or for each user (`/dev/shm` and
+/// `/tmp` too: their sticky bit keeps the entries of a user, but a
+/// different user makes a name there first).
+///
+/// Outside the root the path is the operator's, and periphery does
+/// not refuse it. But such a user can make the target, or a
+/// directory on the way, before periphery does, or put a symbolic
+/// link in their place. Periphery then writes the secrets of the
+/// mount where that user wants them, and changes the owner of what
+/// is there. The start of periphery warns for each such directory.
+///
+/// The directories are the parent of the target and each directory
+/// above it: as the path names them, and as they are with each
+/// symbolic link resolved. A directory that is not there is not
+/// examined: one above it is. Each directory is in the result one
+/// time, the nearest first.
+pub(crate) fn changeable_by_others(
+  mountpoint: &Path,
+) -> Vec<(PathBuf, String)> {
+  let Some(parent) = mountpoint.parent() else {
+    return Vec::new();
+  };
+  let periphery = own_uid();
+  let resolved = parent
+    .ancestors()
+    .find_map(|dir| std::fs::canonicalize(dir).ok())
+    .map(|dir| dir.ancestors().map(Path::to_path_buf).collect())
+    .unwrap_or_else(Vec::new);
+  let mut seen = std::collections::HashSet::new();
+  let mut found = Vec::new();
+  for dir in parent.ancestors().map(Path::to_path_buf).chain(resolved)
+  {
+    let Ok(metadata) = std::fs::metadata(&dir) else {
+      continue;
+    };
+    if !metadata.is_dir()
+      || !seen.insert((metadata.dev(), metadata.ino()))
+    {
+      continue;
+    }
+    let (owner, mode) = (metadata.uid(), metadata.mode() & 0o7777);
+    let cause = if owner != 0 && owner != periphery {
+      format!("owned by uid {owner}")
+    } else if mode & 0o002 != 0 {
+      format!("writable by each user, mode {mode:04o}")
+    } else if mode & 0o020 != 0 {
+      format!("writable by its group, mode {mode:04o}")
+    } else {
+      continue;
+    };
+    found.push((dir, cause));
+  }
+  found
+}
+
 /// Truncates every regular file under `dir` (the directory a mount
 /// reached, described as `desc`) to zero length, recursing into
 /// folders. Symlinks and special files are removed, they cannot
@@ -527,6 +625,35 @@ fn truncate_all(
     failed += 1;
   }
   failed
+}
+
+/// Tells if a clear can change the target in (or at) `dir`: only a
+/// target on a tmpfs has the contents of a mount. A directory on a
+/// disk is one that never had them, or the one that the tmpfs of a
+/// mount was on top of before an unmount: a clear must not change
+/// it. The clears of the environment mounts and of the tmpfs
+/// filesystem mounts use this one rule. `tag` starts the log lines
+/// (`[ENV]`, `[TMPFS]`).
+pub(crate) fn clears(
+  dir: &Dir,
+  mountpoint: &Path,
+  tag: &str,
+) -> bool {
+  match on_tmpfs(dir.as_file()) {
+    Ok(true) => true,
+    Ok(false) => {
+      debug!(
+        "{tag} {mountpoint:?} is not on a tmpfs, nothing to clear"
+      );
+      false
+    }
+    Err(e) => {
+      warn!(
+        "{tag} Failed to check whether {mountpoint:?} is on a tmpfs, not clearing | {e}"
+      );
+      false
+    }
+  }
 }
 
 /// Whether the open file or directory is RAM backed: a tmpfs of its
@@ -828,6 +955,96 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// A file target outside the mount root is a regular file or
+  /// nothing. A symbolic link (also one with no file at its end), a
+  /// special file or a directory there is the operator's: refused
+  /// for good, with the correction, and left as it is. Below the
+  /// root such an entry is not refused here: the ensure removes it.
+  #[test]
+  fn a_file_target_outside_the_root_is_a_regular_file_or_nothing() {
+    let base = temp_root("file-slot");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("theirs.env"), "THEIRS=1\n").unwrap();
+    let reach = |path: &Path| Target::ensure(path, &root).unwrap();
+    let refused = |path: &Path| {
+      reach(path).refuse_other_than_a_file().err().map(|e| {
+        assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
+        format!("{e:#}")
+      })
+    };
+
+    // A regular file, and nothing.
+    assert_eq!(refused(&outside.join("theirs.env")), None);
+    assert_eq!(refused(&outside.join("missing.env")), None);
+    // A symbolic link, to a file or to nothing.
+    std::os::unix::fs::symlink(
+      outside.join("theirs.env"),
+      outside.join("link.env"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+      outside.join("gone"),
+      outside.join("dangling.env"),
+    )
+    .unwrap();
+    for link in ["link.env", "dangling.env"] {
+      let why = refused(&outside.join(link)).unwrap();
+      assert!(
+        why.contains("is a symbolic link or a special file")
+          && why.contains("then restart Periphery"),
+        "{why}"
+      );
+      assert!(
+        outside.join(link).symlink_metadata().unwrap().is_symlink()
+      );
+    }
+    // A special file.
+    let fifo = CString::new(
+      outside
+        .join("fifo.env")
+        .into_os_string()
+        .into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(
+      refused(&outside.join("fifo.env"))
+        .unwrap()
+        .contains("a symbolic link or a special file")
+    );
+    // A directory.
+    std::fs::create_dir(outside.join("dir.env")).unwrap();
+    assert!(
+      refused(&outside.join("dir.env"))
+        .unwrap()
+        .contains("is a directory, where the mount writes a file")
+    );
+    assert_eq!(
+      std::fs::read(outside.join("theirs.env")).unwrap(),
+      b"THEIRS=1\n"
+    );
+
+    // Below the root: not refused, and the ensure removes it.
+    std::os::unix::fs::symlink(
+      outside.join("theirs.env"),
+      root.join("app.env"),
+    )
+    .unwrap();
+    let below = reach(&root.join("app.env"));
+    below.refuse_other_than_a_file().unwrap();
+    below.clear_conflict(false).unwrap();
+    assert!(root.join("app.env").symlink_metadata().is_err());
+    assert_eq!(
+      std::fs::read(outside.join("theirs.env")).unwrap(),
+      b"THEIRS=1\n"
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
   /// Outside the mount root the mountpoint is the operator's: the
   /// path to it is resolved normally, a symlink on it included.
   #[test]
@@ -971,5 +1188,91 @@ mod tests {
       })
     );
     assert_eq!(reach_in(mountinfo, 99), None);
+  }
+
+  /// A directory on the way to a target outside the mount root that
+  /// a different user can change: writable by each user (with the
+  /// sticky bit too, as `/dev/shm`), or by the group. A directory
+  /// that is not there yet is not examined, the one above it is. A
+  /// symbolic link on the way is resolved. Periphery's own
+  /// directories with no group / other write permission are no such
+  /// directory. The directories are next to the test binary, on a
+  /// disk of the test user: the directories above them are the
+  /// host's, and only the ones of the test are examined.
+  #[test]
+  fn directories_others_can_change_on_the_way_are_found() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-open-dirs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // Each mode is set: the umask of the test user can leave the
+    // group write bit.
+    std::fs::create_dir(&base).unwrap();
+    std::fs::set_permissions(&base, Permissions::from_mode(0o755))
+      .unwrap();
+    let dir = |name: &str, mode: u32| {
+      let path = base.join(name);
+      std::fs::create_dir_all(&path).unwrap();
+      std::fs::set_permissions(&path, Permissions::from_mode(mode))
+        .unwrap();
+      path
+    };
+    let open = dir("open", 0o777);
+    let sticky = dir("sticky", 0o1777);
+    let group = dir("group", 0o775);
+    let closed = dir("closed", 0o755);
+    std::os::unix::fs::symlink(&open, base.join("link")).unwrap();
+    let found = |target: &str| {
+      changeable_by_others(&base.join(target))
+        .into_iter()
+        .filter(|(dir, _)| dir.starts_with(&base))
+        .map(|(dir, cause)| {
+          (dir.strip_prefix(&base).unwrap().to_path_buf(), cause)
+        })
+        .collect::<Vec<_>>()
+    };
+    let one = |dir: &str, cause: &str| {
+      vec![(PathBuf::from(dir), cause.to_string())]
+    };
+
+    assert_eq!(
+      found("open/app.env"),
+      one("open", "writable by each user, mode 0777")
+    );
+    assert_eq!(
+      found("sticky/secrets"),
+      one("sticky", "writable by each user, mode 1777")
+    );
+    assert_eq!(
+      found("group/app.env"),
+      one("group", "writable by its group, mode 0775")
+    );
+    assert_eq!(found("closed/app.env"), vec![]);
+    // Not there yet: the directory above it.
+    assert_eq!(
+      found("open/app/prod/.env"),
+      one("open", "writable by each user, mode 0777")
+    );
+    assert_eq!(found("closed/app/prod/.env"), vec![]);
+    // Through a symbolic link, as it is resolved.
+    assert_eq!(
+      found("link/app.env"),
+      one("link", "writable by each user, mode 0777")
+    );
+    // A closed directory below an open one: the open one is on the
+    // way too.
+    let below = open.join("closed");
+    std::fs::create_dir(&below).unwrap();
+    std::fs::set_permissions(&below, Permissions::from_mode(0o755))
+      .unwrap();
+    assert_eq!(
+      found("open/closed/app.env"),
+      one("open", "writable by each user, mode 0777")
+    );
+    drop((sticky, group, closed));
+
+    std::fs::remove_dir_all(&base).unwrap();
   }
 }
