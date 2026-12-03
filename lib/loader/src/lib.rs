@@ -25,9 +25,10 @@
 //! parents, so `app/prod` alone covers `app` too; `+` layers several
 //! in order, later wins (a child always over its ancestors). The
 //! reserved path `.env` is the environments themselves, rendered as
-//! an env file. For `.env`, `&keys=DB_PASSWORD,DB_USER` loads only
+//! an env file. For `.env`, `&keys=DB_PASSWORD+DB_USER` loads only
 //! the named secrets, and a change of a different secret does not
-//! change the entry.
+//! change the entry. `,` between the names works too, but not in a
+//! comma separated path list, which cuts the path at it.
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
@@ -657,6 +658,114 @@ fn no_environments(environments: &[String]) -> anyhow::Result<()> {
     );
   }
   Ok(())
+}
+
+/// The public types which gain fields or variants over time are
+/// `#[non_exhaustive]`, so that a release can add to them without a
+/// break: `mogh_config` re-exports this crate, and a loader minor
+/// ships as a `mogh_config` minor. The doctests here pin it. An
+/// application reads the fields and matches with `..` and a `_` arm,
+/// which compiles; it cannot build these types or match them
+/// exhaustively, each of which fails to compile. Only doctests
+/// compile this module.
+#[cfg(doctest)]
+mod growing_types {
+  /// The way that works, and keeps working when a field or a
+  /// variant is added:
+  ///
+  /// ```no_run
+  /// fn read(
+  ///   change: &cicada_loader::Change,
+  ///   var: &cicada_loader::EnvVar,
+  ///   exit: cicada_loader::ExitOnChange,
+  /// ) {
+  ///   println!("{:?}", change.trigger);
+  ///   for loaded in &change.loaded {
+  ///     match loaded {
+  ///       cicada_loader::Loaded::File { filesystem, .. } => {
+  ///         println!("{filesystem}")
+  ///       }
+  ///       cicada_loader::Loaded::Environments { keys, .. } => {
+  ///         println!("{keys:?}")
+  ///       }
+  ///       _ => {}
+  ///     }
+  ///   }
+  ///   println!("{} {}", var.name, var.description);
+  ///   match exit {
+  ///     cicada_loader::ExitOnChange::Off => {}
+  ///     _ => println!("on"),
+  ///   }
+  /// }
+  /// ```
+  struct Readable;
+
+  /// A [Loaded](crate::Loaded) variant is not built outside the
+  /// crate, so a new field breaks no application:
+  ///
+  /// ```compile_fail
+  /// let _ = cicada_loader::Loaded::File {
+  ///   filesystem: String::new(),
+  ///   path: std::path::PathBuf::new(),
+  ///   environments: Vec::new(),
+  /// };
+  /// ```
+  ///
+  /// ```compile_fail
+  /// let _ = cicada_loader::Loaded::Environments {
+  ///   environments: Vec::new(),
+  ///   keys: Vec::new(),
+  /// };
+  /// ```
+  ///
+  /// Nor matched without `..`:
+  ///
+  /// ```compile_fail
+  /// fn keys(loaded: &cicada_loader::Loaded) -> usize {
+  ///   match loaded {
+  ///     cicada_loader::Loaded::Environments { environments: _, keys } => {
+  ///       keys.len()
+  ///     }
+  ///     _ => 0,
+  ///   }
+  /// }
+  /// ```
+  struct LoadedVariants;
+
+  /// A [Change](crate::Change) is not built outside the crate:
+  ///
+  /// ```compile_fail
+  /// let _ = cicada_loader::Change {
+  ///   loaded: Vec::new(),
+  ///   trigger: cicada_loader::Trigger::Event,
+  /// };
+  /// ```
+  struct ChangeStruct;
+
+  /// An [EnvVar](crate::EnvVar) is not built outside the crate:
+  ///
+  /// ```compile_fail
+  /// let _ = cicada_loader::EnvVar {
+  ///   name: String::new(),
+  ///   value: Default::default(),
+  ///   description: String::new(),
+  /// };
+  /// ```
+  struct EnvVarStruct;
+
+  /// [ExitOnChange](crate::ExitOnChange) is not matched without a
+  /// `_` arm:
+  ///
+  /// ```compile_fail
+  /// fn on(exit: cicada_loader::ExitOnChange) -> bool {
+  ///   match exit {
+  ///     cicada_loader::ExitOnChange::Off => false,
+  ///     cicada_loader::ExitOnChange::Code(_) => true,
+  ///     cicada_loader::ExitOnChange::Signal(_) => true,
+  ///   }
+  /// }
+  /// ```
+  struct ExitOnChangeEnum;
 }
 
 #[cfg(test)]

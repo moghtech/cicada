@@ -162,19 +162,24 @@ fn main() -> anyhow::Result<()> {
       // Each entry is reloaded with the environments it was loaded
       // with (a `cicada://` argument's own, not the `--env` ones).
       for loaded in &change.loaded {
+        // The variants are `#[non_exhaustive]`: matched with `..`, so
+        // a field a later release adds is no break.
         let (path, environments) = match loaded {
           cicada_loader::Loaded::File {
             filesystem,
             path,
             environments,
+            ..
           } => {
             (format!("{filesystem}/{}", path.display()), environments)
           }
-          // A stack with keys= is loaded as the `cicada://` path that
-          // the example got: the change names it the same.
+          // A stack with keys= is loaded as its `cicada://` path, in
+          // the canonical spelling the change gives (`+` between the
+          // names): an argument written so reloads under its name.
           cicada_loader::Loaded::Environments {
             environments,
             keys,
+            ..
           } if !keys.is_empty() => (
             format!("{}//{loaded}", cicada_loader::SCHEME),
             environments,

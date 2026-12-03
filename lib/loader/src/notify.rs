@@ -9,10 +9,14 @@ use std::{
   time::{Duration, Instant},
 };
 
+use cicada_client::api::ws::MAX_MOUNT_FIELD_BYTES;
 use tokio::sync::watch;
 use tracing::error;
 
 /// Loaded configuration whose contents changed on Core.
+///
+/// `#[non_exhaustive]`: a later release can add a field without a
+/// break. Read the fields, or match with `..`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Change {
@@ -39,10 +43,16 @@ impl std::fmt::Display for Change {
 }
 
 /// Something the application loaded through this crate.
+///
+/// The enum and each variant are `#[non_exhaustive]`: a later
+/// release can add a kind of entry, or a field to a variant (as
+/// `keys` came to [Loaded::Environments]), without a break. Match a
+/// variant with `..`, and the enum with a `_` arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Loaded {
   /// A file, interpolated with the environments (see [crate::load]).
+  #[non_exhaustive]
   File {
     /// The filesystem reference as given (name or id).
     filesystem: String,
@@ -52,6 +62,7 @@ pub enum Loaded {
     environments: Vec<String>,
   },
   /// A stack of environments (see [crate::load_env]).
+  #[non_exhaustive]
   Environments {
     /// The environments, in order.
     environments: Vec<String>,
@@ -78,8 +89,10 @@ impl std::fmt::Display for Loaded {
       }
       Loaded::Environments { environments, keys } => {
         write!(f, ".env?env={}", environments.join("+"))?;
+        // The canonical spelling of a `cicada://` path: `+` between
+        // the names, which a comma separated path list keeps whole.
         if !keys.is_empty() {
-          write!(f, "&keys={}", keys.join(","))?;
+          write!(f, "&keys={}", keys.join("+"))?;
         }
         Ok(())
       }
@@ -91,15 +104,16 @@ impl Loaded {
   /// The mountpoint of the entry in the declaration to Cicada:
   /// `<filesystem>/<path>` for a file, or `.env` for a stack of
   /// environments. A stack with `keys=` has the names after it, the
-  /// same as in the label of a Periphery mount: `.env (keys=A,B)`.
-  /// The device page shows the entry with this mountpoint.
+  /// same as in the label of a Periphery mount: `.env (keys=A,B)`,
+  /// cut to the length that Cicada takes ([keyed_mountpoint]). The
+  /// device page shows the entry with this mountpoint.
   pub(crate) fn mountpoint(&self) -> String {
     match self {
       Loaded::File {
         filesystem, path, ..
       } => format!("{filesystem}/{}", path.display()),
       Loaded::Environments { keys, .. } if !keys.is_empty() => {
-        format!(".env (keys={})", keys.join(","))
+        keyed_mountpoint(keys)
       }
       Loaded::Environments { .. } => String::from(".env"),
     }
@@ -112,6 +126,52 @@ impl Loaded {
       | Loaded::Environments { environments, .. } => environments,
     }
   }
+}
+
+/// The mountpoint of a stack with `keys=`: `.env (keys=A,B)`.
+///
+/// Cicada drops a declared mount whose mountpoint is longer than
+/// [MAX_MOUNT_FIELD_BYTES]. Such a mount gets no change events, the
+/// device page does not show it, and a declaration without it is not
+/// complete, so the cache stops serving every entry. `keys=` takes
+/// much more than that (1024 names of up to 1024 bytes). The names
+/// are then written while the next one fits, each one whole, and the
+/// end tells how many are not written: `.env (keys=A,B,… (+N))`.
+/// Cicada subscribes the mount by its environments, which the cut
+/// does not touch, and the `cicada://` path of the entry (the
+/// [Display](std::fmt::Display) of [Loaded]) keeps every name.
+fn keyed_mountpoint(keys: &[String]) -> String {
+  const START: &str = ".env (keys=";
+  // Each name with the byte after it: a `,`, or the `)` that ends
+  // the last one. Counted without the names joined, which can be a
+  // megabyte.
+  let whole = START.len()
+    + keys.iter().map(|name| name.len() + 1).sum::<usize>();
+  if whole <= MAX_MOUNT_FIELD_BYTES {
+    return format!("{START}{})", keys.join(","));
+  }
+  // The room for the names: the end takes the most bytes when the
+  // count it tells has the most digits, which `keys.len()` has.
+  let room = MAX_MOUNT_FIELD_BYTES
+    .saturating_sub(format!(",… (+{}))", keys.len()).len());
+  let mut mountpoint = String::from(START);
+  let mut written = 0;
+  for name in keys {
+    let separator = usize::from(written > 0);
+    if mountpoint.len() + separator + name.len() > room {
+      break;
+    }
+    if written > 0 {
+      mountpoint.push(',');
+    }
+    mountpoint.push_str(name);
+    written += 1;
+  }
+  if written > 0 {
+    mountpoint.push(',');
+  }
+  mountpoint.push_str(&format!("… (+{}))", keys.len() - written));
+  mountpoint
 }
 
 /// What made the loader re-fetch.
@@ -365,15 +425,24 @@ mod tests {
     };
     assert_eq!(loaded.to_string(), ".env?env=app/prod+app2/prod");
     assert_eq!(loaded.mountpoint(), ".env");
-    // The names of keys=, as the path spells them.
+    // The names of keys=, as the canonical path spells them: `+`
+    // between them. The text after the scheme is the path again,
+    // as the watch example loads a changed entry.
     let loaded = Loaded::Environments {
       environments: vec!["app/prod".into()],
       keys: vec!["DB_PASSWORD".into(), "DB_USER".into()],
     };
     assert_eq!(
       loaded.to_string(),
-      ".env?env=app/prod&keys=DB_PASSWORD,DB_USER"
+      ".env?env=app/prod&keys=DB_PASSWORD+DB_USER"
     );
+    let path = crate::CicadaPath::parse(&format!(
+      "{}//{loaded}",
+      crate::SCHEME
+    ))
+    .unwrap();
+    assert_eq!(path.keys(), ["DB_PASSWORD", "DB_USER"]);
+    // The mountpoint keeps the label of a Periphery mount.
     assert_eq!(
       loaded.mountpoint(),
       ".env (keys=DB_PASSWORD,DB_USER)"
@@ -384,6 +453,65 @@ mod tests {
       environments: vec!["app/prod".into()],
     };
     assert_eq!(loaded.to_string(), "app/config.yaml?env=app/prod");
+  }
+
+  /// The mountpoint of a stack with a long `keys=` stays within the
+  /// length that Cicada takes, so the mount is declared: the names
+  /// are written while the next one fits, each one whole, and the
+  /// end tells how many are not written. A mountpoint that fits is
+  /// written whole, up to the last byte. The length is in bytes, as
+  /// Cicada counts it. The `cicada://` path keeps every name.
+  #[test]
+  fn a_keyed_mountpoint_fits_what_cicada_takes() {
+    let stack = |keys: &[String]| Loaded::Environments {
+      environments: vec!["app/prod".into()],
+      keys: keys.to_vec(),
+    };
+    // The most that keys= takes: 1024 names of 1024 bytes.
+    let most = (0..1024)
+      .map(|i| format!("{i:04}{}", "K".repeat(1020)))
+      .collect::<Vec<_>>();
+    let mountpoint = stack(&most).mountpoint();
+    assert!(mountpoint.len() <= MAX_MOUNT_FIELD_BYTES);
+    assert_eq!(
+      mountpoint,
+      format!(".env (keys={},… (+1021))", most[..3].join(","))
+    );
+    assert_eq!(
+      stack(&most).to_string(),
+      format!(".env?env=app/prod&keys={}", most.join("+"))
+    );
+
+    // Names that make a mountpoint of exactly MAX_MOUNT_FIELD_BYTES
+    // bytes: written whole.
+    let names = |last: usize| {
+      ["A".repeat(1021), "B".repeat(1021), "C".repeat(1021)]
+        .into_iter()
+        .chain(["D".repeat(last)])
+        .collect::<Vec<_>>()
+    };
+    let fits = names(1018);
+    let mountpoint = stack(&fits).mountpoint();
+    assert_eq!(mountpoint.len(), MAX_MOUNT_FIELD_BYTES);
+    assert_eq!(mountpoint, format!(".env (keys={})", fits.join(",")));
+    // One byte more: the last name is not written.
+    let over = names(1019);
+    assert_eq!(
+      stack(&over).mountpoint(),
+      format!(".env (keys={},… (+1))", over[..3].join(","))
+    );
+
+    // Two-byte characters: 701 characters, 1401 bytes per name. In
+    // characters the three names fit, in bytes the third does not.
+    let wide = ['a', 'b', 'c']
+      .map(|first| format!("{first}{}", "é".repeat(700)))
+      .to_vec();
+    let mountpoint = stack(&wide).mountpoint();
+    assert!(mountpoint.len() <= MAX_MOUNT_FIELD_BYTES);
+    assert_eq!(
+      mountpoint,
+      format!(".env (keys={},… (+1))", wide[..2].join(","))
+    );
   }
 
   /// One test drives the process wide hub, so publishes cannot

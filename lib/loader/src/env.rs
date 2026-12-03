@@ -11,7 +11,12 @@ use zeroize::Zeroizing;
 use crate::loader;
 
 /// One secret of a loaded environment stack.
+///
+/// `#[non_exhaustive]`: it carries what Cicada sends of a secret,
+/// and a later release can add a field without a break. Read the
+/// fields, or match with `..`.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EnvVar {
   /// The secret name (an env file `NAME`).
   pub name: String,

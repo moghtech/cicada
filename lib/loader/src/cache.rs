@@ -2055,4 +2055,62 @@ mod tests {
       .collect::<Vec<_>>();
     assert_eq!(mountpoints, [".env", ".env (keys=A,B)"]);
   }
+
+  /// A stack with 1024 names in `keys=` (34 KiB of names) is declared
+  /// to Core, and the declaration stays complete: its mountpoint is
+  /// cut to the length Core takes. A mount with a longer one is left
+  /// out of the declaration, so Core would push no change event for
+  /// its environment, and the cache would stop serving every entry.
+  #[test]
+  fn a_keyed_stack_of_many_names_stays_declared() {
+    let names = (0..1024)
+      .map(|i| format!("SECRET_NAME_{i:04}_{}", "X".repeat(16)))
+      .collect::<Vec<_>>();
+    let path = crate::CicadaPath::parse(&format!(
+      "cicada://.env?env=prod&keys={}",
+      names.join("+")
+    ))
+    .unwrap();
+    assert_eq!(path.keys().len(), 1024);
+    let key = Key::Env {
+      environments: path.environments().to_vec(),
+      keys: path.keys().to_vec(),
+    };
+    let cache = Cache::default();
+    assert!(cache.store_env(
+      key,
+      cache.ticket(),
+      EnvForm::File,
+      Some(Zeroizing::new(String::new())),
+      None,
+    ));
+    let mounts = cache.mount_infos();
+    let [mount] = mounts.as_slice() else {
+      panic!("one mount: {mounts:?}");
+    };
+    assert!(
+      cicada_client::api::ws::mount_fits(mount),
+      "a mountpoint of {} bytes",
+      mount.mountpoint.len()
+    );
+    assert!(
+      mount.mountpoint.starts_with(".env (keys=SECRET_NAME_0000_")
+    );
+    assert_eq!(mount.environments, ["prod"]);
+    // The link declares the mount, and the declaration names every
+    // environment: Core subscribes the connection to `prod`.
+    let device = Device::new(
+      cicada_client::device::DeviceConfig {
+        address: String::from("http://127.0.0.1:1"),
+        // Exactly 32 raw bytes: mogh_pki refuses a shorter inline
+        // key.
+        private_key: String::from("the-32-byte-key-of-loader-tests!"),
+        device_name: String::from("keys"),
+        ..Default::default()
+      },
+      cicada_client::device::Shutdown::new(),
+    )
+    .unwrap();
+    assert!(device.link().set_mounts(mounts));
+  }
 }

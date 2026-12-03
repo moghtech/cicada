@@ -1,7 +1,7 @@
 //! The cicada path syntax: `cicada://filesystem/path/inside.yaml`
 //! for a file, `cicada://.env` for the environment stack itself,
 //! `?env=app/prod+eu` for the environments to interpolate with, and
-//! `&keys=A,B` for the secrets of `.env` to load.
+//! `&keys=A+B` for the secrets of `.env` to load.
 //! [CicadaPath] parses the whole, [Target] what is addressed once
 //! the scheme and the query are off.
 
@@ -12,6 +12,9 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, bail};
+use cicada_client::api::read::{
+  KeysRefusal, MAX_KEY_BYTES, MAX_KEYS, check_keys,
+};
 use serde::de::DeserializeOwned;
 
 /// The scheme every cicada path starts with. `cicada://...`,
@@ -38,7 +41,7 @@ pub fn is_cicada_path(path: &str) -> bool {
 /// ```text
 /// cicada://my-app/config.yaml?env=app/prod+eu
 /// cicada://.env?env=app/prod
-/// cicada://.env?env=app/prod&keys=DB_PASSWORD,DB_USER
+/// cicada://.env?env=app/prod&keys=DB_PASSWORD+DB_USER
 /// cicada://fs_01K6.../config.yaml
 /// ```
 ///
@@ -57,15 +60,19 @@ pub fn is_cicada_path(path: &str) -> bool {
 ///   does a second `env=`. A file without one loads as written,
 ///   and `.env` needs at least one. Any other parameter is an
 ///   error.
-/// - For `.env`, `keys=` selects the secrets to load, with `,`
+/// - For `.env`, `keys=` selects the secrets to load, with `+`
 ///   between their names (`key=` is a second spelling). Cicada sends
 ///   only these secrets. A change of a different secret does not
 ///   change the entry, and does not give a change notification. If
 ///   the environments do not have a secret that `keys=` names, the
 ///   load gives an error. `keys=` on a file is an error, because
 ///   Cicada interpolates a file with all secrets of its
-///   environments. A secret with `,` or `&` in its name cannot be in
-///   the list.
+///   environments. A secret with `+`, `,` or `&` in its name cannot
+///   be in the list.
+/// - `,` between the names works too, as in the `keys=` of a
+///   Periphery mount spec, but not in a comma separated path list
+///   such as `mogh_config`'s `CONFIG_PATHS`: the list cuts the path
+///   at the `,`. Write `+` there.
 /// - Surrounding whitespace is ignored.
 ///
 /// Environments form a tree and a child inherits its parents, so
@@ -78,8 +85,9 @@ pub fn is_cicada_path(path: &str) -> bool {
 /// environments apart.
 ///
 /// [Display](fmt::Display) writes the path back in its canonical
-/// spelling (`cicada://`, `?env=a+b` and `&keys=` with the names
-/// in alphabetical sequence), which parses to the same path.
+/// spelling (`cicada://`, `?env=a+b` and `&keys=a+b` with the names
+/// in alphabetical sequence), which parses to the same path, also
+/// in a comma separated path list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CicadaPath {
   target: Target,
@@ -127,7 +135,7 @@ impl CicadaPath {
       if KEYS_PARAMS.contains(&key) {
         if keys.is_some() {
           bail!(
-            "Invalid cicada path {trimmed:?}: keys= is given two times; give all names in one keys=, with ',' between them"
+            "Invalid cicada path {trimmed:?}: keys= is given two times; give all names in one keys=, with '+' between them"
           );
         }
         keys = Some(parse_keys(key, value).with_context(|| {
@@ -140,7 +148,7 @@ impl CicadaPath {
         "env" | "envs" | "environment" | "environments"
       ) {
         bail!(
-          "Invalid cicada path {trimmed:?}: unknown query parameter {key:?}; the parameters are `env` (`?env=app/prod+eu`) and, for `.env`, `keys` (`&keys=DB_PASSWORD,DB_USER`). {QUESTION_MARK_IN_NAME}"
+          "Invalid cicada path {trimmed:?}: unknown query parameter {key:?}; the parameters are `env` (`?env=app/prod+eu`) and, for `.env`, `keys` (`&keys=DB_PASSWORD+DB_USER`). {QUESTION_MARK_IN_NAME}"
         );
       }
       environments.extend(
@@ -248,7 +256,9 @@ impl fmt::Display for CicadaPath {
       } else {
         '&'
       };
-      write!(f, "{separator}keys={}", self.keys.join(","))?;
+      // `+`, not `,`: the path stays whole in a comma separated
+      // path list (mogh_config's `CONFIG_PATHS`).
+      write!(f, "{separator}keys={}", self.keys.join("+"))?;
     }
     Ok(())
   }
@@ -258,29 +268,23 @@ impl fmt::Display for CicadaPath {
 /// `.env`, the same as in an environment mount spec of Periphery.
 const KEYS_PARAMS: [&str; 2] = ["keys", "key"];
 
-/// The maximum number of names in `keys=`. Cicada rejects a read
-/// with more names.
-const MAX_KEYS: usize = 1024;
-
-/// The maximum length of a name in `keys=`, in bytes. No secret has
-/// a longer name, and Cicada rejects a read with such a name.
-const MAX_KEY_BYTES: usize = 1024;
-
 /// Reads the names of `keys=` (or `key=`, the parameter `param`):
-/// the names of secrets in Cicada, with `,` between them. The result
-/// is in alphabetical sequence and has each name one time. As a
-/// result, `keys=B,A` and `keys=A,B` are the same entry of the cache.
+/// the names of secrets in Cicada, with `+` (or `,`) between them.
+/// The result is in alphabetical sequence and has each name one
+/// time. As a result, `keys=B+A`, `keys=A+B` and `keys=A,B` are the
+/// same entry of the cache.
 ///
-/// These values are errors: no name, more than [MAX_KEYS] names, a
-/// name of more than [MAX_KEY_BYTES] bytes, and a name that an env
-/// file cannot have. `.env` is an env file, and the file cannot
-/// have a line for such a name.
+/// These values are errors: no name, a list that Cicada rejects in
+/// the `keys` of a read ([check_keys]: more than [MAX_KEYS] names, a
+/// name of more than [MAX_KEY_BYTES] bytes, a name with a NUL
+/// character), and a name that an env file cannot have. `.env` is an
+/// env file, and the file cannot have a line for such a name.
 fn parse_keys(
   param: &str,
   value: &str,
 ) -> anyhow::Result<Vec<String>> {
   let mut names = value
-    .split(',')
+    .split(['+', ','])
     .map(str::trim)
     .filter(|name| !name.is_empty())
     .map(String::from)
@@ -289,23 +293,26 @@ fn parse_keys(
   names.dedup();
   if names.is_empty() {
     bail!(
-      "{param}= gives no name; give the names of the secrets with ',' between them, or remove {param}= to load all secrets of the environments"
+      "{param}= gives no name; give the names of the secrets with '+' between them, or remove {param}= to load all secrets of the environments"
     );
   }
-  if names.len() > MAX_KEYS {
-    bail!(
-      "{param}= gives {} names; the maximum is {MAX_KEYS}",
-      names.len()
-    );
-  }
-  // The name is not in the message: it is too long for a line.
-  if let Some(name) =
-    names.iter().find(|name| name.len() > MAX_KEY_BYTES)
-  {
-    bail!(
-      "{param}= has a name of {} bytes; no secret has a name of more than {MAX_KEY_BYTES} bytes",
-      name.len()
-    );
+  // The rules of Cicada for the keys of a read. The name is not in
+  // the message: it is too long for a line, or it has a NUL
+  // character.
+  if let Err(refusal) = check_keys(&names) {
+    match refusal {
+      KeysRefusal::TooMany(count) => {
+        bail!(
+          "{param}= gives {count} names; the maximum is {MAX_KEYS}"
+        )
+      }
+      KeysRefusal::TooLong(bytes) => bail!(
+        "{param}= has a name of {bytes} bytes; no secret has a name of more than {MAX_KEY_BYTES} bytes"
+      ),
+      KeysRefusal::Nul => bail!(
+        "{param}= has a name with a NUL character; no secret has one"
+      ),
+    }
   }
   if let Some(name) = names
     .iter()
@@ -570,14 +577,16 @@ mod tests {
     }
   }
 
-  /// `keys=` selects secrets of `.env`. The names are in
-  /// alphabetical sequence and each one time. As a result, two
-  /// spellings of one selection are one path. `key=` is a second
-  /// spelling.
+  /// `keys=` selects secrets of `.env`, with `+` between the names,
+  /// or `,`. The names are in alphabetical sequence and each one
+  /// time. As a result, all spellings of one selection are one path.
+  /// `key=` is a second spelling. The canonical spelling has `+`, so
+  /// that a comma separated path list (mogh_config's `CONFIG_PATHS`)
+  /// does not cut the path.
   #[test]
   fn keys_select_secrets_of_env() {
     let path = CicadaPath::parse(
-      "cicada://.env?env=app/prod&keys= DB_USER ,DB_PASSWORD,,DB_USER",
+      "cicada://.env?env=app/prod&keys= DB_USER +DB_PASSWORD++DB_USER",
     )
     .unwrap();
     assert!(path.is_env_file());
@@ -585,19 +594,23 @@ mod tests {
     assert_eq!(path.keys(), ["DB_PASSWORD", "DB_USER"]);
     assert_eq!(
       path.to_string(),
-      "cicada://.env?env=app/prod&keys=DB_PASSWORD,DB_USER"
+      "cicada://.env?env=app/prod&keys=DB_PASSWORD+DB_USER"
     );
+    assert!(!path.to_string().contains(','));
     assert_eq!(path.to_string().parse::<CicadaPath>().unwrap(), path);
-    // The other sequence, the other spelling, `keys=` before `env=`.
+    // The other sequence, `,` as in a Periphery mount spec, the two
+    // mixed, the other spelling, `keys=` before `env=`.
     for spelling in [
+      "cicada://.env?env=app/prod&keys=DB_USER+DB_PASSWORD",
       "cicada://.env?env=app/prod&keys=DB_USER,DB_PASSWORD",
-      "cicada://.env?key=DB_PASSWORD,DB_USER&env=app/prod",
+      "cicada://.env?env=app/prod&keys=DB_USER,DB_PASSWORD+DB_USER",
+      "cicada://.env?key=DB_PASSWORD+DB_USER&env=app/prod",
     ] {
       assert_eq!(CicadaPath::parse(spelling).unwrap(), path);
     }
     // Names with the characters a secret name can have.
     let path = CicadaPath::parse(
-      "cicada://.env?env=a&keys=DATABASE.ADDRESS,a/b",
+      "cicada://.env?env=a&keys=DATABASE.ADDRESS+a/b",
     )
     .unwrap();
     assert_eq!(path.keys(), ["DATABASE.ADDRESS", "a/b"]);
@@ -622,6 +635,7 @@ mod tests {
     for (path, expected) in [
       ("cicada://.env?env=a&keys=", "keys= gives no name"),
       ("cicada://.env?env=a&key= ,", "key= gives no name"),
+      ("cicada://.env?env=a&keys=+ +", "keys= gives no name"),
       (
         "cicada://.env?env=a&keys=A&keys=B",
         "keys= is given two times",
@@ -665,6 +679,16 @@ mod tests {
         .unwrap_err()
     );
     assert!(message.contains("gives 1025 names"), "{message}");
+    // A name with a NUL character, which an env file could hold:
+    // Cicada rejects a read with it. The name is not in the message.
+    let path = "cicada://.env?env=a&keys=A,B\0C";
+    let message =
+      format!("{:#}", CicadaPath::parse(path).unwrap_err());
+    assert!(
+      message.contains("keys= has a name with a NUL character")
+        && !message.contains("B\0C"),
+      "{message}"
+    );
   }
 
   /// A file whose name holds a `?` can't be named: the query starts

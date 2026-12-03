@@ -200,7 +200,12 @@ pub struct Env {
 /// What the loader does when loaded configuration changes on Core
 /// (`CICADA_EXIT_ON_CHANGE`): nothing, a shutdown ending in an exit
 /// with a code, or a signal.
+///
+/// `#[non_exhaustive]`: the setting has gained a kind of value
+/// before (the signal names), and a later release can add one
+/// without a break. Match it with a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ExitOnChange {
   #[default]
   Off,
