@@ -160,7 +160,7 @@ func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaReques
 		MarkdownDescription: "The [Mogh supporter key](https://mogh.tech/supporter) of this Cicada Core, which shows " +
 			"the supporter badge in the UI: one per Core, set over Core's `/supporter` api as the Supporter settings tab in " +
 			"the UI sets it. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
-			"The key is an [app secret](https://mogh.tech/cicada/docs/encryption#app-secrets): stored encrypted " +
+			"The key is an [app secret](https://docs.mogh.tech/cicada/docs/encryption#app-secrets): stored encrypted " +
 			"under the app key, and never read back. `key` is kept in the state (sensitive) to tell when it changes; " +
 			"`key_wo` keeps it out. What Core reads back is the supporter the stored key names (`name`, `tier`, " +
 			"`key_id`, ...), so a key replaced on the Supporter settings tab shows as a resource to create again (the " +

@@ -4,9 +4,9 @@ Secure configuration distribution.
 
 🦗 [See the docs](https://mogh.tech/cicada)
 
-🦗 [Setup Cicada Core](https://mogh.tech/cicada/docs/setup)
+🦗 [Setup Cicada Core](https://docs.mogh.tech/cicada/docs/setup)
 
-🦗 [Connect your devices](https://mogh.tech/cicada/docs/setup/connect-devices)
+🦗 [Connect your devices](https://docs.mogh.tech/cicada/docs/setup/connect-devices)
 
 ## About
 

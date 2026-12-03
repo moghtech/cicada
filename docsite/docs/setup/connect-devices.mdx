@@ -493,7 +493,7 @@ Devices like Periphery hold one websocket to Cicada (`/ws`) which carries its AP
 - Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../delivery/application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
 - **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
 
-See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
+See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for every option.
 
 ### HTTP transport fallback
 
@@ -504,6 +504,7 @@ default_transport = "http"     # CICADA_DEFAULT_TRANSPORT, default "ws"
 default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll at this rate
 ```
 
+- Both transports use the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, unless `NO_PROXY` names Cicada. The websocket supports `http://` proxies only.
 - HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default.
 - **Last seen** is tracked either way, so http-only devices still surface liveness where the websocket cannot connect, without the _connected_ badge then. The websocket is still tried in the background, and carries push wakes and the badge when it does connect.
 

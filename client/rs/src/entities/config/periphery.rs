@@ -224,7 +224,7 @@ pub struct PeripheryConfig {
   ///   "app/prod|kind=kubernetes|secret=app",        # the Kubernetes Secret app, in the namespace of the pod
   /// ]
   /// ```
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/mounts#environment-mounts>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/mounts#environment-mounts>
   ///
   /// In `CICADA_ENVIRONMENTS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
@@ -255,7 +255,7 @@ pub struct PeripheryConfig {
   ///   "app5|kind=kubernetes|configmap=app5|env=app/prod", # the Kubernetes ConfigMap app5
   /// ]
   /// ```
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/mounts#filesystem-mounts>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/mounts#filesystem-mounts>
   ///
   /// In `CICADA_FILESYSTEMS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
@@ -291,7 +291,7 @@ pub struct PeripheryConfig {
   ///   "app/prod|rollout=deployment/app",                 # roll the Deployment that reads the Secret or volume
   /// ]
   /// ```
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/change-hooks>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/change-hooks>
   ///
   /// In `CICADA_HOOKS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
@@ -319,7 +319,7 @@ pub struct PeripheryConfig {
   /// the swarm and restarts services through it, and does not start with
   /// a value that Periphery cannot read.
   /// Also read as `docker_host`.
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api>
   ///
   /// Default: empty. Periphery reads `CONTAINER_HOST`, then
   /// `DOCKER_HOST`, then uses the first socket it finds:
@@ -374,7 +374,7 @@ pub struct PeripheryConfig {
   /// `*` is all namespaces. A workload can get all that this device can
   /// read in Cicada. Give the device access only to the data of these
   /// namespaces.
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps>
   ///
   /// Default: empty (Periphery reads no workloads)
   #[serde(default)]
@@ -393,7 +393,7 @@ pub struct PeripheryConfig {
   /// have a different name.
   /// The name has ASCII letters, digits, `-`, `_` and `.`. It starts with a
   /// letter or a digit, and has 64 characters at most.
-  /// Docs: <https://mogh.tech/cicada/docs/delivery/swarm#swarm-secrets>
+  /// Docs: <https://docs.mogh.tech/cicada/docs/delivery/swarm#swarm-secrets>
   ///
   /// Default: empty (Periphery is not a secret driver)
   #[serde(default)]

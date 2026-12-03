@@ -108,7 +108,7 @@ export default function Topbar({
         </Box>
         {/* Core's api docs: on Core, which in dev isn't this origin. */}
         <TopbarLink to={`${CICADA_BASE_URL}/docs`}>API</TopbarLink>
-        <TopbarLink to="https://mogh.tech/cicada/docs/intro">Docs</TopbarLink>
+        <TopbarLink to="https://docs.mogh.tech/cicada/docs/intro">Docs</TopbarLink>
         {version && (
           <TopbarLink to="https://github.com/moghtech/cicada/releases">
             v{version}

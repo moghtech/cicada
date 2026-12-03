@@ -3,35 +3,22 @@
 ###########################
 
 ## This is the offical "Default" config file for Cicada Periphery.
-## It serves as documentation for the meaning of the fields.
 ## It is located at `https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml`.
 
 ## All fields with a "Default" provided are optional. If they are
 ## left out of the file, the "Default" value will be used.
 
-## Most fields can also be configured using environment variables
-## (the `Env:` lines below), which override the values set in this
-## file. Every variable can also be given as a file, eg.
-## CICADA_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key (a docker
-## secret): its contents, trimmed, win over the plain variable
-## (CICADA_PRIVATE_KEY_FILE names the key file itself). A variable
-## left blank counts as unset (the value in this file stays).
-## A list field takes a separated variable (`,`, or `;` and newlines
-## for the mount and hook specs, which hold commas): each entry is
-## trimmed, blank ones are dropped.
-## A variable with a second name (CICADA_CONFIG_PATH for
-## CICADA_CONFIG_PATHS, CICADA_HOOK for CICADA_HOOKS, ...) set under
-## both: the full name is used, the other ignored with a warning,
-## unless the full name is set but blank.
+## The environment variables (the `Env:` lines) override this file.
+## Each one also has a `_FILE` form, the path of a file with its value.
+## Docs: https://docs.mogh.tech/cicada/docs/setup#configuration
 
 ## Can also use JSON or YAML if preferred. You can convert here:
 ##   - YAML: https://it-tools.tech/toml-to-yaml
 ##   - JSON: https://it-tools.tech/toml-to-json
 
-## The address of Cicada. Must be reachable from this host.
-## Requests are signed for the host of this address, so it also has
-## to be one Cicada is configured with: its `host`, or one of its
-## `extra_hosts`.
+## The address of Cicada. Must match the `host` of Cicada, or one of
+## its `extra_hosts`.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#core-address
 ## Env: CICADA_ADDRESS
 ## Required.
 address = "https://cicada.example.com"
@@ -42,484 +29,217 @@ address = "https://cicada.example.com"
 tls_insecure_skip_verify = false
 
 ## Timeout in seconds for establishing connections to Cicada.
-## Keep this low, filesystem operations hang for up to this long
-## when Cicada is unreachable. At least 1 (0 is refused at startup).
 ## Env: CICADA_CONNECT_TIMEOUT_SECS
 ## Default: 5
 # connect_timeout_secs = 5
 
 ## Timeout in seconds for requests to Cicada.
-## Keep this low, filesystem operations hang for up to this long
-## when Cicada is unresponsive. At least 1 (0 is refused at startup).
 ## Env: CICADA_REQUEST_TIMEOUT_SECS
 ## Default: 10
 # request_timeout_secs = 10
 
-## Which transport mount syncs ride by default: "ws" (realtime
-## websocket, changes pushed to the device) or "http" (plain
-## signed requests, for deployments whose proxies cannot carry
-## websockets). Individual mounts override with the `transport=`
-## spec parameter. With "http", the websocket is still attempted
-## for liveness / push wakes, but startup no longer requires it,
-## and mounts fall back to their `sync` interval while it is
-## down — consider a shorter `default_sync_interval` then.
-## Both reach Core through the proxy HTTPS_PROXY / HTTP_PROXY /
-## ALL_PROXY name, unless NO_PROXY names Core; the websocket takes
-## an http:// proxy only (https:// or socks: NO_PROXY or "http").
-## A value that Periphery cannot read as a transport is an error:
-## Periphery does not start.
+## How mounts sync by default: "ws" (changes are pushed) or "http"
+## (changes are polled, if a proxy cannot carry websockets).
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#http-transport-fallback
 ## Env: CICADA_DEFAULT_TRANSPORT
 ## Default: "ws"
 # default_transport = "ws"
 
-## Treat the Core websocket as dead after this many seconds
-## without any inbound frame, and reconnect. Core pings every
-## 20s, so the default tolerates two missed pings.
+## Reconnect the websocket after this many seconds without any
+## message from Cicada, which pings every 20s.
 ## Env: CICADA_WS_SILENCE_TIMEOUT_SECS
 ## Default: 50
 # ws_silence_timeout_secs = 50
 
-## Maximum backoff in seconds between Core websocket reconnect
-## attempts (the backoff starts at 1s and doubles).
+## Maximum seconds between websocket reconnect attempts.
 ## Env: CICADA_WS_RECONNECT_MAX_BACKOFF_SECS
 ## Default: 300
 # ws_reconnect_max_backoff_secs = 300
 
-## After a pushed change notification, wait this many milliseconds
-## before syncing, so a burst of changes collapses into one sync.
+## Wait this long after a pushed change before syncing, so a burst of
+## changes is one sync.
 ## Env: CICADA_SYNC_DEBOUNCE_MS
 ## Default: 500
 # sync_debounce_ms = 500
 
-## After a mount's contents changed, wait this many milliseconds for
-## the other mounts a change hook selects to catch up, so an app with
-## several mounts is restarted once per change wave rather than once
-## per mount. The wait restarts with every further change and runs
-## out at five times this value at the latest. Two mounts syncing
-## against a slow Core can still straddle it. Individual hooks
-## override it with `debounce=`, which takes a duration (`500ms`,
-## `2s`; a bare number is seconds).
+## Wait this long after a mount changed before running its hooks, so
+## several changed mounts are one restart. Hooks override it with
+## `debounce=`.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/change-hooks#common-parameters
 ## Env: CICADA_HOOK_DEBOUNCE_MS
 ## Default: 1000
 # hook_debounce_ms = 1000
 
-## The device's private key, an Ed25519 key which signs its requests
-## to Cicada Core (`openssl genpkey -algorithm ed25519` makes one).
-## If using `file:/path/to/file` and the file doesn't exist yet,
-## Periphery will generate and write new key to the path. An existing
-## key file is never replaced: one holding no Ed25519 key stops
-## Periphery at startup. So does a path given without `file:`: it
-## would be taken for the key itself. An inline key is PKCS#8 (PEM
-## or base64 DER) or exactly 32 raw bytes: a shorter raw value,
-## which anyone could find from the public key, stops it too.
-## Env: CICADA_PRIVATE_KEY, or CICADA_PRIVATE_KEY_FILE=<path> (the
-## same as file:<path>, and wins when both are set)
+## The Ed25519 private key of the device. With `file:<path>`, Periphery
+## generates the key if the file does not exist.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#device-keys
+## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
 ## Default: "file:/etc/cicada/keys/cperiphery.key"
-## (the Docker images override this to "file:/config/keys/cperiphery.key")
+## (Docker images: "file:/config/keys/cperiphery.key")
 private_key = "file:/etc/cicada/keys/cperiphery.key"
 
-## Rotate the device key pair on its own once the key is this old,
-## counted from when Core added it to the device (by Core's clock).
-## The new public key is registered on Core (signed with the current
-## key) and verified before the switch, then the old key is retired
-## (signed with the new one); an interrupted rotation resumes on the
-## next start. The age is checked at every start (so a short lived
-## periphery with auto_shutdown still rotates) and hourly after.
-## Only for a `file:` private key (or CICADA_PRIVATE_KEY_FILE) in a
-## writable directory.
-## Admins can also trigger a rotation from the device page.
-## Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax.
-## Minimum: 60s
+## Rotate the device key once it is this old (`12h`, `30d`).
+## Needs a `file:` private key in a writable directory.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#key-rotation
 ## Env: CICADA_KEY_ROTATION_INTERVAL
-## When the device's keys expire on Core (key max age), the key also
-## rotates once a third of the key's lifetime is left, whether or not
-## this is set.
 ## Default: "" (disabled)
 # key_rotation_interval = "30d"
 
-## Make Onboarding Keys in Access page.
-## Not needed if device is already onboarded.
-## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE (the
-## file wins when both are set)
+## Register the device with this onboarding key on first start.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#onboard-with-an-onboarding-key
+## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE
 ## Default: none
 # onboarding_key = "O_MYKEY_O"
 
-## Or onboard with a platform token Core trusts, through a trusted
-## issuer rule an onboarding key is bound to: a Kubernetes pod's
-## projected service account token, say. The token itself, or
-## file:<path> to read it at every onboarding (the platform rotates
-## it). One of onboarding_key and onboarding_token.
-## Env: CICADA_ONBOARDING_TOKEN, or CICADA_ONBOARDING_TOKEN_FILE
-## (names the file, the same as file:<path>)
+## Or register it with a platform token, such as the service account
+## token of a Kubernetes pod.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#onboard-with-a-platform-token
+## Env: CICADA_ONBOARDING_TOKEN or CICADA_ONBOARDING_TOKEN_FILE
 ## Default: none
 # onboarding_token = "file:/var/run/secrets/cicada/token"
 
-## A single-use recovery key from the device page (Recovery keys),
-## for when the device's own key no longer authenticates (expired,
-## lost, or replaced), or the device was created without a key:
-## Periphery then generates a new key pair and the recovery key
-## makes it the device's only key on Core.
-## Ignored (with a warning to remove it) while the device key works.
-## Needs a `file:` private_key.
-## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE (the file
-## wins when both are set)
+## Give an existing device a new key with this single-use recovery key.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#recovery-keys
+## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE
 ## Default: none
 # recovery_key = "R_MYKEY_R"
 
-## When onboarding, create the device with this name.
-## Not needed if device is already onboarded.
+## The name of the device. Used only when onboarding.
 ## Env: CICADA_DEVICE_NAME
 ## Default: "" (onboarding needs one)
 # device_name = "my-device"
 
-## When onboarding, create the device with this source ip whitelist:
-## CIDR ranges or bare ips Core accepts this device's requests from.
-## Leave empty to inherit the onboarding key's whitelist.
-## Not needed if device is already onboarded; admins change it on Core.
+## The source IPs that the device can connect from. Used only when
+## onboarding.
+## Docs: https://docs.mogh.tech/cicada/docs/access-control#source-ip-whitelists
 ## Env: CICADA_DEVICE_CIDR_WHITELIST (comma separated)
 ## Default: [] (the onboarding key's whitelist)
 # device_cidr_whitelist = ["10.0.0.0/8"]
 
-## Environment mounts. Periphery writes the secrets of one or more
-## environments on this device, and keeps them in sync. Each entry is a
-## mount spec: `<environments>|<parameter>=<value>|...`.
-## - Environments: by path or id, with `,` or `+` between them. A child
-##   environment includes the secrets of its parents.
-## - `kind`: `dir` (default) writes one file for each secret, `file`
-##   writes one `.env` file, `kubernetes` writes a Kubernetes Secret.
-## - Other parameters: `local`, `uid`, `gid`, `mode`, `keys`, `sync`,
-##   `transport` and `clear`. With `kind=kubernetes`, also `secret`,
-##   `namespace` and `secret_type`.
-##
-## Example:
-##
-## ```
-## environments = [
-##   "app/prod",                                   # one file for each secret of app/prod (and app), in /run/cicada/app/prod/
-##   "env1,env2|local=app2|uid=1000",              # env1 and env2 merged (env2 wins), in /run/cicada/app2/, owned by uid 1000
-##   "app/prod|kind=file|local=app.env",           # the .env file /run/cicada/app.env
-##   "app/prod|keys=DB_PASSWORD,DB_USER|local=db", # only these two secrets, in /run/cicada/db/
-##   "app/prod|kind=kubernetes|secret=app",        # the Kubernetes Secret app, in the namespace of the pod
-## ]
-## ```
-## Docs: https://mogh.tech/cicada/docs/delivery/mounts#environment-mounts
-## Env: CICADA_ENVIRONMENTS (specs separated by `;` or newlines)
+## Write the secrets of environments on this device.
+## Example: ["app/prod", "app/prod|keys=DB_PASSWORD,DB_USER|local=db"]
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/mounts#environment-mounts
+## Env: CICADA_ENVIRONMENTS (separated by `;` or newlines)
 ## Default: []
 environments = []
 
-## Filesystem mounts. Periphery writes the files of a Cicada filesystem
-## on this device, and keeps them in sync. Each entry is a mount spec:
-## `<filesystem>|<parameter>=<value>|...`.
-## - `kind`: `tmpfs` (default) writes the files to a directory in
-##   memory, `fuse` serves them live from Cicada (host binary only),
-##   `kubernetes` writes a Kubernetes Secret or ConfigMap.
-## - `env`: the environments that interpolate the templates, with `,`
-##   or `+` between them. Without `env`, the templates get no secrets.
-## - Other parameters: `local`, `remote`, `uid`, `gid`, `rw`,
-##   `interpolated`, `allow`, `sync`, `transport` and `clear`. With
-##   `kind=kubernetes`, also `secret`, `configmap`, `namespace` and
-##   `secret_type`.
-##
-## Example:
-##
-## ```
-## filesystems = [
-##   "app1",                                             # tmpfs at /run/cicada/app1
-##   "app2|local=/custom/app2|uid=1000|rw=true",         # at /custom/app2, owned by uid 1000, local edits synced back to Cicada
-##   "app3|env=app/prod",                                # templates interpolated with the secrets of app/prod (and app)
-##   "netbird|remote=conf/config.yaml",                  # one file, at /run/cicada/netbird/config.yaml
-##   "app4|kind=fuse|local=/custom/app4",                # served live over FUSE at /custom/app4
-##   "app5|kind=kubernetes|configmap=app5|env=app/prod", # the Kubernetes ConfigMap app5
-## ]
-## ```
-## Docs: https://mogh.tech/cicada/docs/delivery/mounts#filesystem-mounts
-## Env: CICADA_FILESYSTEMS (specs separated by `;` or newlines)
+## Write the files of Cicada filesystems on this device.
+## Example: ["app1", "app2|env=app/prod|uid=1000"]
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/mounts#filesystem-mounts
+## Env: CICADA_FILESYSTEMS (separated by `;` or newlines)
 ## Default: []
 filesystems = []
 
-## Change hooks. Periphery runs a hook after the contents of a mount
-## change, so that the application that reads the mount reloads or
-## restarts. An application that embeds `cicada_loader` gets the changes
-## itself. Each entry is a hook spec:
-## `<mounts>|<action>=<target>|<parameter>=<value>|...`.
-## - Mounts: a filesystem name, an environment mount (`app/prod`, or
-##   `app+prod` for several environments), a local path, a Kubernetes
-##   object (`<namespace>/<name>`), or `*` for all. Use `,` between
-##   two of them.
-## - Action, exactly one: `container=` (a container), `service=` (a
-##   Docker Swarm service), `rollout=` (a Kubernetes workload), `http=`
-##   (a request), `exec=` (a command), or `process=` (a signal to a
-##   process).
-## - Common parameters: `debounce=` (default: `hook_debounce_ms`) and
-##   `retries=` (default: 3).
-##
-## Example:
-##
-## ```
-## hooks = [
-##   "app+prod|container=app",                          # restart the container 'app' when the app+prod mount changes
-##   "app+prod,app-config|container=app|signal=HUP",    # send it SIGHUP instead, when one of the two mounts changes
-##   "*|container=label:cicada.reload=true|signal=HUP", # each container with that label, when a mount changes
-##   "app+prod|service=mystack_app",                    # restart the Swarm service 'app' of the stack 'mystack'
-##   "prometheus|http=http://prometheus:9090/-/reload", # a reload endpoint
-##   "nginx|exec=systemctl reload nginx",               # on a host, with no container
-##   "app|process=app|signal=HUP",                      # a sidecar in the PID namespace of the app
-##   "app/prod|rollout=deployment/app",                 # roll the Deployment that reads the Secret or volume
-## ]
-## ```
-## Docs: https://mogh.tech/cicada/docs/delivery/change-hooks
-## Env: CICADA_HOOKS (specs separated by `;` or newlines)
+## Restart or reload applications when their mounts change.
+## Example: ["app+prod|container=app", "nginx|exec=systemctl reload nginx"]
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/change-hooks
+## Env: CICADA_HOOKS (separated by `;` or newlines)
 ## Default: []
 hooks = []
 
-## Periphery reports each change hook run to Core right after it
-## finishes, for the device page's hook log: the hook, the change,
-## the attempt, its duration, what the action reported and what it
-## failed with, as redacted as the periphery's own log lines. Set
-## this to turn the reports off; the runs then show in the
-## periphery's log alone.
+## Do not report the hook runs to Cicada.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/change-hooks#run-history
 ## Env: CICADA_DISABLE_HOOK_REPORTS
 ## Default: false
 # disable_hook_reports = false
 
-## Where the container engine's API is for `container=` and `service=`
-## hooks. Docker serves this API, and Podman serves it as its
-## compatibility API (`podman.socket`). In DOCKER_HOST / CONTAINER_HOST
-## syntax: `unix:///var/run/docker.sock`,
-## `unix:///run/podman/podman.sock`, or `tcp://socket-proxy:2375`.
-## Access to the engine socket is the same as root access on the host.
-## A socket proxy can permit only the restarts. A `service=` hook must
-## get to a Swarm manager. Individual hooks override this with `host=`.
-## A Swarm secret driver (`swarm_secret_driver`) reads the secrets of
-## the swarm and restarts services through it, and does not start with
-## a value that Periphery cannot read.
-## Also read as `docker_host`.
-## Docs: https://mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api
+## The API of the container engine (Docker or Podman), for `container=`
+## and `service=` hooks and the Swarm secret driver.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api
 ## Env: CICADA_CONTAINER_HOST (or CICADA_DOCKER_HOST)
-## Default: empty. Periphery reads CONTAINER_HOST, then DOCKER_HOST,
-## then uses the first socket it finds: /var/run/docker.sock,
-## /run/podman/podman.sock, or the rootless Podman socket.
-# container_host = ""
+## Default: empty (CONTAINER_HOST, DOCKER_HOST, or the socket it finds)
+# container_host = "unix:///var/run/docker.sock"
 
-## The Kubernetes API server, for `kind=kubernetes` mounts, the objects
-## that workloads declare (`kubernetes_discover`), `rollout=` hooks and
-## token reviews, as a base url (`https://10.96.0.1:443`).
+## The url of the Kubernetes API server.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps
 ## Env: CICADA_KUBERNETES_API
-## Default: empty, the cluster the pod runs in (KUBERNETES_SERVICE_HOST
-## and KUBERNETES_SERVICE_PORT)
-# kubernetes_api = ""
+## Default: empty (the cluster of the pod)
+# kubernetes_api = "https://10.96.0.1:443"
 
-## The file holding the bearer token the Kubernetes API is called with,
-## read on every request so a rotated projected service account token
-## is always current.
+## The file with the bearer token for the Kubernetes API.
 ## Env: CICADA_KUBERNETES_TOKEN_PATH
 ## Default: "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # kubernetes_token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-## The CA bundle the Kubernetes API server's certificate is verified
-## with, when the file exists: its certificates are then the only
-## roots trusted, as for kubectl. Without the file, the system's
-## roots (and the custom CAs) are.
+## The CA bundle that verifies the Kubernetes API server.
 ## Env: CICADA_KUBERNETES_CA_PATH
 ## Default: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 # kubernetes_ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
-## The namespace of the Secrets and workloads named without one.
+## The namespace of the objects and workloads named without one.
 ## Env: CICADA_KUBERNETES_NAMESPACE
-## Default: empty, the pod's own
-## (/var/run/secrets/kubernetes.io/serviceaccount/namespace)
-# kubernetes_namespace = ""
+## Default: empty (the namespace of the pod)
+# kubernetes_namespace = "apps"
 
-## The namespaces in which Periphery reads the annotations of
-## Deployments, StatefulSets, DaemonSets, CronJobs and Jobs. A workload
-## gives the mount specs of its Secrets and ConfigMaps in the annotations
-## `cicada.moghtech.com/environments` and
-## `cicada.moghtech.com/filesystems`. Periphery makes these objects and
-## keeps them in sync. No mount spec is necessary in this configuration
-## for them. With `cicada.moghtech.com/restart: "true"`, Periphery also
-## restarts the workload when its objects change.
-## `*` is all namespaces. A workload can get all that this device can
-## read in Cicada. Give the device access only to the data of these
-## namespaces.
-## Docs: https://mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps
+## Make the Secrets and ConfigMaps that the workloads of these namespaces
+## declare in their annotations. `*` is all namespaces.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps
 ## Env: CICADA_KUBERNETES_DISCOVER
-## Default: empty (Periphery reads no workloads)
+## Default: [] (disabled)
 # kubernetes_discover = ["apps"]
 
-## The name of the Docker Swarm secret driver that this Periphery is.
-## Periphery opens the socket `<swarm_plugin_directory>/<name>.sock`. A
-## Swarm secret with `driver: <name>` then gets its value from Periphery.
-## The labels of the secret give its source: `cicada.environment` and
-## `cicada.secret`, or `cicada.filesystem` and `cicada.file`. No mount
-## spec is necessary in this configuration. With the label
-## `cicada.restart: "true"`, Periphery restarts the services that use
-## the secret when its value changes, and when a deploy gives it labels
-## with a new source (after the first sync of that source).
-## Operate Periphery on each manager node. Each Periphery on a node must
-## have a different name.
-## The name has ASCII letters, digits, `-`, `_` and `.`. It starts with a
-## letter or a digit, and has 64 characters at most.
-## Docs: https://mogh.tech/cicada/docs/delivery/swarm#swarm-secrets
+## Act as the Docker Swarm secret driver with this name.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/swarm#swarm-secrets
 ## Env: CICADA_SWARM_SECRET_DRIVER
-## Default: empty (Periphery is not a secret driver)
+## Default: empty (disabled)
 # swarm_secret_driver = "cicada"
 
-## The directory where the container engine looks for the sockets of
-## its plugins. Periphery does not make this directory.
+## The directory where the container engine finds its plugins.
 ## Env: CICADA_SWARM_PLUGIN_DIRECTORY
-## Default: `/run/docker/plugins`
+## Default: "/run/docker/plugins"
 # swarm_plugin_directory = "/run/docker/plugins"
 
-## The reconcile interval for tmpfs and environment mounts
-## which do not specify their own `sync` parameter: the maximum
-## staleness bound. Changes normally arrive as pushed change
-## notifications over the Core websocket and sync within a second;
-## a full sync additionally runs at least this often to cover
-## anything push cannot detect (external secret providers whose
-## state cannot be fingerprinted, a dropped notification). Mounts
-## on environments with such volatile external secrets may want a
-## shorter per-mount `sync=` again.
-## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
-## A value in a different syntax, or a time of zero, is an error:
-## Periphery does not start.
+## Run a full sync of each mount at least this often (`30s`, `5m`).
+## Mounts override it with `sync=`.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/mounts#syncing
 ## Env: CICADA_DEFAULT_SYNC_INTERVAL
-## Default: `300s`
+## Default: "300s"
 default_sync_interval = "300s"
 
-## Specify the default filesystem mount root when
-## mount points are omitted or relative. An absolute path: a
-## relative (or empty) one is refused at startup.
-## Entries under it which are no longer configured (removed, or
-## moved to a custom `local`) are left in place, never removed:
-## the root may be shared with other periphery instances or other
-## software. Clean them up by hand.
-## Below the root, each target is reached from the root one directory
-## at a time, never following a symlink: a stale symlink (or file) in
-## a target's place is removed, and a directory on the way owned by
-## anyone but root or the periphery user (a leftover of another setup)
-## makes that mount refuse to start, naming it: remove it or chown it.
-## So peripheries sharing a root run as the same user (or root) when
-## their targets share directories. An absolute `local=` elsewhere is
-## the operator's path, resolved normally: a symlink on the way is
-## followed, and so is one at a directory target. A file target (an
-## env file, a single file of a filesystem) must be a regular file or
-## not there yet: a symlink, a special file or a directory there
-## stops the mount, as periphery removes nothing outside the root. It
-## must sit in directories only root or the periphery user can
-## change. The start warns for a directory on the way that another
-## user can change (`/dev/shm` and `/tmp` too): that user can make the
-## target first. Periphery writes nothing into a file of another user
-## at a target, it replaces such a file.
+## The directory for mounts with no `local=`, or a relative one.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/mounts#mountpoints
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
-## Default: `/run/cicada`
+## Default: "/run/cicada"
 default_mount_root = "/run/cicada"
 
-## Permissions to ensure on the default mount root at startup,
-## as an octal mode. The root is created if missing.
-## When empty, `0700` is used (only the periphery user, and root, eg.
-## the container runtime bind mounting sub paths, can traverse it),
-## unless a mount grants access to another uid (`uid=`, or `allow=` of
-## a fuse mount),
-## in which case `0711` (traversable but not listable) is used so
-## those users can reach their files. An existing root keeps any
-## group / other execute bits it already has (another periphery
-## sharing the root may need them), and only loses read / write.
-## This default is best effort: when the root is owned by another
-## user its mode is left alone, as long as it stays writable by
-## periphery. An explicit perm is always applied, and it is an
-## error when it cannot be.
+## The octal mode of the default mount root.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_PERM
-## Default: empty (`0700`, or `0711` when a mount needs it)
+## Default: empty ("0700", or "0711" if a mount is for another user)
 # default_mount_root_perm = "0700"
 
-## User to ensure as owner of the default mount root at startup,
-## as a name or numeric uid. Empty leaves the owner unchanged.
-## Changing ownership to another user requires root; an already
-## matching owner is left alone.
+## The owner of the default mount root, as a name or uid.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_USER
-## Default: empty
+## Default: empty (unchanged)
 # default_mount_root_user = "cicada"
 
-## Group to ensure on the default mount root at startup,
-## as a name or numeric gid. Empty uses the primary group of
-## `default_mount_root_user` when that is set, otherwise leaves
-## the group unchanged.
+## The group of the default mount root, as a name or gid.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_GROUP
-## Default: empty
+## Default: empty (the group of `default_mount_root_user`, or unchanged)
 # default_mount_root_group = "cicada"
 
-## Path of the ready marker file. Once every configured mount has
-## completed its first sync (or is being served, for fuse), the file
-## is written; it is removed on start and on shutdown, and when a
-## mount gives up for good. Wait for the file to know every
-## configured file is in place. Parent directories are created.
-## Periphery does not write the file if it cannot read a mount spec
-## or a hook spec of the configuration.
-## The path must be private to this periphery: two instances sharing
-## one marker report each other's state. The periphery images set
-## `CICADA_READY_MARKER=/run/cperiphery/ready`, a path local to the
-## container, and their healthcheck tests that file (the env var wins
-## over this file, and the healthcheck only sees the env var, so in a
-## container change it with the env var).
-## A Swarm secret driver (`swarm_secret_driver`) waits for no mount.
-## It writes the file after it connects to Cicada for the first time.
-## A mount of a secret does not change the file, and a mount in the
-## configuration of the driver does not change it.
+## Periphery writes this file once every mount is ready. In containers,
+## only change it with the variable, which the healthcheck also reads.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#healthcheck
 ## Env: CICADA_READY_MARKER
 ## Default: empty (`$default_mount_root/.cicada-ready`)
 # ready_marker = "/run/cicada/.cicada-ready"
 
-## Path of the refused marker file. It is there while waiting does
-## not get the mounts ready, and holds the reasons, one per line:
-## Cicada refuses the device (it does not know the device's key and
-## no onboarding or recovery key gets it in, the device is disabled
-## or outside its whitelist, Cicada is not configured with the
-## address the device uses, the onboarding token file can't be read),
-## Cicada refuses what a mount delivers (not granted, or not there,
-## its `remote=` path included), or a mount could not be set up. The
-## file also has a line for a mount spec or a hook spec that Periphery
-## cannot read. It has a line for a request of a mount that Cicada
-## cannot read: Cicada and Periphery then have different versions. It is
-## removed once nothing is refused, on start and on shutdown. It is
-## never written while waiting may still help: Cicada can't be
-## reached, or is rate limiting. Clocks that are different are not in
-## the file at first: a host possibly sets its clock a short time
-## after it starts. If the clocks stay different, the file has a line
-## for them. Who waits for the
-## ready marker stops waiting when this file is there. The path must
-## be as private to this periphery as the ready marker. The periphery
-## images set `CICADA_REFUSED_MARKER=/run/cperiphery/refused`, and
-## their healthcheck fails at once on that file (in a container change
-## it with the env var, like the ready marker).
-## The file of a Swarm secret driver (`swarm_secret_driver`) tells no
-## mount. This includes the mounts of the secrets and the mounts in
-## the configuration of the driver. The file tells a device that
-## Cicada rejects.
+## Periphery writes this file, with the causes, while it cannot become
+## healthy until you correct something.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#systemd-service
 ## Env: CICADA_REFUSED_MARKER
 ## Default: empty (`$default_mount_root/.cicada-refused`)
 # refused_marker = "/run/cicada/.cicada-refused"
 
-## Shut Periphery down on its own this long after every configured
-## mount is ready (the moment the ready marker is written). The
-## shutdown is the same as on SIGTERM: mounts with `clear=true` (the
-## default) truncate their contents, so the secrets are gone from the
-## tmpfs / environment mounts afterwards. Meant for apps which read their
-## config once on startup and never again: give them time to start,
-## after which nothing needs to stay on disk. If a mount does not get
-## ready, the time counts from the first mount that is, so the secrets
-## of the other mounts do not stay on the host.
-## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+## Stop Periphery this long after every mount is ready, and clear the
+## mounts. For applications that read their config only at startup.
+## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#auto-shutdown
 ## Env: CICADA_AUTO_SHUTDOWN
 ## Default: empty (disabled)
 # auto_shutdown = "30s"
 
-## Keep running with no mounts configured, staying connected to Core
-## and serving its requests, instead of exiting with nothing to do.
-## Meant for a single purpose Periphery, such as the dedicated token
-## reviewer a TokenReview trusted issuer names with its device. A
-## configured mount that fails still exits as usual (but not with
-## kubernetes_discover or swarm_secret_driver, which keep their
-## declared mounts).
+## Keep running with no mounts, as a dedicated token reviewer.
+## Docs: https://docs.mogh.tech/cicada/docs/delivery/kubernetes#token-review
 ## Env: CICADA_RUN_WITHOUT_MOUNTS
 ## Default: false
 # run_without_mounts = true
@@ -528,10 +248,11 @@ default_mount_root = "/run/cicada"
 # LOGGING #
 ###########
 
+## Docs: https://docs.mogh.tech/cicada/docs/setup/advanced#logging
+
 ## Specify the logging verbosity
 ## Env: CICADA_LOGGING_LEVEL
 ## Options: error, warn, info, debug, trace
-## (There is no `off`: to silence stdout logging, set `logging.stdio = "none"`.)
 ## Default: info
 logging.level = "info"
 
@@ -546,58 +267,43 @@ logging.stdio = "standard"
 ## Default: true
 logging.timestamps = true
 
-## Optionally specify a opentelemetry otlp endpoint to send traces to.
-## Periphery sends the trace context of its sync passes along with
-## its Core requests, so with an endpoint configured on Core as well,
-## a pass and Core's handling of its requests form one trace.
-## An OTLP/HTTP endpoint: a url without a path gets the standard
-## /v1/traces (http://localhost:4318 -> http://localhost:4318/v1/traces),
-## a url with a path is used as given. Port 4317 (OTLP gRPC) logs a
-## warning, as traces are exported over OTLP/HTTP (usually 4318).
+## Send traces to this OpenTelemetry OTLP/HTTP endpoint.
 ## Example: http://localhost:4318
 ## Env: CICADA_LOGGING_OTLP_ENDPOINT
 ## Default: "" (no traces are exported)
 logging.otlp_endpoint = ""
 
-## Set the opentelemetry service name.
-## This will be attached to the telemetry Periphery sends. Core's
-## default is the same: name one of them apart (eg. "Periphery") to
-## tell their spans apart in a trace.
+## The service name of the traces.
 ## Env: CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME
 ## Default: "Cicada"
 # logging.opentelemetry_service_name = "Periphery"
 
-## Set the opentelemetry scope name.
-## This will be attached to the telemetry Cicada will send.
+## The scope name of the traces.
 ## Env: CICADA_LOGGING_OPENTELEMETRY_SCOPE_NAME
 ## Default: "Cicada"
 logging.opentelemetry_scope_name = "Cicada"
 
-## Specify whether logging is more human readable.
-## Note. Single logs will span multiple lines.
+## Make the logs more human readable, over multiple lines.
 ## Env: CICADA_LOGGING_PRETTY
 ## Default: false
 logging.pretty = false
 
-## Include information about the log location
-## (ie. the function which produced the log).
+## Include the function which produced the log.
 ## Env: CICADA_LOGGING_LOCATION
 ## Default: false
 logging.location = false
 
-## Use ansi colors in the logs for readability.
+## Use ansi colors in the logs.
 ## Env: CICADA_LOGGING_ANSI
 ## Default: true
 logging.ansi = true
 
-## Specify whether startup config log
-## is more human readable (multi-line)
+## Log the startup config over multiple lines.
 ## Env: CICADA_PRETTY_STARTUP_CONFIG
 ## Default: false
 pretty_startup_config = false
 
-## Unsafe: log the unsanitized (unredacted) startup config,
-## in order to verify everything is being passed correctly.
+## Unsafe: log the startup config with its secrets.
 ## Never leave this enabled.
 ## Env: CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG
 ## Default: false
