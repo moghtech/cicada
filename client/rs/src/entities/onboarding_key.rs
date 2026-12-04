@@ -16,6 +16,16 @@ pub struct OnboardingKeyRecord {
   /// a trusted issuer rule (`issuer_id` / `rule_id`), which is
   /// presented with a platform token instead.
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key that goes with
+  /// `public_key`, when the key is enrolled: a key Core generated, or
+  /// derived from a given private key, from its creation; a public
+  /// key set as `<public key>.<fingerprint>`; else from its first
+  /// request signed with both keys. Core then takes onboarding
+  /// requests signed with both keys alone
+  /// (`post_quantum_signatures`). Null for a key which is not
+  /// enrolled, and for a key bound to a trusted issuer rule.
+  #[serde(default)]
+  pub post_quantum: Option<String>,
   /// For a key bound to a trusted issuer rule: the id of the
   /// trusted issuer whose rule `rule_id` a platform token has to be
   /// verified by and match to onboard with this key. Empty for a
@@ -59,13 +69,15 @@ pub struct OnboardingKeyRecord {
 }
 
 impl OnboardingKeyRecord {
-  /// Strips what `onboarding_key:read` serves: the public key. The
-  /// rest (name, status, groups, rule, settings) is what
-  /// `onboarding_key:list` shows. A key bound to a trusted issuer
-  /// rule holds no public key to begin with: `rule_id` tells the
-  /// two apart. New fields must be classified here deliberately.
+  /// Strips what `onboarding_key:read` serves: the public key and
+  /// the fingerprint of its post-quantum key. The rest (name,
+  /// status, groups, rule, settings) is what `onboarding_key:list`
+  /// shows. A key bound to a trusted issuer rule holds no public key
+  /// to begin with: `rule_id` tells the two apart. New fields must
+  /// be classified here deliberately.
   pub fn redact_keys(&mut self) {
     self.public_key.clear();
+    self.post_quantum = None;
   }
 }
 

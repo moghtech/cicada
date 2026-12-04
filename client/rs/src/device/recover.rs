@@ -153,6 +153,9 @@ impl Device {
     let rotation = keys.begin_rotation()?;
     let candidate = rotation.candidate().clone();
     let new_public = candidate.public.as_str().to_string();
+    // Registered, and logged, with the fingerprint of its ML-DSA-65
+    // key: Core takes the key enrolled from the start.
+    let new_hybrid = crate::hybrid_public_key(&candidate)?;
     let candidate_client =
       client.with_private_key(&candidate.private)?;
 
@@ -201,7 +204,7 @@ impl Device {
     };
     if registered {
       info!(
-        "The new key authenticates already, switching to it | {new_public}"
+        "The new key authenticates already, switching to it | {new_hybrid}"
       );
     } else {
       let Some(recovery_key) = recovery_key else {
@@ -215,13 +218,13 @@ impl Device {
       .reqwest(self.reqwest_client()?)
       .build()?;
       info!(
-        "Recovering the device with the recovery key | new public key {new_public}"
+        "Recovering the device with the recovery key | new public key {new_hybrid}"
       );
       // On failure the candidate stays at `<key>.next`: if Core
       // recovered but the response was lost, it is the device's only
       // key now, and the next attempt finds it authenticating.
       if let Err(e) = recovery_client.write(RecoverDevice {
-        public_key: new_public.clone(),
+        public_key: new_hybrid.clone(),
       }) {
         let e = e.context("Failed to recover the device");
         if may_have_gone_through(&e) {
@@ -268,7 +271,7 @@ impl Device {
         ),
       }
     }
-    info!("Recovered the device | {new_public}");
+    info!("Recovered the device | {new_hybrid}");
     Ok(())
   }
 }

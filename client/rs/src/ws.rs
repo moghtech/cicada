@@ -1161,11 +1161,12 @@ fn insecure_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>>
 mod tests {
   use super::*;
 
-  use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+  use mogh_pki::{EncodedKeyPair, PkiKind};
 
   use crate::{
-    API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER,
-    API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SignedRequest,
+    API_HOST_HEADER, API_NONCE_HEADER, API_PQ_PUBLIC_KEY_HEADER,
+    API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER,
+    API_TIMESTAMP_HEADER, SignedRequest,
   };
 
   /// The upgrade request carries the signature headers over
@@ -1191,21 +1192,29 @@ mod tests {
     assert_eq!(header(API_TYPE_HEADER), "Device");
     assert_eq!(header(API_PUBLIC_KEY_HEADER), device.public.as_str());
     assert_eq!(header(API_HOST_HEADER), "localhost:9120");
-    let message = SignedRequest {
-      host: "localhost:9120",
-      method: "GET",
-      path_and_query: "/ws",
-      timestamp: header(API_TIMESTAMP_HEADER).parse().unwrap(),
-      nonce: header(API_NONCE_HEADER),
-      body: b"",
-    }
-    .message();
-    mogh_pki::signature::verify(
-      &SpkiPublicKey::from(header(API_PUBLIC_KEY_HEADER).to_string()),
-      message.as_bytes(),
-      header(API_SIGNATURE_HEADER),
-    )
-    .unwrap();
+    // Signed with both keys, as every request of the client.
+    let fingerprint =
+      mogh_auth_client::signature::verify_request_signature(
+        &SignedRequest {
+          host: "localhost:9120",
+          method: "GET",
+          path_and_query: "/ws",
+          timestamp: header(API_TIMESTAMP_HEADER).parse().unwrap(),
+          nonce: header(API_NONCE_HEADER),
+          body: b"",
+        },
+        header(API_PUBLIC_KEY_HEADER),
+        Some(header(API_PQ_PUBLIC_KEY_HEADER)),
+        header(API_SIGNATURE_HEADER),
+      )
+      .unwrap();
+    assert_eq!(
+      fingerprint,
+      device
+        .hybrid_public_key(PkiKind::Signature)
+        .unwrap()
+        .post_quantum
+    );
   }
 
   /// What a newer Core adds to the frames it pushes loses the

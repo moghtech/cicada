@@ -143,6 +143,11 @@ pub struct GetDevicePublicKeyInfo {}
 pub struct GetDevicePublicKeyInfoResponse {
   /// The public key the request was signed with.
   pub public_key: String,
+  /// The fingerprint of the key's ML-DSA-65 key, when the key is
+  /// enrolled (see
+  /// [DevicePublicKey::post_quantum](crate::entities::device::DevicePublicKey::post_quantum)).
+  #[serde(default)]
+  pub post_quantum: Option<String>,
   /// When the key was added to the device.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

@@ -209,10 +209,11 @@ pub fn http_address(address: &str) -> String {
 /// The headers of a signed request made now (a user's signing key,
 /// a device / onboarding key / recovery key): the scheme of
 /// mogh_auth_server's signed requests, which Core verifies them
-/// with. An Ed25519 signature by `keys` over the
-/// [message](SignedRequest::message) of `host`, `method`,
-/// `path_and_query`, the current timestamp (unix millis), a new
-/// random nonce and `body`:
+/// with. A hybrid signature by `keys`, the Ed25519 key and the
+/// ML-DSA-65 key derived from it (both signatures over the
+/// [hybrid message](SignedRequest::hybrid_message)), of `host`,
+/// `method`, `path_and_query`, the current timestamp (unix millis),
+/// a new random nonce and `body`:
 ///
 /// - `host`: the host of the Core address the request is sent to
 ///   ([url_host]). Core accepts a request signed for its `host` or
@@ -222,20 +223,26 @@ pub fn http_address(address: &str) -> String {
 /// - `body`: exactly the bytes sent (empty for a `GET`, and for the
 ///   `GET /ws` upgrade).
 ///
-/// Returns the [API_PUBLIC_KEY_HEADER], [API_HOST_HEADER],
-/// [API_TIMESTAMP_HEADER], [API_NONCE_HEADER] and
+/// Returns the [API_PUBLIC_KEY_HEADER], [API_PQ_PUBLIC_KEY_HEADER],
+/// [API_HOST_HEADER], [API_TIMESTAMP_HEADER], [API_NONCE_HEADER] and
 /// [API_SIGNATURE_HEADER] headers, to send with the client type in
 /// [API_TYPE_HEADER]. Sign every attempt anew, right before sending:
-/// Core refuses a signature it has seen, and one older than its
-/// tolerance. A request Core could not accept (a host which is none,
-/// see [SignedRequest::check]) is an error.
+/// Core refuses a request it has seen (its key, timestamp and
+/// nonce), and one older than its tolerance. A request Core could
+/// not accept (a host which is none, see [SignedRequest::check]) is
+/// an error.
+///
+/// Core enrolls a key with the ML-DSA-65 key of its first request
+/// signed with both (unless it was registered with its fingerprint,
+/// [hybrid_public_key]): from then on it takes the key's requests
+/// signed with both alone (`post_quantum_signatures`).
 pub fn signed_request_headers(
   keys: &EncodedKeyPair,
   host: &str,
   method: &Method,
   path_and_query: &str,
   body: &[u8],
-) -> anyhow::Result<[(&'static str, String); 5]> {
+) -> anyhow::Result<Vec<(&'static str, String)>> {
   mogh_auth_client::signature::signed_request_headers_with_keys(
     keys,
     host,
@@ -246,10 +253,29 @@ pub fn signed_request_headers(
 }
 
 pub use mogh_auth_client::signature::{
-  API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER,
-  API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SIGNED_AT_ANOTHER_TIME,
+  API_HOST_HEADER, API_NONCE_HEADER, API_PQ_PUBLIC_KEY_HEADER,
+  API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER,
+  POST_QUANTUM_SIGNATURE_REQUIRED, SIGNED_AT_ANOTHER_TIME,
   SIGNED_FOR_ANOTHER_HOST, SignedRequest, url_host,
 };
+
+/// The public key of `keys` as Core registers a key which signs
+/// requests: `<public key>.<fingerprint>`, the Ed25519 public key
+/// (base64 spki der) followed by the fingerprint of the ML-DSA-65
+/// key derived from it. A key registered this way (a device's,
+/// onboarding with `CreateDevice`, rotating with
+/// `AddDevicePublicKey`, recovering with `RecoverDevice`) is
+/// enrolled from the start: Core takes its requests signed with both
+/// keys alone, as this client signs them. Only for a key pair whose
+/// private key this side holds: the fingerprint is the holder's
+/// proof-to-be, never derived from a public key.
+pub fn hybrid_public_key(
+  keys: &EncodedKeyPair,
+) -> anyhow::Result<String> {
+  keys
+    .hybrid_public_key(mogh_pki::PkiKind::Signature)
+    .map(|key| key.to_string())
+}
 
 /// Possible client states based on
 /// authenticated call to [api::read::GetVersion].

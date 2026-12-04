@@ -54,7 +54,10 @@ pub struct CreateOnboardingKey {
   /// padded), a longer one that is no PKCS#8 key, or one that reads
   /// as a key file's path is refused (400 Bad Request), never
   /// repeating the value. This key is not stored directly, only
-  /// the public key.
+  /// the public key, with the fingerprint of the ML-DSA-65 key
+  /// derived from it: the key is enrolled from its creation, and
+  /// takes onboarding requests signed with both keys (as Periphery
+  /// and `cicada_loader` sign them).
   pub private_key: Option<String>,
   /// Whether onboarding key is enabled. Default: true
   #[serde(default = "default_enabled")]
@@ -146,8 +149,9 @@ crate::redact::debug_redacting!(CreateOnboardingKeyResponse {
   request_body(content = UpdateOnboardingKey),
   responses(
     (status = 200, description = "The updated onboarding key", body = UpdateOnboardingKeyResponse),
-    (status = 400, description = "An invalid public key, whitelist entry or rule, or a field a key pair does not take", body = mogh_error::Serror),
+    (status = 400, description = "An invalid public key, post-quantum fingerprint, whitelist entry or rule, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), or a field a key pair does not take", body = mogh_error::Serror),
     (status = 403, description = "Needs onboarding_key:update on the key, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
+    (status = 409, description = "The public key is in use by another credential, or is the key's own given with another post-quantum fingerprint than the one it is enrolled with", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -179,7 +183,12 @@ pub struct UpdateOnboardingKey {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The onboarding key public key: an Ed25519 key, PEM or base64
-  /// spki der (400 otherwise).
+  /// spki der, optionally followed by the fingerprint of its
+  /// ML-DSA-65 key (`<public key>.<fingerprint>`, which enrolls it);
+  /// 400 otherwise. The key the onboarding key has keeps its
+  /// fingerprint when given without one; given with another one it
+  /// is refused (409): set another key first, then this one again.
+  /// A key another credential holds is a conflict (409).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub public_key: Option<String>,
   /// Whether the onboarding key is enabled / can onboard.

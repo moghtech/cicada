@@ -399,6 +399,9 @@ impl Device {
     let candidate = rotation.candidate().clone();
     let previous = rotation.previous();
     let new_public = candidate.public.as_str().to_string();
+    // Registered, and logged, with the fingerprint of its ML-DSA-65
+    // key: Core takes the key enrolled from the start.
+    let new_hybrid = crate::hybrid_public_key(&candidate)?;
 
     let candidate_client =
       client.with_private_key(&candidate.private)?;
@@ -428,7 +431,7 @@ impl Device {
       };
     if registered {
       info!(
-        "Rotating the device key ({reason}): the new key is registered on Core already | {new_public}"
+        "Rotating the device key ({reason}): the new key is registered on Core already | {new_hybrid}"
       );
     } else {
       // The current key registers the candidate, which a key Core
@@ -446,12 +449,12 @@ impl Device {
         }
         return Err(WaitsForAccess.into());
       }
-      info!("Rotating the device key ({reason}) | {new_public}");
+      info!("Rotating the device key ({reason}) | {new_hybrid}");
       // Step 2: idempotent, so a resumed candidate registers cleanly.
       info!("Registering the new public key on Core");
       let epoch = self.access_epoch();
       if let Err(e) = client.write(AddDevicePublicKey {
-        public_key: new_public.clone(),
+        public_key: new_hybrid.clone(),
       }) {
         // What regaining access asks next, Core just answered.
         self.note_refusal(epoch, &e);
@@ -494,7 +497,7 @@ impl Device {
     }
     rotation.commit()?;
     let client = self.swap_client(candidate_client);
-    info!("The new device key is live | {new_public}");
+    info!("The new device key is live | {new_hybrid}");
 
     // Step 5 / 6.
     if self.shutting_down("retiring the previous key") {

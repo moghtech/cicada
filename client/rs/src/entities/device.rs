@@ -155,6 +155,18 @@ pub struct DevicePublicKey {
   /// The public key (SPKI, base64: the form the onboarding key and
   /// device pages show, and the one signed requests resolve to).
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key that goes with
+  /// `public_key`, when the key is enrolled: registered as
+  /// `<public key>.<fingerprint>`, or by its first request signed
+  /// with both keys. Core then takes the key's requests signed with
+  /// both keys alone (`post_quantum_signatures`), never one signed
+  /// with another ML-DSA-65 key. Null for a key which is not
+  /// enrolled. A write naming the key without its fingerprint keeps
+  /// it; to change it, remove the key and add it again. Where Core
+  /// takes enrolled keys only (`post_quantum_signatures =
+  /// "required"`), a write leaving a key without one is refused (400).
+  #[serde(default)]
+  pub post_quantum: Option<String>,
   /// When the key was added to the device, as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

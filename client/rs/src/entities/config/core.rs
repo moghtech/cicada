@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, OidcConfig, TokenExchangeConfig,
-  empty_or_redacted,
+  NamedOauthConfig, OidcConfig, PostQuantumSignatures,
+  TokenExchangeConfig, empty_or_redacted,
 };
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +238,9 @@ pub struct CoreConfig {
   pub init_admin_password: String,
 
   /// Give the init admin a signing key as it is created, from this
-  /// public key (an Ed25519 key, PEM or base64 SPKI), so an
+  /// public key (an Ed25519 key, PEM or base64 SPKI, which may be
+  /// followed by `.` and the fingerprint of its post-quantum key:
+  /// enrolled from the start), so an
   /// automation holds a credential before anyone logs in. The
   /// private key stays with the automation, which signs its
   /// requests with it. The key is created with the user, in the
@@ -367,6 +369,29 @@ pub struct CoreConfig {
   /// Default: `1000`.
   #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
   pub signed_request_timestamp_tolerance_ms: u64,
+
+  /// Which signed requests Core takes with the Ed25519 signature
+  /// alone, for every credential which signs requests: users'
+  /// signing keys, device keys, onboarding keys and recovery keys.
+  /// Each Ed25519 key has an ML-DSA-65 key derived from its private
+  /// key, and Cicada's clients sign with both. A credential is
+  /// enrolled once Core keeps the fingerprint of its ML-DSA-65 key:
+  /// registered as `<public key>.<fingerprint>` (as Cicada's
+  /// clients register the keys they hold, and every onboarding and
+  /// recovery key Core makes is stored), or from its first request
+  /// signed with both keys.
+  /// - `optional`: either signature, from every key.
+  /// - `enrolled`: an enrolled key has to sign with both, one which
+  ///   is not enrolled may sign with the Ed25519 key alone.
+  /// - `required`: only enrolled keys, signing with both. A key
+  ///   registered without its fingerprint is refused, and so is
+  ///   `CreateSigningKey` (and `init_admin_signing_key`) without one.
+  ///
+  /// Whatever it says, a request signed with another ML-DSA-65 key
+  /// than the enrolled one is refused.
+  /// Default: `enrolled`.
+  #[serde(default)]
+  pub post_quantum_signatures: PostQuantumSignatures,
 
   // =================
   // = Rate Limiting =
@@ -877,6 +902,7 @@ impl Default for CoreConfig {
         default_reauthentication_window_seconds(),
       signed_request_timestamp_tolerance_ms:
         default_signed_request_timestamp_tolerance_ms(),
+      post_quantum_signatures: Default::default(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
@@ -960,6 +986,7 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
+      post_quantum_signatures: config.post_quantum_signatures,
       logging: super::logger::sanitized(&config.logging),
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config

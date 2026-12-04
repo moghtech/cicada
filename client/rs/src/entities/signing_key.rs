@@ -4,11 +4,14 @@ use typeshare::typeshare;
 use crate::entities::{Iso8601Timestamp, user::UserId};
 
 /// A key pair a user signs requests with (the auth api's
-/// `CreateSigningKey`), an Ed25519 pair. The user keeps the private
-/// key and signs each request with it (`X-API-PUBLIC-KEY` /
-/// `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
-/// `X-API-SIGNATURE`); Core keeps the public key only, verifies the
-/// signature with it, and recognizes the signer by it.
+/// `CreateSigningKey`), an Ed25519 pair, with the ML-DSA-65 key
+/// derived from its private key. The user keeps the private key and
+/// signs each request with it (`X-API-PUBLIC-KEY` /
+/// `X-API-PQ-PUBLIC-KEY` / `X-API-HOST` / `X-API-TIMESTAMP` /
+/// `X-API-NONCE` / `X-API-SIGNATURE`); Core keeps the public key
+/// (and the fingerprint of the ML-DSA-65 key, once enrolled) only,
+/// verifies the signature with it, and recognizes the signer by
+/// it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -24,6 +27,17 @@ pub struct SigningKeyRecord {
   /// Unique among every credential's public key (signing keys,
   /// device keys, onboarding and recovery keys).
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key that goes with
+  /// `public_key` (the base64 of the sha256 of its spki der), when
+  /// the key is enrolled: Core then takes the key's requests signed
+  /// with both keys alone (the Core config's
+  /// `post_quantum_signatures`, `enrolled` by default) and refuses
+  /// one signed with another ML-DSA-65 key whatever that says. Null
+  /// for a key which is not enrolled: its first request signed with
+  /// both keys enrolls it. Set at creation when the public key is
+  /// given as `<public key>.<fingerprint>`.
+  #[serde(default)]
+  pub post_quantum: Option<String>,
   /// Whether the signing key is enabled.
   /// Disabled signing keys cannot access the api.
   pub enabled: bool,

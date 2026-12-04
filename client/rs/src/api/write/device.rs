@@ -22,7 +22,7 @@ use crate::{
   request_body(content = CreateDevice),
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
-    (status = 400, description = "An invalid name, public key or cidr whitelist, an onboarding device without a public key, or one outside its own whitelist", body = mogh_error::Serror),
+    (status = 400, description = "An invalid name, public key, post-quantum fingerprint or cidr whitelist, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), an onboarding device without a public key, or one outside its own whitelist", body = mogh_error::Serror),
     (status = 403, description = "Needs device:create on the device's groups, or an onboarding key; public keys from a workload user, or from a session without a recent login", body = mogh_error::Serror),
     (status = 409, description = "The name or a public key is taken (a device onboarding again finds out it exists this way)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -58,11 +58,15 @@ pub struct CreateDevice {
   /// bytes is refused (400 Bad Request).
   pub name: String,
   /// The public keys of the device: Ed25519 keys, PEM or base64
-  /// spki der (400 otherwise). A request signed by any of them
-  /// authenticates as this device. Empty or omitted, the device is
-  /// created without a key, which an onboarding key can't do (400):
-  /// a recovery key gives it its first, or [UpdateDevice] sets its
-  /// keys.
+  /// spki der, each optionally followed by the fingerprint of its
+  /// ML-DSA-65 key (`<public key>.<fingerprint>`, which enrolls the
+  /// key from the start, see
+  /// [DevicePublicKey::post_quantum](crate::entities::device::DevicePublicKey::post_quantum));
+  /// 400 otherwise, and for one given twice with two fingerprints.
+  /// A request signed by any of them authenticates as this device.
+  /// Empty or omitted, the device is created without a key, which
+  /// an onboarding key can't do (400): a recovery key gives it its
+  /// first, or [UpdateDevice] sets its keys.
   #[serde(default)]
   pub public_keys: Vec<String>,
   /// Whether device is enabled. Default: true
@@ -110,8 +114,9 @@ pub type CreateDeviceResponse = DeviceRecord;
   request_body(content = UpdateDevice),
   responses(
     (status = 200, description = "The updated device", body = UpdateDeviceResponse),
-    (status = 400, description = "Empty or invalid public keys, or an invalid whitelist entry", body = mogh_error::Serror),
+    (status = 400, description = "Empty or invalid public keys or post-quantum fingerprints, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), or an invalid whitelist entry", body = mogh_error::Serror),
     (status = 403, description = "Needs device:update on the device (new public_keys: device:credential, and the device's groups granting nothing the caller lacks; on a review device new public_keys and a new delete_after_disconnect_secs are an admin's)", body = mogh_error::Serror),
+    (status = 409, description = "A public key is registered to another device, or a key of the device is given with another post-quantum fingerprint than the one it is enrolled with", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -144,10 +149,17 @@ pub struct UpdateDevice {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Replace the public keys of the device (at least one): Ed25519
-  /// keys, PEM or base64 spki der. Keys already on the device keep
-  /// their `created_at`; a key still in use by a live websocket
-  /// session that is dropped here kicks that session. Refused (400)
-  /// when empty, or when one is no Ed25519 public key.
+  /// keys, PEM or base64 spki der, each optionally followed by the
+  /// fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`).
+  /// Keys already on the device keep their `created_at`, and their
+  /// fingerprint when given without one; given with one where the
+  /// key has none, it is enrolled. A key given with another
+  /// fingerprint than the one it is enrolled with is refused (409):
+  /// remove the key, then add it again. A key still in use by a live
+  /// websocket session that is dropped here kicks that session.
+  /// Refused (400) when empty, when one is no Ed25519 public key, or
+  /// its fingerprint is malformed. A key on another device is a
+  /// conflict (409).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub public_keys: Option<Vec<String>>,
   /// Whether the device is enabled / has access.
@@ -194,9 +206,9 @@ pub type UpdateDeviceResponse = DeviceRecord;
   request_body(content = AddDevicePublicKey),
   responses(
     (status = 200, description = "The updated device", body = AddDevicePublicKeyResponse),
-    (status = 400, description = "Not an Ed25519 public key", body = mogh_error::Serror),
+    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required)", body = mogh_error::Serror),
     (status = 403, description = "Not a device client", body = mogh_error::Serror),
-    (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),
+    (status = 409, description = "The key is registered to another device, or to this one with another post-quantum fingerprint", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -208,8 +220,10 @@ pub fn add_device_public_key() {}
 /// authenticate from here on. Device clients only (a user sets a
 /// device's keys with [UpdateDevice], under `device:credential`);
 /// the target is the device the request authenticated as, no id is
-/// taken. Idempotent for a key already on the device; a key on
-/// another device is a conflict (409).
+/// taken. Idempotent for a key already on the device (which keeps
+/// its fingerprint when given without one, and is enrolled when
+/// given with one it has none of); a key on another device, or on
+/// this one with another fingerprint, is a conflict (409).
 /// Response: [AddDevicePublicKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -218,8 +232,10 @@ pub fn add_device_public_key() {}
 #[response(AddDevicePublicKeyResponse)]
 #[error(mogh_error::Error)]
 pub struct AddDevicePublicKey {
-  /// The public key to add: an Ed25519 key, PEM or base64 spki der
-  /// (400 otherwise).
+  /// The public key to add: an Ed25519 key, PEM or base64 spki der,
+  /// optionally followed by the fingerprint of its ML-DSA-65 key
+  /// (`<public key>.<fingerprint>`, as Periphery registers its new
+  /// key); 400 otherwise.
   pub public_key: String,
 }
 

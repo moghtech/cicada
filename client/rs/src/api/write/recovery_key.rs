@@ -156,7 +156,7 @@ pub type BatchDeleteRecoveryKeysResponse = Vec<RecoveryKeyRecord>;
   request_body(content = RecoverDevice),
   responses(
     (status = 200, description = "The recovered device", body = RecoverDeviceResponse),
-    (status = 400, description = "Not an Ed25519 public key (the recovery key is kept)", body = mogh_error::Serror),
+    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required) (the recovery key is kept)", body = mogh_error::Serror),
     (status = 401, description = "Unknown, consumed or expired recovery key", body = mogh_error::Serror),
     (status = 403, description = "Not a recovery key client, or the device is disabled", body = mogh_error::Serror),
     (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),
@@ -180,8 +180,12 @@ pub fn recover_device() {}
 #[error(mogh_error::Error)]
 pub struct RecoverDevice {
   /// The device's new public key, its only key from here on: an
-  /// Ed25519 key, PEM or base64 spki der. One which is not is
-  /// refused (400) without using up the recovery key.
+  /// Ed25519 key, PEM or base64 spki der, optionally followed by the
+  /// fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`,
+  /// as Periphery registers its new key, which is then enrolled).
+  /// The key is stored as given, the fingerprint of a key the
+  /// device had before included. One which is not a key is refused
+  /// (400) without using up the recovery key.
   pub public_key: String,
 }
 

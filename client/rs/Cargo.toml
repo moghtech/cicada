@@ -39,7 +39,8 @@ async_timing_util.workspace = true
 # `pki`: the signed request helpers.
 mogh_auth_client = { workspace = true, features = ["pki"] }
 mogh_resolver.workspace = true
-mogh_pki.workspace = true
+# `hybrid`: the ML-DSA-65 key of a signing key (`hybrid_public_key`).
+mogh_pki = { workspace = true, features = ["hybrid"] }
 # EXTERNAL
 utoipa = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }

@@ -88,12 +88,11 @@ impl Signer {
   /// authenticated request shares (the websocket upgrade here; the
   /// http `/read` / `/write` go out as mogh_auth_client's
   /// `SignedPost`, [Self::signed_post], signed the same way by
-  /// [attempt_headers]): an
-  /// Ed25519 signature over the
-  /// [message](crate::SignedRequest::message) of this client's host,
-  /// the method, path, the current timestamp, a new nonce and the
-  /// sha256 of `body`, the exact bytes the request sends (empty for
-  /// the upgrade). Returns the five headers which carry it
+  /// [attempt_headers]): a hybrid signature (Ed25519 and ML-DSA-65)
+  /// over the [hybrid message](crate::SignedRequest::hybrid_message)
+  /// of this client's host, the method, path, the current timestamp,
+  /// a new nonce and the sha256 of `body`, the exact bytes the
+  /// request sends (empty for the upgrade). Returns the six headers which carry it
   /// ([crate::signed_request_headers]), to send with the client type
   /// in [API_TYPE_HEADER].
   #[cfg(any(feature = "ws", test))]
@@ -102,7 +101,7 @@ impl Signer {
     method: &http::Method,
     path: &str,
     body: &[u8],
-  ) -> anyhow::Result<[(&'static str, String); 5]> {
+  ) -> anyhow::Result<Vec<(&'static str, String)>> {
     crate::signed_request_headers(
       &self.keys, &self.host, method, path, body,
     )
@@ -201,7 +200,7 @@ fn signed_host(address: &str) -> anyhow::Result<String> {
 }
 
 /// The headers of one attempt of a signed `post`, signed now: the
-/// JSON content type, the post's own headers and the five of the
+/// JSON content type, the post's own headers and the six of the
 /// signature (mogh_auth_client's, over the host, path and body the
 /// post is signed for), as mogh_auth_client's `signed_post` sends
 /// them. The post carries no other credentials: [Signer] refuses an
@@ -1234,7 +1233,7 @@ pub(crate) use client;
 #[cfg(test)]
 pub(crate) mod tests {
   use http::Method;
-  use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+  use mogh_pki::{EncodedKeyPair, PkiKind};
 
   use serde_json::json;
 
@@ -1465,6 +1464,8 @@ pub(crate) mod tests {
   /// The headers of a signed request, as Core reads them.
   struct Signed {
     public_key: String,
+    /// `X-API-PQ-PUBLIC-KEY`, sent by a hybrid signer.
+    post_quantum_public_key: Option<String>,
     host: String,
     timestamp: i64,
     nonce: String,
@@ -1476,16 +1477,20 @@ pub(crate) mod tests {
       headers: impl IntoIterator<Item = (String, String)>,
     ) -> Signed {
       let headers = headers.into_iter().collect::<Vec<_>>();
-      let header = |name: &str| {
+      let optional = |name: &str| {
         headers
           .iter()
           .find(|(header, _)| header.eq_ignore_ascii_case(name))
-          .unwrap_or_else(|| panic!("no {name} header"))
-          .1
-          .clone()
+          .map(|(_, value)| value.clone())
+      };
+      let header = |name: &str| {
+        optional(name).unwrap_or_else(|| panic!("no {name} header"))
       };
       Signed {
         public_key: header(API_PUBLIC_KEY_HEADER),
+        post_quantum_public_key: optional(
+          crate::API_PQ_PUBLIC_KEY_HEADER,
+        ),
         host: header(API_HOST_HEADER),
         timestamp: header(API_TIMESTAMP_HEADER).parse().unwrap(),
         nonce: header(API_NONCE_HEADER),
@@ -1494,8 +1499,9 @@ pub(crate) mod tests {
     }
 
     /// Verifies the way Core's auth does (mogh_auth_server's
-    /// middleware): with the public key the request names, over the
-    /// message mogh_auth_client builds.
+    /// middleware): with the public keys the request names, over the
+    /// message mogh_auth_client builds. Every request Cicada's
+    /// clients sign is signed with both keys.
     fn verify(
       &self,
       host: &str,
@@ -1504,24 +1510,26 @@ pub(crate) mod tests {
       timestamp: i64,
       body: &[u8],
     ) -> anyhow::Result<()> {
-      mogh_pki::signature::verify(
-        &SpkiPublicKey::from(self.public_key.clone()),
-        SignedRequest {
-          host,
-          method,
-          path_and_query: path,
-          timestamp,
-          nonce: &self.nonce,
-          body,
-        }
-        .message()
-        .as_bytes(),
-        &self.signature,
-      )
+      let fingerprint =
+        mogh_auth_client::signature::verify_request_signature(
+          &SignedRequest {
+            host,
+            method,
+            path_and_query: path,
+            timestamp,
+            nonce: &self.nonce,
+            body,
+          },
+          &self.public_key,
+          self.post_quantum_public_key.as_deref(),
+          &self.signature,
+        )?;
+      anyhow::ensure!(fingerprint.is_some(), "not signed hybrid");
+      Ok(())
     }
   }
 
-  fn signed_by(headers: [(&'static str, String); 5]) -> Signed {
+  fn signed_by(headers: Vec<(&'static str, String)>) -> Signed {
     Signed::of(
       headers
         .into_iter()

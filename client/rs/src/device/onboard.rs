@@ -43,7 +43,9 @@ impl Device {
     let request = CreateDevice {
       name: self.config.device_name.clone(),
       enabled: true,
-      public_keys: vec![self.keys.load().public.clone().into_inner()],
+      // With the fingerprint of its ML-DSA-65 key: Core takes the
+      // key enrolled from the start.
+      public_keys: vec![crate::hybrid_public_key(&self.keys.load())?],
       groups: Vec::new(),
       // Empty inherits the onboarding key's whitelist on Core.
       cidr_whitelist: self.config.device_cidr_whitelist.clone(),

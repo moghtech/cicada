@@ -11,9 +11,15 @@
 //!
 //! The auth server is configured per type (`AuthImpl::new`), so each
 //! test has a [World] of its own by number.
+//!
+//! Its credentials are enrolled with their post-quantum key as Core's
+//! are (`post_quantum_signatures = "enrolled"`): registered with
+//! their fingerprint (`<public key>.<fingerprint>`), or by their first
+//! request signed with both keys, and refused from then on the
+//! requests not signed with that key.
 
 use std::{
-  collections::VecDeque,
+  collections::{HashMap, VecDeque},
   net::{IpAddr, SocketAddr},
   sync::{Arc, LazyLock, Mutex, OnceLock},
   time::Duration,
@@ -31,9 +37,11 @@ use axum::{
   response::{IntoResponse as _, Response},
   routing::{get, post},
 };
+use mogh_auth_client::config::PostQuantumSignatures;
 use mogh_auth_server::{
   AuthImpl, DynFuture, RequestAuthentication,
-  middleware::authenticate_request, provider::jwt::JwtProvider,
+  middleware::{authenticate_request, check_post_quantum_pin},
+  provider::jwt::JwtProvider,
   user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
@@ -65,6 +73,32 @@ use crate::{
 const RECOVERY_KEY: &str = "R_0123456789012345678901234567_R";
 const ONBOARDING_KEY: &str = "O_0123456789012345678901234567_O";
 
+/// A public key as a request registers it (`<public key>`, or
+/// `<public key>.<fingerprint>`), split as Core stores it.
+fn registered(given: &str) -> (String, Option<String>) {
+  let key =
+    mogh_pki::pq::HybridPublicKey::parse(PkiKind::Signature, given)
+      .unwrap();
+  (
+    key.public_key.into_inner(),
+    key
+      .post_quantum
+      .map(mogh_pki::pq::PqFingerprint::into_inner),
+  )
+}
+
+/// The fingerprint of the ML-DSA-65 key of the device's live key.
+fn live_fingerprint(device: &Device) -> String {
+  device
+    .keys()
+    .load()
+    .hybrid_public_key(PkiKind::Signature)
+    .unwrap()
+    .post_quantum
+    .unwrap()
+    .into_inner()
+}
+
 /// The public key of a raw key (a recovery or onboarding key).
 fn public_key(private_key: &str) -> String {
   EncodedKeyPair::from_private_key(PkiKind::Signature, private_key)
@@ -87,6 +121,9 @@ struct World {
 struct State {
   /// The public keys of the one device Core knows.
   device_keys: Vec<String>,
+  /// The fingerprints the credentials' public keys are enrolled
+  /// with, by public key.
+  post_quantum: HashMap<String, String>,
   /// The public key of the device's unused recovery key.
   recovery_key: Option<String>,
   /// The public key of an onboarding key.
@@ -227,7 +264,34 @@ impl<const N: usize> AuthImpl for Core<N> {
         _ => return Err(invalid()),
       };
       let who = {
-        let state = state::<N>();
+        let mut state = state::<N>();
+        let known = match client_type.as_str() {
+          "Device" => state.device_keys.contains(&signer.public_key),
+          "RecoveryKey" => {
+            state.recovery_key.as_ref() == Some(&signer.public_key)
+          }
+          "OnboardingKey" => {
+            state.onboarding_key.as_ref() == Some(&signer.public_key)
+          }
+          _ => false,
+        };
+        if !known {
+          return Err(invalid());
+        }
+        // The post-quantum key first, as Core checks it.
+        if let Some(fingerprint) = check_post_quantum_pin(
+          PostQuantumSignatures::Enrolled,
+          state
+            .post_quantum
+            .get(&signer.public_key)
+            .map(String::as_str),
+          signer.post_quantum.as_deref(),
+        )? {
+          state
+            .post_quantum
+            .insert(signer.public_key.clone(), fingerprint);
+        }
+        let signer = signer.public_key;
         match client_type.as_str() {
           "Device" if state.device_keys.contains(&signer) => {
             if state.disabled {
@@ -284,6 +348,7 @@ fn device_record(keys: &[String]) -> String {
       .iter()
       .map(|key| DevicePublicKey {
         public_key: key.clone(),
+        post_quantum: None,
         created_at: now,
         expires_at: None,
       })
@@ -322,7 +387,12 @@ async fn handle<const N: usize>(
   {
     (Who::RecoveryKey, "RecoverDevice") => {
       state.recovery_key = None;
-      state.device_keys = vec![param("public_key")];
+      let (public_key, post_quantum) =
+        registered(&param("public_key"));
+      if let Some(post_quantum) = post_quantum {
+        state.post_quantum.insert(public_key.clone(), post_quantum);
+      }
+      state.device_keys = vec![public_key];
       // The key's lifetime counts from here.
       state.keys_expired = false;
       device_record(&state.device_keys)
@@ -332,12 +402,19 @@ async fn handle<const N: usize>(
         return (StatusCode::CONFLICT, r#"{"error":"exists"}"#)
           .into_response();
       }
-      state.device_keys = request["params"]["public_keys"]
+      let keys = request["params"]["public_keys"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|key| key.as_str().map(String::from))
-        .collect();
+        .filter_map(|key| key.as_str().map(registered))
+        .collect::<Vec<_>>();
+      state.device_keys = Vec::new();
+      for (public_key, post_quantum) in keys {
+        if let Some(post_quantum) = post_quantum {
+          state.post_quantum.insert(public_key.clone(), post_quantum);
+        }
+        state.device_keys.push(public_key);
+      }
       device_record(&state.device_keys)
     }
     (Who::Device(_), "GetVersion") => {
@@ -365,7 +442,11 @@ async fn handle<const N: usize>(
       r#"{"retired":[]}"#.to_string()
     }
     (Who::Device(_), "AddDevicePublicKey") => {
-      let public_key = param("public_key");
+      let (public_key, post_quantum) =
+        registered(&param("public_key"));
+      if let Some(post_quantum) = post_quantum {
+        state.post_quantum.insert(public_key.clone(), post_quantum);
+      }
       if !state.device_keys.contains(&public_key) {
         state.device_keys.push(public_key);
       }
@@ -806,6 +887,15 @@ fn a_recovery_key_is_presented_within_cores_rate_limit() {
     let state = state::<N>();
     assert_eq!(state.device_keys, [live_key(&device)]);
     assert!(state.recovery_key.is_none());
+    // Registered with its fingerprint: enrolled from the start. The
+    // recovery key was enrolled by its request, signed with both.
+    assert_eq!(
+      state.post_quantum.get(&live_key(&device)),
+      Some(&live_fingerprint(&device))
+    );
+    assert!(
+      state.post_quantum.contains_key(&public_key(RECOVERY_KEY))
+    );
   }
   assert!(!sibling(&key, ".next").exists());
   assert!(!device.access_refused());
@@ -844,6 +934,11 @@ fn a_refused_recovery_key_gives_way_to_onboarding() {
     ]
   );
   assert_eq!(state::<N>().device_keys, [live_key(&device)]);
+  // Onboarded with its fingerprint: enrolled from the start.
+  assert_eq!(
+    state::<N>().post_quantum.get(&live_key(&device)),
+    Some(&live_fingerprint(&device))
+  );
   assert_ne!(device.access_epoch(), epoch);
 
   // Core forgets the device: only the onboarding key is presented.
@@ -2056,7 +2151,17 @@ fn a_refusal_which_passed_does_not_keep_a_rotation_back() {
     ]
   );
   assert_eq!(live_key(&device), candidate);
-  assert_eq!(state::<N>().device_keys, [candidate]);
+  assert_eq!(
+    state::<N>().device_keys,
+    std::slice::from_ref(&candidate)
+  );
+  // Registered with its fingerprint: enrolled from the start. The key
+  // before was enrolled by its first request, signed with both.
+  assert_eq!(
+    state::<N>().post_quantum.get(&candidate),
+    Some(&live_fingerprint(&device))
+  );
+  assert!(state::<N>().post_quantum.contains_key(&before));
   assert!(!sibling(&key, ".next").exists());
   assert!(!sibling(&key, ".old").exists());
 }
