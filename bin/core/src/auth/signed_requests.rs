@@ -15,9 +15,16 @@
 //! - `/ws`: the upgrade (a GET, signed over the empty body, which
 //!   the middleware now reads before verifying) still switches
 //!   protocols and carries the socket.
+//! - The client signs with both keys (hybrid): the handler sees the
+//!   fingerprint of its ML-DSA-65 key. A request signed with the
+//!   Ed25519 key alone verifies too (whether the key takes it is
+//!   Core's check, `auth::post_quantum`), one whose ML-DSA-65 half
+//!   doesn't verify is refused.
 //! - Replays ([mogh_auth_server::replay], the store Core's
-//!   `accept_signed_request` keeps): a signature is accepted once,
-//!   also when a replay's body is held back until after the
+//!   `accept_signed_request` keeps): a request is accepted once,
+//!   also signed anew (an ML-DSA-65 signature is new every time) or
+//!   with one half of its signature taken from another signature of
+//!   it, also when a replay's body is held back until after the
 //!   timestamp tolerance, and a body still arriving at the auth
 //!   server's `signed_request_body_timeout` is refused (408) then.
 
@@ -40,8 +47,9 @@ use cicada_client::{
 
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, DynFuture, RequestAuthentication,
-  middleware::authenticate_request, provider::jwt::JwtProvider,
-  replay::SeenSignatures, user::BoxAuthUser,
+  SignedBy, middleware::authenticate_request,
+  provider::jwt::JwtProvider, replay::SeenSignatures,
+  user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use mogh_pki::{EncodedKeyPair, PkiKind};
@@ -66,11 +74,7 @@ async fn serve() -> SocketAddr {
 }
 
 /// The last `/read` the handler saw: (signer, body).
-static SEEN: Mutex<Option<(String, Bytes)>> = Mutex::new(None);
-
-/// The signer's public key, as the handlers see it.
-#[derive(Clone)]
-struct SignedBy(String);
+static SEEN: Mutex<Option<(SignedBy, Bytes)>> = Mutex::new(None);
 
 struct SigningAuth;
 
@@ -94,13 +98,13 @@ impl AuthImpl for SigningAuth {
     mut req: Request,
   ) -> DynFuture<mogh_error::Result<Request>> {
     Box::pin(async move {
-      let RequestAuthentication::PublicKey(public_key) = auth else {
+      let RequestAuthentication::PublicKey(signed_by) = auth else {
         return Err(
           anyhow!("Only signed requests")
             .status_code(StatusCode::UNAUTHORIZED),
         );
       };
-      req.extensions_mut().insert(SignedBy(public_key));
+      req.extensions_mut().insert(signed_by);
       Ok(req)
     })
   }
@@ -165,7 +169,7 @@ fn app() -> Router {
     .route(
       "/",
       post(
-        |Extension(SignedBy(signer)): Extension<SignedBy>,
+        |Extension(signer): Extension<SignedBy>,
          body: Bytes| async move {
           *SEEN.lock().unwrap() = Some((signer, body));
           // What Core answers GetVersion: the client's check of its
@@ -179,11 +183,13 @@ fn app() -> Router {
     .route(
       "/",
       any(
-        |Extension(SignedBy(signer)): Extension<SignedBy>,
+        |Extension(signer): Extension<SignedBy>,
          upgrade: WebSocketUpgrade| async move {
           upgrade.on_upgrade(move |mut socket| async move {
             let _ = socket
-              .send(axum::extract::ws::Message::Text(signer.into()))
+              .send(axum::extract::ws::Message::Text(
+                signer.public_key.into(),
+              ))
               .await;
           })
         },
@@ -197,6 +203,9 @@ fn app() -> Router {
 #[derive(Clone)]
 struct Signed {
   public_key: String,
+  /// `X-API-PQ-PUBLIC-KEY`: `None` for a request signed with the
+  /// Ed25519 key alone.
+  post_quantum_public_key: Option<String>,
   host: String,
   timestamp: i64,
   nonce: String,
@@ -206,8 +215,13 @@ struct Signed {
 impl Signed {
   /// The request's signature headers, as http header lines.
   fn header_lines(&self) -> String {
+    let post_quantum = self
+      .post_quantum_public_key
+      .as_ref()
+      .map(|key| format!("x-api-pq-public-key: {key}\r\n"))
+      .unwrap_or_default();
     format!(
-      "x-api-public-key: {}\r\nx-api-host: {}\r\n\
+      "x-api-public-key: {}\r\n{post_quantum}x-api-host: {}\r\n\
       x-api-timestamp: {}\r\nx-api-nonce: {}\r\n\
       x-api-signature: {}\r\n",
       self.public_key,
@@ -220,8 +234,60 @@ impl Signed {
 }
 
 /// `method path` with `body`, signed now by `keys` for the server at
-/// `host`, as cicada_client signs.
+/// `host`, with both keys, as cicada_client signs.
 fn sign(
+  keys: &EncodedKeyPair,
+  host: &str,
+  method: &Method,
+  path: &str,
+  body: &[u8],
+) -> Signed {
+  sign_at(
+    keys,
+    host,
+    method,
+    path,
+    body,
+    now_millis(),
+    mogh_auth_server::rand::random_string(32),
+  )
+}
+
+/// [sign] at `timestamp` with `nonce`: the same request signed again.
+fn sign_at(
+  keys: &EncodedKeyPair,
+  host: &str,
+  method: &Method,
+  path: &str,
+  body: &[u8],
+  timestamp: i64,
+  nonce: String,
+) -> Signed {
+  let signed = mogh_auth_client::signature::sign_request_hybrid(
+    keys,
+    &SignedRequest {
+      host,
+      method: method.as_str(),
+      path_and_query: path,
+      timestamp,
+      nonce: &nonce,
+      body,
+    },
+  )
+  .unwrap();
+  Signed {
+    public_key: signed.public_key,
+    post_quantum_public_key: Some(signed.post_quantum_public_key),
+    host: host.to_string(),
+    timestamp,
+    signature: signed.signature,
+    nonce,
+  }
+}
+
+/// [sign] with the Ed25519 key alone, as a client signs which can't
+/// make the post-quantum signature.
+fn sign_ed25519(
   keys: &EncodedKeyPair,
   host: &str,
   method: &Method,
@@ -241,6 +307,7 @@ fn sign(
   .message();
   Signed {
     public_key: keys.public.as_str().to_string(),
+    post_quantum_public_key: None,
     host: host.to_string(),
     timestamp,
     signature: mogh_pki::signature::sign(
@@ -250,6 +317,28 @@ fn sign(
     .unwrap(),
     nonce,
   }
+}
+
+/// The fingerprint of the ML-DSA-65 key of `keys`, as a request
+/// signed with it proves it.
+fn fingerprint(keys: &EncodedKeyPair) -> String {
+  keys
+    .hybrid_public_key(PkiKind::Signature)
+    .unwrap()
+    .post_quantum
+    .unwrap()
+    .into_inner()
+}
+
+/// `signature` with its ML-DSA-65 half (past the 64 bytes of the
+/// Ed25519 one) taken from `other`.
+fn with_post_quantum_half_of(signature: &str, other: &str) -> String {
+  use data_encoding::BASE64;
+  let mut bytes = BASE64.decode(signature.as_bytes()).unwrap();
+  let other = BASE64.decode(other.as_bytes()).unwrap();
+  bytes.truncate(64);
+  bytes.extend_from_slice(&other[64..]);
+  BASE64.encode(&bytes)
 }
 
 fn now_millis() -> i64 {
@@ -282,7 +371,11 @@ async fn device_signatures_verify_end_to_end() {
     _ => panic!("the signed request must authenticate"),
   }
   let (signer, body) = SEEN.lock().unwrap().take().unwrap();
-  assert_eq!(signer, device.public.as_str());
+  // Signed with both keys.
+  assert_eq!(
+    signer,
+    SignedBy::new(device.public.as_str(), Some(fingerprint(&device)))
+  );
   let body: serde_json::Value =
     serde_json::from_slice(&body).unwrap();
   assert_eq!(body["type"], "GetVersion");
@@ -291,10 +384,14 @@ async fn device_signatures_verify_end_to_end() {
 
   let http = reqwest::Client::new();
   let post = |signed: Signed, body: &'static str| {
-    http
+    let mut request = http
       .post(format!("http://{addr}/read"))
       .header("x-api-type", "Device")
-      .header("x-api-public-key", signed.public_key)
+      .header("x-api-public-key", signed.public_key);
+    if let Some(key) = signed.post_quantum_public_key {
+      request = request.header("x-api-pq-public-key", key);
+    }
+    request
       .header("x-api-host", signed.host)
       .header("x-api-timestamp", signed.timestamp)
       .header("x-api-nonce", signed.nonce)
@@ -310,6 +407,58 @@ async fn device_signatures_verify_end_to_end() {
   // As signed: accepted.
   let res = post(signed_for(&host), body).await.unwrap();
   assert_eq!(res.status(), StatusCode::OK);
+  // Signed with the Ed25519 key alone: the signature verifies, the
+  // handler sees no post-quantum key (Core's auth decides whether
+  // the key takes it).
+  let res = post(
+    sign_ed25519(
+      &device,
+      &host,
+      &Method::POST,
+      "/read",
+      body.as_bytes(),
+    ),
+    body,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.status(), StatusCode::OK);
+  let (signer, _) = SEEN.lock().unwrap().take().unwrap();
+  assert_eq!(signer, SignedBy::ed25519(device.public.as_str()));
+  // An ML-DSA-65 half which doesn't verify: refused.
+  let tampered = {
+    let signed = signed_for(&host);
+    let other = signed_for(&host);
+    Signed {
+      signature: with_post_quantum_half_of(
+        &signed.signature,
+        &other.signature,
+      ),
+      ..signed
+    }
+  };
+  let res = post(tampered, body).await.unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  // The ML-DSA-65 key of another key pair, which signs its half
+  // itself: refused too, the post-quantum key is covered by the
+  // Ed25519 signature.
+  let other = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+  let res = post(
+    Signed {
+      post_quantum_public_key: signed_for(&host)
+        .post_quantum_public_key
+        .map(|_| {
+          sign(&other, &host, &Method::POST, "/read", body.as_bytes())
+            .post_quantum_public_key
+            .unwrap()
+        }),
+      ..signed_for(&host)
+    },
+    body,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
   // Another body under the same signature: refused.
   let res = post(
     signed_for(&host),
@@ -477,6 +626,10 @@ async fn post_with_delayed_body(
   (line, at)
 }
 
+/// A request is accepted once: the copy and the request signed anew
+/// (the same Ed25519 half with another ML-DSA-65 half, a signature
+/// which verifies and was never sent) are refused.
+///
 /// The late body bypass: the auth server checks the timestamp when
 /// the headers arrive and reads the body after, the replay check
 /// runs once it did. A replay whose headers come right away but
@@ -508,6 +661,45 @@ async fn replays_with_late_bodies_are_refused() {
   let (status, _) = post(original.clone(), 0).await;
   assert!(status.contains(" 200 "), "{status}");
   let (status, _) = post(original.clone(), 0).await;
+  assert!(status.contains(" 401 "), "{status}");
+  // The same request signed anew: an Ed25519 signature is the same
+  // every time, an ML-DSA-65 signature is new every time. So this is
+  // the original's Ed25519 half with another ML-DSA-65 half: a
+  // signature which verifies and was never sent, of the request seen.
+  // Refused all the same: the replay check keys on the request
+  // (`replay_key`), not on its signature.
+  let resigned = sign_at(
+    &device,
+    &host,
+    &Method::POST,
+    "/read",
+    body.as_bytes(),
+    original.timestamp,
+    original.nonce.clone(),
+  );
+  assert_ne!(resigned.signature, original.signature);
+  assert_eq!(
+    with_post_quantum_half_of(
+      &original.signature,
+      &resigned.signature
+    ),
+    resigned.signature,
+  );
+  mogh_auth_client::signature::verify_request_signature(
+    &SignedRequest {
+      host: &host,
+      method: "POST",
+      path_and_query: "/read",
+      timestamp: resigned.timestamp,
+      nonce: &resigned.nonce,
+      body: body.as_bytes(),
+    },
+    &resigned.public_key,
+    resigned.post_quantum_public_key.as_deref(),
+    &resigned.signature,
+  )
+  .unwrap();
+  let (status, _) = post(resigned, 0).await;
   assert!(status.contains(" 401 "), "{status}");
 
   let slow = signed_now();

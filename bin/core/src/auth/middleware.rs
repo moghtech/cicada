@@ -7,7 +7,7 @@ use cicada_client::entities::{
   capability::Capability,
   device::{
     DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
-    DeviceRecord,
+    DevicePublicKey, DeviceRecord,
   },
   onboarding_key::OnboardingKeyRecord,
   recovery_key::RecoveryKeyRecord,
@@ -53,6 +53,11 @@ pub struct ApiKeySession {
 #[derive(Clone)]
 pub struct DeviceSession {
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key the request was signed
+  /// with too, `None` for one signed with the Ed25519 key alone. A
+  /// websocket session stands only while the key's own fingerprint
+  /// still takes it (`post_quantum::session_still_valid`).
+  pub post_quantum: Option<String>,
 }
 
 /// What a request's credentials resolved to, see
@@ -336,7 +341,8 @@ pub async fn get_client_from_auth(
       let key = find_verify_api_key(key, &secret).await?;
       api_key_client(key, ip, require_user_enabled).await
     }
-    RequestAuthentication::PublicKey(public_key) => {
+    RequestAuthentication::PublicKey(signed_by) => {
+      let public_key = signed_by.public_key.clone();
       // A routing hint, not covered by the signature: which table
       // the verified signer is looked up in. A public key belongs to
       // one credential of any kind (the credential_public_keys
@@ -346,14 +352,14 @@ pub async fn get_client_from_auth(
       let client_type =
         client_type_header(headers)?.unwrap_or(ClientType::User);
       match client_type {
-        // A user's signing key: checked like an api key (the key's
-        // status, its whitelist, the user's whitelist, the user
-        // enabled). Workload users hold no signing keys (the auth
-        // server refuses them CreateSigningKey): one found anyway is
-        // refused too.
+        // A user's signing key: its post-quantum key, then checked
+        // like an api key (the key's status, its whitelist, the
+        // user's whitelist, the user enabled). Workload users hold no
+        // signing keys (the auth server refuses them
+        // CreateSigningKey): one found anyway is refused too.
         ClientType::User => {
-          let key =
-            super::signing_key::find_verify_signing_key(&public_key)
+          let (key, pin) =
+            super::signing_key::find_verify_signing_key(&signed_by)
               .await?;
           check_cidr_whitelist(ip, &key.cidr_whitelist)?;
           let user = authenticated_user(&key.user.0).await?;
@@ -363,6 +369,11 @@ pub async fn get_client_from_auth(
           }
           if require_user_enabled && !user.enabled {
             return Err(user_not_enabled());
+          }
+          // A disabled user's request is answered where the route
+          // takes one (`/user`), and enrolls nothing.
+          if user.enabled {
+            pin.enroll().await?;
           }
           Ok(Authenticated {
             client: Client::User(user),
@@ -385,6 +396,14 @@ pub async fn get_client_from_auth(
           .await?
           .context("Invalid client credentials")
           .status_code(StatusCode::UNAUTHORIZED)?;
+          let key = signing_device_key(&device, &public_key)?;
+          // The key's post-quantum key, before anything else is said
+          // of the device (see post_quantum).
+          let pin = super::post_quantum::check(
+            ClientType::Device,
+            key.post_quantum.as_deref(),
+            &signed_by,
+          )?;
           // Authentic, so alive, whatever it is answered below: a
           // device refused for its address or an expired key is not
           // gone (see ephemeral_devices). Devices syncing over plain
@@ -409,11 +428,8 @@ pub async fn get_client_from_auth(
           // device cannot be recovered, so the periphery should not
           // try): the key is known, it just aged out. The periphery
           // matches "public key expired" to try its recovery key.
-          let expired = device
-            .public_keys
-            .iter()
-            .find(|key| key.public_key == public_key)
-            .and_then(|key| key.expires_at)
+          let expired = key
+            .expires_at
             .is_some_and(|expires| expires <= chrono::Utc::now());
           if device.enabled && expired {
             // The signature verified: an aged-out key is no guess
@@ -429,10 +445,14 @@ pub async fn get_client_from_auth(
             );
           }
           if device.enabled {
+            pin.enroll().await?;
             Ok(Authenticated {
               client: Client::Device(device),
               api_key: None,
-              device_key: Some(DeviceSession { public_key }),
+              device_key: Some(DeviceSession {
+                public_key,
+                post_quantum: signed_by.post_quantum,
+              }),
             })
           } else {
             // FORBIDDEN, distinct from the 401 above: the device
@@ -454,10 +474,17 @@ pub async fn get_client_from_auth(
               .await?
               .context("Invalid client credentials")
               .status_code(StatusCode::UNAUTHORIZED)?;
+          // Its post-quantum key first (see post_quantum).
+          let pin = super::post_quantum::check(
+            ClientType::OnboardingKey,
+            onboarding_key.post_quantum.as_deref(),
+            &signed_by,
+          )?;
 
           // FORBIDDEN, like a device outside its whitelist.
           check_cidr_whitelist(ip, &onboarding_key.cidr_whitelist)?;
           ensure_onboarding_key_usable(&onboarding_key)?;
+          pin.enroll().await?;
           Ok(Authenticated::client(Client::OnboardingKey(
             onboarding_key,
           )))
@@ -479,6 +506,14 @@ pub async fn get_client_from_auth(
             )
             .await?
             .ok_or_else(invalid)?;
+          // Its post-quantum key first (see post_quantum): a request
+          // whose signature doesn't count learns nothing of the
+          // key's state.
+          let pin = super::post_quantum::check(
+            ClientType::RecoveryKey,
+            key.post_quantum.as_deref(),
+            &signed_by,
+          )?;
           if key.consumed_at.is_some()
             || key
               .expires_at
@@ -507,6 +542,7 @@ pub async fn get_client_from_auth(
                 .uncounted(),
             );
           }
+          pin.enroll().await?;
           Ok(Authenticated::client(Client::RecoveryKey(
             key,
             Box::new(device),
@@ -515,6 +551,32 @@ pub async fn get_client_from_auth(
       }
     }
   }
+}
+
+/// The key of `device` which signed the request (`public_key`, the
+/// one the device was found by), for its fingerprint and its expiry.
+/// A server error (500, logged) should the device's key list not
+/// hold it: read as a key which is neither enrolled nor expired, the
+/// request would pass both checks.
+fn signing_device_key<'a>(
+  device: &'a DeviceRecord,
+  public_key: &str,
+) -> mogh_error::Result<&'a DevicePublicKey> {
+  let key = device
+    .public_keys
+    .iter()
+    .find(|key| key.public_key == public_key);
+  if key.is_none() {
+    error!(
+      "Device {} ({}) was found by public key {public_key}, which \
+      its key list does not hold",
+      device.name.escape_debug(),
+      device.id.0
+    );
+  }
+  key
+    .context("Failed to read the device key which signed the request")
+    .status_code(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// The user a verified credential belongs to, as the request's
@@ -677,7 +739,7 @@ pub fn api_token_from_headers(
 mod tests {
   use axum::http::HeaderValue;
   use cicada_client::entities::{
-    typeid::ResourceId as _, user::UserId,
+    device::DeviceId, typeid::ResourceId as _, user::UserId,
   };
 
   use super::*;
@@ -719,6 +781,42 @@ mod tests {
         "{enabled} {admin}"
       );
     }
+  }
+
+  /// The key which signed a device's request is read from the
+  /// device's key list. Should the list not hold it, the request
+  /// fails (500) instead of passing as the request of a key which is
+  /// neither enrolled nor expired.
+  #[test]
+  fn a_device_key_missing_from_its_list_is_a_server_error() {
+    let now = chrono::Utc::now();
+    let device = DeviceRecord {
+      id: DeviceId::from_u128(1),
+      name: String::from("key-list-device"),
+      public_keys: vec![DevicePublicKey {
+        public_key: String::from("listed"),
+        post_quantum: Some(String::from("fingerprint")),
+        created_at: now,
+        expires_at: Some(now),
+      }],
+      enabled: true,
+      groups: Vec::new(),
+      connected: false,
+      periphery_version: None,
+      agent: None,
+      mounts: Vec::new(),
+      last_seen_at: None,
+      cidr_whitelist: Vec::new(),
+      created_at: now,
+      updated_at: now,
+      key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
+    };
+    let key = signing_device_key(&device, "listed").unwrap();
+    assert_eq!(key.post_quantum.as_deref(), Some("fingerprint"));
+    assert_eq!(key.expires_at, Some(now));
+    let missing = signing_device_key(&device, "missing").unwrap_err();
+    assert_eq!(missing.status, StatusCode::INTERNAL_SERVER_ERROR);
   }
 
   /// A `T_..` api token is recognized in X-API-TOKEN, and as the

@@ -15,7 +15,7 @@ use cicada_client::{
   },
 };
 use mogh_auth_client::config::{
-  ExternalLoginProvider, TrustedIssuer,
+  ExternalLoginProvider, PostQuantumSignatures, TrustedIssuer,
 };
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, Login, LoginKind,
@@ -63,6 +63,7 @@ use crate::{
         CreateSigningKeyQuery, create_signing_key,
         delete_signing_key_with_public_key,
         find_credential_public_key_kind, find_signing_key,
+        pin_signing_key_post_quantum,
       },
       user::*,
     },
@@ -78,6 +79,7 @@ pub mod init_admin;
 pub mod login_provider;
 pub mod middleware;
 pub mod onboarding_token;
+pub mod post_quantum;
 pub mod session;
 #[cfg(test)]
 mod signed_requests;
@@ -1028,6 +1030,8 @@ impl AuthImpl for CicadaAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
       let mut signed = false;
+      // A signing key's enrollment, once every check passed.
+      let mut enroll = None;
       // A session: checked against the sessions the user ended once
       // the user is loaded.
       let mut session = None;
@@ -1047,22 +1051,24 @@ impl AuthImpl for CicadaAuthImpl {
           check_cidr_whitelist(ip, &key.cidr_whitelist)?;
           key.user.0
         }
-        RequestAuthentication::PublicKey(public_key) => {
-          match signing_key::find_verify_signing_key(&public_key)
-            .await
+        RequestAuthentication::PublicKey(signed_by) => {
+          match signing_key::find_verify_signing_key(&signed_by).await
           {
-            Ok(key) => {
+            Ok((key, pin)) => {
               check_cidr_whitelist(ip, &key.cidr_whitelist)?;
               signed = true;
+              enroll = Some(pin);
               key.user.0
             }
             // A device's own key: a credential, but not for this.
             Err(e)
               if e.status == StatusCode::UNAUTHORIZED
                 && matches!(
-                  find_credential_public_key_kind(&public_key)
-                    .await?
-                    .as_deref(),
+                  find_credential_public_key_kind(
+                    &signed_by.public_key
+                  )
+                  .await?
+                  .as_deref(),
                   Some("Device" | "OnboardingKey" | "RecoveryKey")
                 ) =>
             {
@@ -1094,6 +1100,13 @@ impl AuthImpl for CicadaAuthImpl {
       }
       if !user.enabled {
         return Err(user_not_enabled());
+      }
+      // A signing key not enrolled is enrolled by its request once
+      // taken: the user's whitelist is the auth server's check, after
+      // this, so it is checked here too first.
+      if let Some(pin) = enroll {
+        check_cidr_whitelist(ip, &user.cidr_whitelist)?;
+        pin.enroll().await?;
       }
       Ok(user_id)
     })
@@ -1823,6 +1836,37 @@ impl AuthImpl for CicadaAuthImpl {
     core_config().signed_request_timestamp_tolerance_ms
   }
 
+  /// `post_quantum_signatures` (default `enrolled`): for every
+  /// credential which signs requests, users' signing keys
+  /// ([signing_key::find_verify_signing_key], and the auth server's
+  /// own create: whether a generated key is stored enrolled) as well
+  /// as device, onboarding and recovery keys
+  /// ([middleware::get_client_from_auth]).
+  fn signing_key_post_quantum_signatures(
+    &self,
+  ) -> PostQuantumSignatures {
+    post_quantum::policy()
+  }
+
+  /// Sets the signing key's fingerprint where none is set, and
+  /// returns the one the key has after that (`None`: the key is
+  /// gone), which the auth server compares with the request's
+  /// ([pin_signing_key_post_quantum], one statement). Core
+  /// authenticates its signing keys itself
+  /// ([signing_key::find_verify_signing_key], enrolled the same way
+  /// by [post_quantum::PostQuantumCheck::enroll]); this serves the
+  /// auth server's default `get_signing_key`.
+  fn pin_signing_key_post_quantum(
+    &self,
+    public_key: String,
+    fingerprint: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<Option<String>>>
+  {
+    Box::pin(async move {
+      pin_signing_key_post_quantum(&public_key, &fingerprint).await
+    })
+  }
+
   /// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES) (the
   /// auth server's 2 MB default, which axum's body extractors apply
   /// to the request apis as well): Periphery's http transport
@@ -1844,7 +1888,10 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// A signed request whose signer authenticated, right before it is
-  /// handled: a second one with its signature is a replay, refused
+  /// handled: a second one with its public key, timestamp and nonce
+  /// ([AcceptedSignature::replay_key], what the signature covers,
+  /// never the signature itself: whoever broke one algorithm of a
+  /// hybrid signature makes that half anew) is a replay, refused
   /// (401), and one completed later than the timestamp tolerance plus
   /// the body timeout after its timestamp is refused for its time
   /// ([mogh_auth_server::replay], in the memory of this Core
@@ -1865,7 +1912,10 @@ impl AuthImpl for CicadaAuthImpl {
 
   /// A new signing key of the user (the auth server validated the
   /// name and whitelist, and normalized the public key, an Ed25519
-  /// key, or generated the pair). Unique among every credential's
+  /// key, or generated the pair). `post_quantum` is the fingerprint
+  /// of its ML-DSA-65 key where it was registered with one (or the
+  /// auth server generated it while only enrolled keys are taken):
+  /// stored with it, the key is enrolled from the start. Unique among every credential's
   /// public key (the `credential_public_keys` registry: 409).
   /// Workload users are refused (403) here as well as by the auth
   /// server: they only act through the short lived tokens of their
@@ -1875,6 +1925,7 @@ impl AuthImpl for CicadaAuthImpl {
     user_id: String,
     body: mogh_auth_client::api::manage::CreateApiKey,
     public_key: String,
+    post_quantum: Option<String>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     // 0 means "never expires", as for api keys.
     let expires = expires_at_from_millis(body.expires);
@@ -1905,6 +1956,7 @@ impl AuthImpl for CicadaAuthImpl {
           user: UserId(user_id.clone()),
           name: body.name,
           public_key,
+          post_quantum,
           enabled: true,
           expires_at: expires,
           // Already trimmed + validated by the auth server.
@@ -2082,8 +2134,10 @@ mod tests {
   /// Core starts with). A verified request always carries its
   /// signature: the auth server refuses (401) one whose signature
   /// headers can't be read back, rather than hand the hook nothing to
-  /// check. The hook refuses a signature the second time it sees it,
-  /// and one whose request completed later than the tolerance plus
+  /// check. The hook refuses a request the second time it sees it
+  /// (its public key, timestamp and nonce), even with one half of its
+  /// hybrid signature made anew, and one whose request completed
+  /// later than the tolerance plus
   /// the 30 second body timeout after its timestamp (Core's own
   /// window, read from this impl).
   #[tokio::test]
@@ -2101,7 +2155,9 @@ mod tests {
       Duration::from_secs(30)
     );
     let err = accepted_signature(
-      &RequestAuthentication::PublicKey(String::from("key")),
+      &RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519("key"),
+      ),
       &axum::http::HeaderMap::new(),
     )
     .err()
@@ -2111,12 +2167,16 @@ mod tests {
     let window_ms =
       CicadaAuthImpl.signing_key_timestamp_tolerance_ms() as i64
         + 30_000;
-    let signed_ago = |ago_ms: i64| AcceptedSignature {
-      public_key: String::from("key"),
-      host: String::from("cicada.example.com"),
-      timestamp: chrono::Utc::now().timestamp_millis() - ago_ms,
-      nonce: String::from("nonce"),
-      signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
+    let signed_ago = |ago_ms: i64| {
+      AcceptedSignature::new(
+        "key",
+        Some(String::from("FINGERPRINT")),
+        "cicada.example.com",
+        chrono::Utc::now().timestamp_millis() - ago_ms,
+        // Each check a request of its own.
+        uuid::Uuid::new_v4().to_string(),
+        "ed25519.mldsa65",
+      )
     };
     // A slow body, within the window: accepted.
     CicadaAuthImpl
@@ -2142,7 +2202,17 @@ mod tests {
       .await
       .unwrap();
     let err = CicadaAuthImpl
-      .accept_signed_request(accepted)
+      .accept_signed_request(accepted.clone())
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.error.to_string(), "Invalid client credentials");
+    // The same request with one half of its hybrid signature made
+    // anew (whoever broke that algorithm can): still the request seen.
+    let mut resigned = accepted;
+    resigned.signature = String::from("ed25519.another-mldsa65");
+    let err = CicadaAuthImpl
+      .accept_signed_request(resigned)
       .await
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);

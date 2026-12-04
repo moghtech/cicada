@@ -61,8 +61,9 @@ const METHOD: &str = "CreateInitAdmin";
 pub struct InitAdminSigningKey {
   /// The key's name (`init_admin_signing_key_name`).
   pub name: String,
-  /// The public key, an Ed25519 key as PEM or base64 SPKI
-  /// (`init_admin_signing_key`).
+  /// The public key, an Ed25519 key as PEM or base64 SPKI, which may
+  /// be followed by the fingerprint of its ML-DSA-65 key
+  /// (`<public key>.<fingerprint>`, `init_admin_signing_key`).
   pub public_key: String,
   /// The expiry (`init_admin_signing_key_expires`), see
   /// [parse_expiry].
@@ -92,14 +93,23 @@ impl InitAdminSigningKey {
   /// The key validated as `CreateSigningKey` validates one (400
   /// otherwise, naming the setting): the name as a key name, the
   /// public key an Ed25519 key, stored as a signed request names
-  /// its signer (base64 spki der), the expiry counted from now, and
-  /// the whitelist trimmed with each entry a CIDR range or ip.
+  /// its signer (base64 spki der) with the fingerprint it is given
+  /// with (enrolled from the start; required where Core only takes
+  /// enrolled keys), the expiry counted from now, and the whitelist
+  /// trimmed with each entry a CIDR range or ip.
   pub fn validated(self) -> mogh_error::Result<FirstUserSigningKey> {
     setting(
       CicadaAuthImpl.validate_api_key_name(&self.name),
       "init_admin_signing_key_name",
     )?;
-    let public_key = normalize_public_key(&self.public_key)?;
+    let (public_key, post_quantum) =
+      normalize_public_key(&self.public_key)?;
+    setting(
+      super::post_quantum::require_fingerprint(
+        post_quantum.as_deref(),
+      ),
+      "init_admin_signing_key",
+    )?;
     let expires_at = expires_at(&self.expires)?;
     let cidr_whitelist = setting(
       normalize_cidr_whitelist(self.cidr_whitelist),
@@ -108,6 +118,7 @@ impl InitAdminSigningKey {
     Ok(FirstUserSigningKey {
       name: self.name,
       public_key,
+      post_quantum,
       expires_at,
       cidr_whitelist,
     })
@@ -130,18 +141,27 @@ fn setting<T>(
 
 /// The public key as signed requests are matched with (base64 spki
 /// der), so a key given as PEM is stored in the form the middleware
-/// returns, as the auth server's `CreateSigningKey` stores one.
+/// returns, as the auth server's `CreateSigningKey` stores one, and
+/// the fingerprint of its ML-DSA-65 key when it is given with it
+/// (`<public key>.<fingerprint>`, `mogh_pki::pq::HybridPublicKey`).
 /// BAD_REQUEST if it isn't an Ed25519 public key: signatures only
 /// verify with one. The value is never repeated: it is public, but
 /// an operator may have pasted the wrong thing.
 fn normalize_public_key(
   public_key: &str,
-) -> mogh_error::Result<String> {
-  mogh_pki::SpkiPublicKey::from_maybe_pem(
+) -> mogh_error::Result<(String, Option<String>)> {
+  mogh_pki::pq::HybridPublicKey::parse(
     mogh_pki::PkiKind::Signature,
     public_key.trim(),
   )
-  .map(mogh_pki::SpkiPublicKey::into_inner)
+  .map(|key| {
+    (
+      key.public_key.into_inner(),
+      key
+        .post_quantum
+        .map(mogh_pki::pq::PqFingerprint::into_inner),
+    )
+  })
   .map_err(|e| {
     if e.is::<mogh_pki::WrongKeyAlgorithm>() {
       e.context(
@@ -151,7 +171,8 @@ fn normalize_public_key(
     } else {
       e.context(
         "Invalid 'init_admin_signing_key': not an Ed25519 public key \
-        (PEM or base64 SPKI)",
+        (PEM or base64 SPKI), alone or followed by '.' and the \
+        fingerprint of its post-quantum key",
       )
     }
   })
@@ -436,6 +457,77 @@ mod tests {
       // The value is never repeated.
       assert!(!message.contains("not a key"), "{message}");
     }
+  }
+
+  /// The key may be given with the fingerprint of its ML-DSA-65 key
+  /// (`<public key>.<fingerprint>`): stored with it, enrolled from
+  /// the start. A fingerprint which is none is refused, and so is a
+  /// key without one where Core only takes enrolled keys.
+  #[test]
+  fn the_signing_key_may_come_with_its_fingerprint() {
+    use mogh_auth_client::config::PostQuantumSignatures;
+    let pair = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let hybrid = pair.hybrid_public_key(PkiKind::Signature).unwrap();
+    let fingerprint =
+      hybrid.post_quantum.clone().unwrap().into_inner();
+    let key = |public_key: String| InitAdminSigningKey {
+      name: String::from("terraform"),
+      public_key,
+      expires: String::from("0"),
+      cidr_whitelist: Vec::new(),
+    };
+    let valid = key(hybrid.to_string()).validated().unwrap();
+    assert_eq!(valid.public_key, pair.public.as_str());
+    assert_eq!(
+      valid.post_quantum.as_deref(),
+      Some(fingerprint.as_str())
+    );
+    // PEM followed by the fingerprint.
+    let valid =
+      key(format!("{}.{fingerprint}", pair.public.as_pem()))
+        .validated()
+        .unwrap();
+    assert_eq!(valid.public_key, pair.public.as_str());
+    assert_eq!(
+      valid.post_quantum.as_deref(),
+      Some(fingerprint.as_str())
+    );
+    let plain =
+      key(pair.public.as_str().to_string()).validated().unwrap();
+    assert_eq!(plain.post_quantum, None);
+    let e =
+      key(format!("{}.not-a-fingerprint", pair.public.as_str()))
+        .validated()
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", e.error).contains("init_admin_signing_key"),
+      "{:#}",
+      e.error
+    );
+    // Only enrolled keys taken: one without its fingerprint is no key
+    // Core would take a request of.
+    super::super::post_quantum::TEST_POLICY.sync_scope(
+      PostQuantumSignatures::Required,
+      || {
+        let e = key(pair.public.as_str().to_string())
+          .validated()
+          .unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        let message = format!("{:#}", e.error);
+        assert!(
+          message.contains("init_admin_signing_key"),
+          "{message}"
+        );
+        assert!(
+          message.contains(
+            super::super::post_quantum::FINGERPRINT_REQUIRED
+          ),
+          "{message}"
+        );
+        key(hybrid.to_string()).validated().unwrap();
+      },
+    );
   }
 
   /// Nothing without the public key; with it, the other settings
