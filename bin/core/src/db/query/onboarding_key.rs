@@ -189,6 +189,9 @@ pub struct CreateOnboardingKeyQuery {
   /// trusted issuer rule (`issuer_id` and `rule_id` then): the
   /// `onboarding_keys_credential` CHECK keeps it one or the other.
   pub public_key: Option<String>,
+  /// The fingerprint of the ML-DSA-65 key of `public_key` (which
+  /// is then enrolled), None for a key bound to a rule.
+  pub post_quantum: Option<String>,
   pub issuer_id: Option<String>,
   pub rule_id: Option<String>,
   pub enabled: bool,
@@ -208,6 +211,7 @@ pub async fn create_onboarding_key(
   set_fields!(insert, query: {
     name,
     public_key,
+    post_quantum,
     issuer_id,
     rule_id,
     enabled,
@@ -245,8 +249,14 @@ async fn lock_onboarding_key_groups(
 /// A `public_key` given is validated and stored in its canonical
 /// form, like a device's
 /// ([normalize_public_key](super::device::normalize_public_key),
-/// 400). `check` runs first on the key's groups as the write locked
-/// its row, see [super::device::update_device_checked].
+/// 400), with the fingerprint it is given with: the key the
+/// onboarding key has keeps its own
+/// ([kept_post_quantum](super::device::kept_post_quantum), 409 for
+/// another one), another key takes the one given (or none; 400
+/// where Core only takes enrolled keys,
+/// [require_fingerprint](crate::auth::post_quantum::require_fingerprint)).
+/// `check` runs first on the key's groups as the write locked its row, see
+/// [super::device::update_device_checked].
 pub async fn update_onboarding_key_checked(
   body: UpdateOnboardingKey,
   check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
@@ -259,7 +269,7 @@ pub async fn update_onboarding_key_checked(
     .device_delete_after_disconnect_secs
     .map(super::device::validate_delete_after_disconnect)
     .transpose()?;
-  let public_key = body
+  let given = body
     .public_key
     .as_deref()
     .map(|public_key| {
@@ -272,7 +282,6 @@ pub async fn update_onboarding_key_checked(
   let mut update = UpdateBuilder::new("onboarding_keys");
   set_opt_fields!(update, body: {
     name,
-    public_key => public_key,
     issuer_id,
     rule_id,
     enabled,
@@ -288,6 +297,33 @@ pub async fn update_onboarding_key_checked(
     .await
     .context("Failed to begin transaction")?;
   check(&lock_onboarding_key_groups(&mut tx, id).await?)?;
+  if let Some(given) = given {
+    // The key as the lock holds it: an enrollment by a request
+    // ([pin_onboarding_key_post_quantum]) landed before, or waits.
+    let (current, stored) =
+      sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT public_key, post_quantum FROM onboarding_keys
+         WHERE id = $1",
+      )
+      .bind(id)
+      .fetch_one(&mut *tx)
+      .await
+      .context("Failed to read onboarding key")?;
+    let post_quantum =
+      if current.as_deref() == Some(given.public_key.as_str()) {
+        super::device::kept_post_quantum(
+          stored.as_deref(),
+          given.post_quantum.as_deref(),
+        )?
+      } else {
+        given.post_quantum
+      };
+    crate::auth::post_quantum::require_fingerprint(
+      post_quantum.as_deref(),
+    )?;
+    update.set("public_key", given.public_key);
+    update.set("post_quantum", post_quantum);
+  }
   let key = update
     .fetch_updated(id, &mut *tx)
     .await
@@ -298,6 +334,32 @@ pub async fn update_onboarding_key_checked(
     .status_code(StatusCode::NOT_FOUND)??;
   tx.commit().await.context("Failed to commit transaction")?;
   Ok(key)
+}
+
+/// Enrolls the onboarding key with `public_key` with the ML-DSA-65
+/// key of `fingerprint`, the one its first request signed with both
+/// keys proved (see the auth middleware): only where it has none,
+/// in one statement, so of two first requests arriving together one
+/// wins and a stored fingerprint is never replaced. Returns the
+/// fingerprint the key has after it (`fingerprint`, or the one it
+/// was enrolled with first), `None` when no onboarding key has the
+/// public key.
+pub async fn pin_onboarding_key_post_quantum(
+  public_key: &str,
+  fingerprint: &str,
+) -> mogh_error::Result<Option<String>> {
+  sqlx::query_scalar(
+    "UPDATE onboarding_keys
+     SET post_quantum = COALESCE(post_quantum, $1)
+     WHERE public_key = $2
+     RETURNING post_quantum",
+  )
+  .bind(fingerprint)
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to enroll onboarding key")
+  .map_err(Into::into)
 }
 
 /// [update_onboarding_key_checked] without a check.

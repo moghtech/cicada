@@ -107,6 +107,7 @@ mod tests {
       logger::{LogLevel, StdioLogMode},
     },
   };
+  use mogh_auth_client::config::PostQuantumSignatures;
 
   use super::{
     super::{ConfigSources, load_core_config},
@@ -269,6 +270,7 @@ mod tests {
     "CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "120" => |c| c.google_oauth_token_exchange.max_token_age_secs == 120;
     "CICADA_REAUTHENTICATION_WINDOW_SECONDS" = "60" => |c| c.reauthentication_window_seconds == 60;
     "CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS" = "5000" => |c| c.signed_request_timestamp_tolerance_ms == 5000;
+    "CICADA_POST_QUANTUM_SIGNATURES" = "required" => |c| c.post_quantum_signatures == PostQuantumSignatures::Required;
     "CICADA_AUTH_RATE_LIMIT_DISABLED" = "true" => |c| c.auth_rate_limit_disabled;
     "CICADA_AUTH_RATE_LIMIT_MAX_ATTEMPTS" = "9" => |c| c.auth_rate_limit_max_attempts == 9;
     "CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS" = "45" => |c| c.auth_rate_limit_window_seconds == 45;

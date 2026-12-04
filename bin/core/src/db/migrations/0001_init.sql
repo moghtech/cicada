@@ -1040,6 +1040,21 @@ CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 -- public key and uses it to make sure that the signature is
 -- correct. Cicada has no data that can sign for the user.
 --
+-- Each Ed25519 key also has an ML-DSA-65 key, which the client
+-- derives from the same private key. A hybrid request has a
+-- signature of each key. The post_quantum column of the four
+-- credential tables (signing_keys, device_public_keys,
+-- onboarding_keys, recovery_keys) contains the fingerprint of the
+-- ML-DSA-65 public key: the base64 of its SHA-256. A credential
+-- with a fingerprint is enrolled. Cicada then refuses a request of
+-- the credential that the ML-DSA-65 key of the fingerprint does not
+-- sign too (post_quantum_signatures sets if a request with the
+-- Ed25519 signature alone is accepted). NULL is a credential that
+-- is not enrolled. The first request that such a credential signs
+-- with both keys enrolls it. That UPDATE only sets a NULL
+-- fingerprint and never replaces one. A fingerprint is removed
+-- only with its key: remove the key, and add it again.
+--
 -- The conditions of api_keys are applicable here too. A name is
 -- unique for one user. A key has an enabled flag, an expiry time,
 -- and a source IP whitelist, which is applicable together with the
@@ -1053,6 +1068,9 @@ CREATE TABLE signing_keys (
   -- Through credential_public_keys, it is also unique across all
   -- the credential kinds.
   public_key  TEXT NOT NULL UNIQUE,
+  -- The fingerprint of the ML-DSA-65 key of the public key (refer
+  -- to the comment before this table), or NULL.
+  post_quantum TEXT,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   expires_at  TIMESTAMPTZ,
   -- This whitelist is applicable to each request that the key
@@ -1147,6 +1165,10 @@ CREATE INDEX devices_name_trgm
 CREATE TABLE device_public_keys (
   public_key  TEXT PRIMARY KEY,
   device_id   UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  -- The fingerprint of the ML-DSA-65 key of the public key, or NULL
+  -- (refer to signing_keys). A write that names a key of the device
+  -- without a fingerprint keeps the fingerprint of the key.
+  post_quantum TEXT,
   created_at  TIMESTAMPTZ NOT NULL
 );
 
@@ -1163,6 +1185,11 @@ CREATE TABLE onboarding_keys (
   -- request with the private key, and Cicada finds the onboarding
   -- key by this public key.
   public_key  TEXT UNIQUE,
+  -- The fingerprint of the ML-DSA-65 key of the public key, or NULL
+  -- (refer to signing_keys). A key that Cicada makes, or that it
+  -- gets from its private key, has the fingerprint from the start.
+  -- A key for a trusted issuer rule has no fingerprint.
+  post_quantum TEXT,
   -- The second kind is a key for a trusted issuer rule. The device
   -- sends no signature, but a token from its platform, for example
   -- a service account token of Kubernetes. Cicada uses the trusted
@@ -1182,6 +1209,8 @@ CREATE TABLE onboarding_keys (
         AND rule_id IS NOT NULL)
   ),
   CONSTRAINT onboarding_keys_issuer_rule_key UNIQUE (issuer_id, rule_id),
+  CONSTRAINT onboarding_keys_post_quantum
+    CHECK (post_quantum IS NULL OR public_key IS NOT NULL),
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
   expires_at  TIMESTAMPTZ,
@@ -1221,6 +1250,10 @@ CREATE TABLE recovery_keys (
   id          UUID PRIMARY KEY,
   device_id   UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   public_key  TEXT NOT NULL UNIQUE,
+  -- The fingerprint of the ML-DSA-65 key of the public key (refer
+  -- to signing_keys). Cicada makes the key, and stores it with its
+  -- fingerprint.
+  post_quantum TEXT,
   expires_at  TIMESTAMPTZ,
   consumed_at TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL,

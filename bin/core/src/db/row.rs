@@ -393,6 +393,7 @@ pub fn signing_key_record(
     user: get_id::<UserId>(r, "user_id")?,
     name: r.try_get("name")?,
     public_key: r.try_get("public_key")?,
+    post_quantum: r.try_get("post_quantum")?,
     enabled: r.try_get("enabled")?,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
@@ -441,6 +442,7 @@ pub fn onboarding_key_record(
     public_key: r
       .try_get::<Option<String>, _>("public_key")?
       .unwrap_or_default(),
+    post_quantum: r.try_get("post_quantum")?,
     issuer_id: r
       .try_get::<Option<String>, _>("issuer_id")?
       .unwrap_or_default(),
@@ -469,6 +471,7 @@ pub fn recovery_key_record(
     id: get_id::<RecoveryKeyId>(r, "id")?,
     device: get_id::<DeviceId>(r, "device_id")?,
     public_key: r.try_get("public_key")?,
+    post_quantum: r.try_get("post_quantum")?,
     expires_at: get_opt_ts(r, "expires_at")?,
     consumed_at: get_opt_ts(r, "consumed_at")?,
     created_at: get_ts(r, "created_at")?,

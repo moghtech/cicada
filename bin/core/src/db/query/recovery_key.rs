@@ -46,6 +46,9 @@ pub async fn find_recovery_key_with_public_key(
 pub struct CreateRecoveryKeyQuery {
   pub device_id: uuid::Uuid,
   pub public_key: String,
+  /// The fingerprint of the key's ML-DSA-65 key: Core makes the
+  /// key, so it is enrolled from the start.
+  pub post_quantum: Option<String>,
   pub expires_at: Option<Iso8601Timestamp>,
 }
 
@@ -56,6 +59,7 @@ pub async fn create_recovery_key(
   set_fields!(insert, query: {
     device_id,
     public_key,
+    post_quantum,
     expires_at,
   });
   insert
@@ -63,6 +67,31 @@ pub async fn create_recovery_key(
     .await
     .context("Failed to create recovery key on database")
     .map(|row| recovery_key_record(&row))?
+}
+
+/// Enrolls the recovery key with `public_key` with the ML-DSA-65 key
+/// of `fingerprint`, the one its request signed with both keys
+/// proved, where it has none (a key stored before keys were made
+/// enrolled): one statement, never replacing a stored fingerprint.
+/// Returns the fingerprint the key has after it (`fingerprint`, or
+/// the one it was enrolled with first), `None` when no recovery key
+/// has the public key.
+pub async fn pin_recovery_key_post_quantum(
+  public_key: &str,
+  fingerprint: &str,
+) -> mogh_error::Result<Option<String>> {
+  sqlx::query_scalar(
+    "UPDATE recovery_keys
+     SET post_quantum = COALESCE(post_quantum, $1)
+     WHERE public_key = $2
+     RETURNING post_quantum",
+  )
+  .bind(fingerprint)
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to enroll recovery key")
+  .map_err(Into::into)
 }
 
 /// Deletes the recovery key. `check` runs first on the groups of

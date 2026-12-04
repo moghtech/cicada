@@ -87,7 +87,8 @@ macro_rules! key_expires_sql {
 /// keys are still visible to it).
 pub(crate) const PUBLIC_KEYS_COL: &str = concat!(
   "(SELECT COALESCE(json_agg(json_build_object(",
-  "'public_key', k.public_key, 'created_at', k.created_at, ",
+  "'public_key', k.public_key, 'post_quantum', k.post_quantum, ",
+  "'created_at', k.created_at, ",
   "'expires_at', ",
   key_expires_sql!("k"),
   ") ORDER BY k.created_at, k.public_key), '[]'::json) ",
@@ -162,24 +163,42 @@ pub enum PublicKeyKind {
   OnboardingKey,
 }
 
+/// A public key a request registers for a credential which signs
+/// requests ([normalize_public_key]): the Ed25519 public key as
+/// stored and matched, and the fingerprint of its ML-DSA-65 key
+/// when it was given with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenKey {
+  /// The canonical base64 spki der a signed request names its
+  /// signer by.
+  pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key (`mogh_pki::pq::PqFingerprint`),
+  /// given as `<public key>.<fingerprint>`, which enrolls the key.
+  pub post_quantum: Option<String>,
+}
+
 /// A public key given in a request, as stored and matched: an
 /// Ed25519 public key, as pem (the `.pub` file beside a key file)
 /// or base64 spki der, surrounding whitespace ignored, stored as
 /// the canonical base64 spki der a signed request names its signer
 /// by. The signer is looked up by exact string, so a key stored in
-/// any other form could never match one.
+/// any other form could never match one. It may be followed by the
+/// fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`,
+/// `mogh_pki::pq::HybridPublicKey`, as Cicada's clients register the
+/// keys they hold), kept as [GivenKey::post_quantum].
 ///
 /// 400 when empty; when it is a key of another algorithm, saying
 /// which one is needed (an X25519 key, as these keys were before
-/// requests were signed with Ed25519); and, with the cause, for
-/// anything else mogh_pki refuses (no public key, a low order
-/// point, a non canonical encoding). The errors never contain the
-/// given value: they are logged and audited, and it may be a
-/// private key, given by mistake.
+/// requests were signed with Ed25519); when the fingerprint is
+/// malformed; and, with the cause, for anything else mogh_pki
+/// refuses (no public key, a low order point, a non canonical
+/// encoding). The errors never contain the given value: they are
+/// logged and audited, and it may be a private key, given by
+/// mistake.
 pub fn normalize_public_key(
   kind: PublicKeyKind,
   public_key: &str,
-) -> mogh_error::Result<String> {
+) -> mogh_error::Result<GivenKey> {
   let (empty, not_ed25519) = match kind {
     PublicKeyKind::Device => (
       "A device public key cannot be empty",
@@ -194,13 +213,27 @@ pub fn normalize_public_key(
   if public_key.is_empty() {
     return Err(anyhow!(empty).status_code(StatusCode::BAD_REQUEST));
   }
-  mogh_pki::SpkiPublicKey::from_maybe_pem(
+  mogh_pki::pq::HybridPublicKey::parse(
     mogh_pki::PkiKind::Signature,
     public_key,
   )
-  .map(mogh_pki::SpkiPublicKey::into_inner)
+  .map(|key| GivenKey {
+    public_key: key.public_key.into_inner(),
+    post_quantum: key
+      .post_quantum
+      .map(mogh_pki::pq::PqFingerprint::into_inner),
+  })
   .map_err(|e| {
-    if e.is::<mogh_pki::WrongKeyAlgorithm>() {
+    // The part after the last `.` is the fingerprint, as the parse
+    // splits it: told apart from a key which is none.
+    let bad_fingerprint = public_key
+      .rsplit_once(mogh_pki::pq::HYBRID_SEPARATOR)
+      .is_some_and(|(_, fingerprint)| {
+        mogh_pki::pq::PqFingerprint::parse(fingerprint).is_err()
+      });
+    if bad_fingerprint {
+      e.context(INVALID_FINGERPRINT)
+    } else if e.is::<mogh_pki::WrongKeyAlgorithm>() {
       e.context(not_ed25519)
     } else {
       e.context("Invalid public key")
@@ -209,23 +242,73 @@ pub fn normalize_public_key(
   .status_code(StatusCode::BAD_REQUEST)
 }
 
+/// How the refusal (400) of a public key given with a fingerprint
+/// which is none starts.
+pub const INVALID_FINGERPRINT: &str = "Invalid public key: the part after the last '.' is not the fingerprint of a post-quantum key (<public key>.<fingerprint>, the fingerprint the base64 of 32 bytes)";
+
+/// The fingerprint a key a credential has keeps through a write
+/// which names it again (`given`): the stored one when the key is
+/// given without one (a config holding plain public keys never
+/// un-enrolls a key), the given one where none is stored (the key is
+/// enrolled), the same one again. Another one than the stored one is
+/// refused (409): un-enrolling or replacing the post-quantum key of a
+/// key is removing the key, then adding it again.
+pub fn kept_post_quantum(
+  stored: Option<&str>,
+  given: Option<&str>,
+) -> mogh_error::Result<Option<String>> {
+  match (stored, given) {
+    (Some(stored), Some(given)) if stored != given => Err(
+      anyhow!(
+        "{POST_QUANTUM_KEY_CONFLICT}: to change it, remove the key and add it again"
+      )
+      .status_code(StatusCode::CONFLICT),
+    ),
+    (Some(stored), _) => Ok(Some(stored.to_string())),
+    (None, given) => Ok(given.map(str::to_string)),
+  }
+}
+
+/// How the refusal (409) of a key given with another fingerprint than
+/// the one it is enrolled with starts ([kept_post_quantum]).
+pub const POST_QUANTUM_KEY_CONFLICT: &str = "This public key is enrolled with another post-quantum key than the fingerprint given";
+
 /// [normalize_public_key] over a device's key list: each entry
 /// normalized (one that is no key refuses the list, 400), blanks
 /// dropped, and repeats removed by the canonical form (a pem and
-/// its base64 are the same key; order kept). None may be left:
-/// whether a device may hold no key is the caller's rule
-/// ([require_public_key]). Linear in the list (the repeats go
-/// through [dedupe](super::user::dedupe)): an onboarding key's
-/// holder reaches this with no capability at all.
+/// its base64 are the same key; order kept), a fingerprint given
+/// with any of them kept. The same key given with two fingerprints
+/// is refused (400). None may be left: whether a device may hold no
+/// key is the caller's rule ([require_public_key]). Linear in the
+/// list: an onboarding key's holder reaches this with no capability
+/// at all.
 pub fn normalize_public_keys(
   public_keys: Vec<String>,
-) -> mogh_error::Result<Vec<String>> {
-  let keys = public_keys
-    .iter()
-    .filter(|key| !key.trim().is_empty())
-    .map(|key| normalize_public_key(PublicKeyKind::Device, key))
-    .collect::<mogh_error::Result<Vec<_>>>()?;
-  Ok(super::user::dedupe(keys))
+) -> mogh_error::Result<Vec<GivenKey>> {
+  let mut keys = Vec::<GivenKey>::new();
+  let mut at = std::collections::HashMap::<String, usize>::new();
+  for key in public_keys.iter().filter(|key| !key.trim().is_empty()) {
+    let key = normalize_public_key(PublicKeyKind::Device, key)?;
+    match at.get(&key.public_key) {
+      None => {
+        at.insert(key.public_key.clone(), keys.len());
+        keys.push(key);
+      }
+      Some(&i) => match (&keys[i].post_quantum, key.post_quantum) {
+        (Some(first), Some(again)) if *first != again => {
+          return Err(
+            anyhow!(
+              "A public key is given twice, with two post-quantum fingerprints"
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        (None, again @ Some(_)) => keys[i].post_quantum = again,
+        _ => {}
+      },
+    }
+  }
+  Ok(keys)
 }
 
 /// At least one key in a list, as given or normalized (blanks are
@@ -238,12 +321,16 @@ pub fn require_public_key(
   public_keys: &[String],
 ) -> mogh_error::Result<()> {
   if public_keys.iter().all(|key| key.trim().is_empty()) {
-    return Err(
-      anyhow!("A device needs at least one public key")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
+    return Err(no_public_key());
   }
   Ok(())
+}
+
+/// The refusal (400) of a device left without a key, see
+/// [require_public_key].
+fn no_public_key() -> mogh_error::Error {
+  anyhow!("A device needs at least one public key")
+    .status_code(StatusCode::BAD_REQUEST)
 }
 
 /// The devices whose groups all fall within `managed_groups`
@@ -354,7 +441,8 @@ pub async fn find_device_public_key(
   public_key: &str,
 ) -> mogh_error::Result<Option<(DevicePublicKey, u64)>> {
   sqlx::query(concat!(
-    "SELECT k.public_key, k.created_at, d.key_max_age_secs, ",
+    "SELECT k.public_key, k.post_quantum, k.created_at, ",
+    "d.key_max_age_secs, ",
     key_expires_sql!("k"),
     " AS expires_at
      FROM device_public_keys k JOIN devices d ON d.id = k.device_id
@@ -369,6 +457,7 @@ pub async fn find_device_public_key(
     Ok((
       DevicePublicKey {
         public_key: row.try_get("public_key")?,
+        post_quantum: row.try_get("post_quantum")?,
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
       },
@@ -431,18 +520,87 @@ pub async fn set_devices_last_seen(
   Ok(())
 }
 
-/// Adds the keys the device does not have yet. A key held by
-/// another device hits the primary key (23505, mapped to 409 by
-/// the dispatcher).
+/// Adds the keys the device does not have yet, with the fingerprint
+/// each is given with. A key the device has keeps its fingerprint
+/// ([kept_post_quantum]): one given with a fingerprint where it has
+/// none is enrolled, one given with another one than its own is
+/// refused (409). A key left without one is refused (400) where Core
+/// only takes enrolled keys
+/// ([require_fingerprint](crate::auth::post_quantum::require_fingerprint)).
+/// A key held by another device hits the primary key (23505, mapped
+/// to 409 by the dispatcher).
+///
+/// Run under the device row lock (or on a device created in `tx`),
+/// which every key list change holds: the keys' rows are read
+/// `FOR UPDATE` too, so an enrollment by a request
+/// ([pin_device_public_key_post_quantum]) either lands before (and
+/// is compared) or waits for the commit (and finds the key enrolled).
 async fn insert_public_keys(
   tx: &mut Transaction<'_, Postgres>,
   device_id: Uuid,
-  public_keys: &[String],
+  keys: &[GivenKey],
   created_at: chrono::DateTime<chrono::Utc>,
 ) -> mogh_error::Result<()> {
+  let public_keys = keys
+    .iter()
+    .map(|key| key.public_key.clone())
+    .collect::<Vec<_>>();
+  let stored = sqlx::query_as::<_, (String, Option<String>)>(
+    "SELECT public_key, post_quantum FROM device_public_keys
+     WHERE device_id = $1 AND public_key = ANY($2)
+     FOR UPDATE",
+  )
+  .bind(device_id)
+  .bind(&public_keys)
+  .fetch_all(&mut **tx)
+  .await
+  .context("Failed to read device public keys")?
+  .into_iter()
+  .collect::<std::collections::HashMap<_, _>>();
+  // The keys the device has, enrolled by this write.
+  let mut enrolled = (Vec::new(), Vec::new());
+  for key in keys {
+    let Some(stored) = stored.get(&key.public_key) else {
+      crate::auth::post_quantum::require_fingerprint(
+        key.post_quantum.as_deref(),
+      )?;
+      continue;
+    };
+    let kept = kept_post_quantum(
+      stored.as_deref(),
+      key.post_quantum.as_deref(),
+    )?;
+    crate::auth::post_quantum::require_fingerprint(kept.as_deref())?;
+    if stored.is_none()
+      && let Some(fingerprint) = kept
+    {
+      enrolled.0.push(key.public_key.clone());
+      enrolled.1.push(fingerprint);
+    }
+  }
+  if !enrolled.0.is_empty() {
+    sqlx::query(
+      "UPDATE device_public_keys k SET post_quantum = v.fingerprint
+       FROM unnest($2::text[], $3::text[]) AS v(public_key, fingerprint)
+       WHERE k.device_id = $1 AND k.public_key = v.public_key
+         AND k.post_quantum IS NULL",
+    )
+    .bind(device_id)
+    .bind(&enrolled.0)
+    .bind(&enrolled.1)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to enroll device public keys")?;
+  }
+  let post_quantum = keys
+    .iter()
+    .map(|key| key.post_quantum.clone())
+    .collect::<Vec<_>>();
   sqlx::query(
-    "INSERT INTO device_public_keys (public_key, device_id, created_at)
-     SELECT k, $1, $2 FROM unnest($3::text[]) AS k
+    "INSERT INTO device_public_keys
+       (public_key, device_id, created_at, post_quantum)
+     SELECT k, $1, $2, pq
+     FROM unnest($3::text[], $4::text[]) AS t(k, pq)
      WHERE NOT EXISTS (
        SELECT 1 FROM device_public_keys e
        WHERE e.public_key = k AND e.device_id = $1
@@ -450,11 +608,38 @@ async fn insert_public_keys(
   )
   .bind(device_id)
   .bind(created_at)
-  .bind(public_keys)
+  .bind(&public_keys)
+  .bind(&post_quantum)
   .execute(&mut **tx)
   .await
   .context("Failed to add device public keys")?;
   Ok(())
+}
+
+/// Enrolls the device key `public_key` with the ML-DSA-65 key of
+/// `fingerprint`, the one its first request signed with both keys
+/// proved (see the auth middleware): only where the key has none,
+/// in one statement, so of two first requests arriving together
+/// one wins and a stored fingerprint is never replaced. Returns the
+/// fingerprint the key has after it (`fingerprint`, or the one it
+/// was enrolled with first), `None` when no device has the public
+/// key. The device's `updated_at` stays: the key list is the same.
+pub async fn pin_device_public_key_post_quantum(
+  public_key: &str,
+  fingerprint: &str,
+) -> mogh_error::Result<Option<String>> {
+  sqlx::query_scalar(
+    "UPDATE device_public_keys
+     SET post_quantum = COALESCE(post_quantum, $1)
+     WHERE public_key = $2
+     RETURNING post_quantum",
+  )
+  .bind(fingerprint)
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to enroll device public key")
+  .map_err(Into::into)
 }
 
 /// Locks the device row for the rest of the transaction (key list
@@ -556,8 +741,9 @@ pub async fn update_device(
 }
 
 /// Updates the row fields, and when `public_keys` is given
-/// replaces the key list: keys kept keep their `created_at`,
-/// dropped ones are removed, new ones added. `check` runs first on
+/// replaces the key list: keys kept keep their `created_at` and
+/// fingerprint (see [insert_public_keys]), dropped ones are
+/// removed, new ones added. `check` runs first on
 /// the device's groups as the write locked its row: who may edit
 /// it holds against a concurrent change of its groups, which a
 /// read before the write would miss.
@@ -570,8 +756,8 @@ pub async fn update_device_checked(
     .take()
     .map(normalize_public_keys)
     .transpose()?;
-  if let Some(public_keys) = &public_keys {
-    require_public_key(public_keys)?;
+  if public_keys.as_ref().is_some_and(Vec::is_empty) {
+    return Err(no_public_key());
   }
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -623,7 +809,12 @@ pub async fn update_device_checked(
        WHERE device_id = $1 AND NOT (public_key = ANY($2))",
     )
     .bind(id)
-    .bind(&public_keys)
+    .bind(
+      public_keys
+        .iter()
+        .map(|key| key.public_key.as_str())
+        .collect::<Vec<_>>(),
+    )
     .execute(&mut *tx)
     .await
     .context("Failed to remove device public keys")?;
@@ -638,7 +829,8 @@ pub async fn update_device_checked(
   )
 }
 
-/// Adds one key to the device (no-op for a key it already has).
+/// Adds one key to the device (for a key it already has, only its
+/// fingerprint may be set, see [insert_public_keys]).
 pub async fn add_device_public_key(
   id: &DeviceId,
   public_key: &str,
@@ -707,7 +899,7 @@ pub async fn retire_other_device_public_keys(
     "DELETE FROM device_public_keys k USING devices d
      WHERE d.id = k.device_id AND k.device_id = $1
        AND k.public_key <> $2
-     RETURNING k.public_key, k.created_at, ",
+     RETURNING k.public_key, k.post_quantum, k.created_at, ",
     key_expires_sql!("k"),
     " AS expires_at"
   ))
@@ -720,6 +912,7 @@ pub async fn retire_other_device_public_keys(
   .map(|row| {
     Ok(DevicePublicKey {
       public_key: row.try_get("public_key")?,
+      post_quantum: row.try_get("post_quantum")?,
       created_at: row.try_get("created_at")?,
       expires_at: row.try_get("expires_at")?,
     })
@@ -745,6 +938,9 @@ pub async fn retire_other_device_public_keys(
 /// `public_key` is validated first ([normalize_public_key], 400),
 /// before the transaction: a key no request could be signed with
 /// must not use up the recovery key and leave the device with it.
+/// It is stored as given, with its fingerprint or without: the
+/// device's keys are replaced, the one given included should the
+/// device have had it.
 pub async fn recover_device(
   recovery_key_id: Uuid,
   public_key: &str,
@@ -990,11 +1186,103 @@ mod tests {
       ] {
         assert_eq!(
           normalize_public_key(kind, &given).unwrap(),
-          canonical,
+          GivenKey {
+            public_key: canonical.clone(),
+            post_quantum: None,
+          },
           "{kind:?} {given:?}"
         );
       }
     }
+  }
+
+  /// A key given with the fingerprint of its ML-DSA-65 key
+  /// (`<public key>.<fingerprint>`, as the clients holding the
+  /// private key register it) is the same key, with the
+  /// fingerprint kept, whichever form the key is in.
+  #[test]
+  fn public_keys_take_their_post_quantum_fingerprint() {
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let hybrid = keys.hybrid_public_key(PkiKind::Signature).unwrap();
+    let fingerprint =
+      hybrid.post_quantum.clone().unwrap().into_inner();
+    let canonical = keys.public.as_str().to_string();
+    let expected = GivenKey {
+      public_key: canonical.clone(),
+      post_quantum: Some(fingerprint.clone()),
+    };
+    for kind in KINDS {
+      for given in [
+        hybrid.to_string(),
+        format!(" {hybrid}\n"),
+        format!("{canonical}.{fingerprint}"),
+        format!("{}.{fingerprint}", pem(&canonical)),
+      ] {
+        assert_eq!(
+          normalize_public_key(kind, &given).unwrap(),
+          expected,
+          "{kind:?} {given:?}"
+        );
+      }
+      // A fingerprint which is none: 400, said, never repeated.
+      for fingerprint in [
+        String::from("not-a-fingerprint"),
+        String::new(),
+        fingerprint[..fingerprint.len() - 4].to_string(),
+        format!("{fingerprint}AAAA"),
+      ] {
+        let given = format!("{canonical}.{fingerprint}");
+        let err = normalize_public_key(kind, &given).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{given:?}");
+        assert_eq!(err.error.to_string(), INVALID_FINGERPRINT);
+        let chain = format!("{:#}", err.error);
+        assert!(!chain.contains(&canonical), "{chain}");
+      }
+      // A key of another algorithm stays told so with a
+      // fingerprint.
+      let x25519 = test_x25519_public_key();
+      let err = normalize_public_key(
+        kind,
+        &format!("{x25519}.{fingerprint}"),
+      )
+      .unwrap_err();
+      assert!(
+        err.error.to_string().ends_with("are Ed25519 keys"),
+        "{:#}",
+        err.error
+      );
+    }
+  }
+
+  /// A key a credential has, named again: without a fingerprint it
+  /// keeps its own, with one where it has none it is enrolled, with
+  /// another one it is refused (409, the key is removed and added
+  /// again to change it).
+  #[test]
+  fn kept_keys_keep_their_post_quantum_fingerprint() {
+    assert_eq!(kept_post_quantum(None, None).unwrap(), None);
+    assert_eq!(
+      kept_post_quantum(None, Some("given")).unwrap().as_deref(),
+      Some("given")
+    );
+    assert_eq!(
+      kept_post_quantum(Some("stored"), None).unwrap().as_deref(),
+      Some("stored")
+    );
+    assert_eq!(
+      kept_post_quantum(Some("stored"), Some("stored"))
+        .unwrap()
+        .as_deref(),
+      Some("stored")
+    );
+    let err =
+      kept_post_quantum(Some("stored"), Some("other")).unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+      err.error.to_string().starts_with(POST_QUANTUM_KEY_CONFLICT),
+      "{:#}",
+      err.error
+    );
   }
 
   #[test]
@@ -1091,22 +1379,57 @@ mod tests {
       pem(&b),
     ])
     .unwrap();
-    assert_eq!(keys, [b.clone(), a.clone()]);
+    let public = |keys: &[GivenKey]| {
+      keys
+        .iter()
+        .map(|key| key.public_key.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(public(&keys), [b.clone(), a.clone()]);
     // None is a list as well: the caller decides whether a device
     // may hold no key.
     for none in [Vec::new(), vec![String::from(" "), String::new()]] {
       // As given (blanks are none), and normalized.
-      assert!(require_public_key(&none).is_err());
-      let keys = normalize_public_keys(none).unwrap();
-      assert!(keys.is_empty(), "{keys:?}");
-      let err = require_public_key(&keys).unwrap_err();
+      let err = require_public_key(&none).unwrap_err();
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert_eq!(
         err.error.to_string(),
         "A device needs at least one public key"
       );
+      let keys = normalize_public_keys(none).unwrap();
+      assert!(keys.is_empty(), "{keys:?}");
     }
-    assert!(require_public_key(&keys).is_ok());
+    assert!(require_public_key(&public(&keys)).is_ok());
+    // A key given with its fingerprint and without is one entry,
+    // with the fingerprint; given with two, the list is refused.
+    let [fp1, fp2] =
+      [1u8, 2].map(|byte| data_encoding::BASE64.encode(&[byte; 32]));
+    let keys = normalize_public_keys(vec![
+      a.clone(),
+      format!("{a}.{fp1}"),
+      pem(&a),
+      b.clone(),
+    ])
+    .unwrap();
+    assert_eq!(
+      keys,
+      [
+        GivenKey {
+          public_key: a.clone(),
+          post_quantum: Some(fp1.clone()),
+        },
+        GivenKey {
+          public_key: b.clone(),
+          post_quantum: None,
+        },
+      ]
+    );
+    let err = normalize_public_keys(vec![
+      format!("{a}.{fp1}"),
+      format!("{a}.{fp2}"),
+    ])
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
     // One entry that is no key refuses the list.
     for (invalid, says) in [
       (
@@ -1145,7 +1468,13 @@ mod tests {
     let started = std::time::Instant::now();
     let keys = normalize_public_keys(given).unwrap();
     let took = started.elapsed();
-    assert_eq!(keys, distinct);
+    assert_eq!(
+      keys
+        .into_iter()
+        .map(|key| key.public_key)
+        .collect::<Vec<_>>(),
+      distinct
+    );
     assert!(
       took < parse * 2 + std::time::Duration::from_secs(1),
       "{} keys took {took:?}, their parse {parse:?}",

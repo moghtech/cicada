@@ -15,7 +15,7 @@ use axum::{
   http::{Method, Request, StatusCode},
   routing::post,
 };
-use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+use mogh_pki::{EncodedKeyPair, PkiKind};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -132,10 +132,15 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
     read.header(cicada_client::API_HOST_HEADER),
     Some(mock.addr.to_string().as_str())
   );
+  // Signed with both keys, as Cicada's clients sign.
+  assert!(
+    read
+      .header(cicada_client::API_PQ_PUBLIC_KEY_HEADER)
+      .is_some()
+  );
   let verifies = |host: &str, path: &str| {
-    mogh_pki::signature::verify(
-      &SpkiPublicKey::from(key.public.as_str().to_string()),
-      cicada_client::SignedRequest {
+    mogh_auth_client::signature::verify_request_signature(
+      &cicada_client::SignedRequest {
         host,
         method: "POST",
         path_and_query: path,
@@ -146,12 +151,12 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
           .unwrap(),
         nonce: read.header(cicada_client::API_NONCE_HEADER).unwrap(),
         body: &read.body,
-      }
-      .message()
-      .as_bytes(),
+      },
+      key.public.as_str(),
+      read.header(cicada_client::API_PQ_PUBLIC_KEY_HEADER),
       read.header(cicada_client::API_SIGNATURE_HEADER).unwrap(),
     )
-    .is_ok()
+    .is_ok_and(|fingerprint| fingerprint.is_some())
   };
   let host = mock.addr.to_string();
   assert!(verifies(&host, "/read/GetEnvironmentSecrets"));

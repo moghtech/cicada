@@ -159,6 +159,9 @@ pub struct CreateSigningKeyQuery {
   pub user: UserId,
   pub name: String,
   pub public_key: String,
+  /// The fingerprint of the key's ML-DSA-65 key when it was given
+  /// with it (`<public key>.<fingerprint>`): the key is enrolled.
+  pub post_quantum: Option<String>,
   pub enabled: bool,
   pub expires_at: Option<Iso8601Timestamp>,
   pub cidr_whitelist: Vec<String>,
@@ -175,6 +178,7 @@ pub fn signing_key_insert(
     user_id => id_uuid(&query.user)?,
     name,
     public_key,
+    post_quantum,
     enabled,
     expires_at => query.expires_at,
     cidr_whitelist,
@@ -250,6 +254,32 @@ pub async fn update_signing_key_checked(
     .await
     .context("Failed to commit signing key update")?;
   Ok(key)
+}
+
+/// Enrolls the signing key with `public_key` with the ML-DSA-65 key
+/// of `fingerprint`, the one its first request signed with both
+/// keys proved (`AuthImpl::pin_signing_key_post_quantum`): only
+/// where it has none, in one statement, so of two first requests
+/// arriving together one wins and a stored fingerprint is never
+/// replaced. Returns the fingerprint the key has after it
+/// (`fingerprint`, or the one it was enrolled with first), `None`
+/// when no signing key has the public key.
+pub async fn pin_signing_key_post_quantum(
+  public_key: &str,
+  fingerprint: &str,
+) -> mogh_error::Result<Option<String>> {
+  sqlx::query_scalar(
+    "UPDATE signing_keys
+     SET post_quantum = COALESCE(post_quantum, $1)
+     WHERE public_key = $2
+     RETURNING post_quantum",
+  )
+  .bind(fingerprint)
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to enroll signing key")
+  .map_err(Into::into)
 }
 
 /// Deletes the signing key with the public key, 404 when there is

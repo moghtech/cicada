@@ -405,6 +405,9 @@ fn user_insert(body: CreateUser) -> InsertBuilder {
 pub struct FirstUserSigningKey {
   pub name: String,
   pub public_key: String,
+  /// The fingerprint of its ML-DSA-65 key, when the config gives the
+  /// key with it: enrolled from the start.
+  pub post_quantum: Option<String>,
   pub expires_at: Option<Iso8601Timestamp>,
   pub cidr_whitelist: Vec<String>,
 }
@@ -465,6 +468,7 @@ pub async fn create_first_user(
         user: user.id.clone(),
         name: key.name,
         public_key: key.public_key,
+        post_quantum: key.post_quantum,
         enabled: true,
         expires_at: key.expires_at,
         cidr_whitelist: key.cidr_whitelist,
