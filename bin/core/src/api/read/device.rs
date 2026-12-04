@@ -124,6 +124,7 @@ impl Resolve<ReadArgs> for GetDevicePublicKeyInfo {
         .max(0),
       max_age_seconds: max_age as i64,
       public_key: key.public_key,
+      post_quantum: key.post_quantum,
       created_at: key.created_at,
       expires_in_seconds: key.expires_at.map(|expires| {
         (expires - chrono::Utc::now()).num_seconds().max(0)

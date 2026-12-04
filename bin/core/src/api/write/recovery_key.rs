@@ -65,17 +65,21 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
     // (the subset rule, as at create).
     ensure_may_assign_groups(&access, &device.groups, false).await?;
     let private_key = format!("R_{}_R", random_string(28));
-    let public_key = EncodedKeyPair::from_private_key(
-      mogh_pki::PkiKind::Signature,
-      &private_key,
-    )?
-    .public
-    .into_inner();
+    // Enrolled from its creation: Periphery and cicada_loader sign
+    // the recovery with both keys.
+    let (public_key, post_quantum) =
+      super::onboarding_key::enrolled_public_key(
+        &EncodedKeyPair::from_private_key(
+          mogh_pki::PkiKind::Signature,
+          &private_key,
+        )?,
+      )?;
     let expires_at = expires_at_from_millis(self.expires)?;
     let created = query::recovery_key::create_recovery_key(
       CreateRecoveryKeyQuery {
         device_id: id_uuid(&device.id)?,
         public_key,
+        post_quantum,
         expires_at,
       },
     )

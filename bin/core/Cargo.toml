@@ -31,7 +31,9 @@ mogh_env_parser.workspace = true
 mogh_cache.workspace = true
 mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 mogh_server.workspace = true
-mogh_pki.workspace = true
+# `hybrid`: the fingerprints of post-quantum keys (registered
+# `<public key>.<fingerprint>`, and those of the keys Core makes).
+mogh_pki = { workspace = true, features = ["hybrid"] }
 # external
 data-encoding.workspace = true
 reqwest.workspace = true
@@ -71,8 +73,10 @@ zeroize.workspace = true
 # checks of hashes Core stored; Core hashes through the auth
 # server's `hash_password`.
 bcrypt.workspace = true
-# The signed request suite authenticates with the async client.
-cicada_client = { workspace = true, features = ["async"] }
+# The signed request suite authenticates with the async client; the
+# post-quantum suite onboards, rotates and recovers with the device
+# runtime.
+cicada_client = { workspace = true, features = ["async", "device"] }
 # The auth audit suite drives a router directly.
 tower.workspace = true
 # The shutdown tests raise signals, and close a device websocket.

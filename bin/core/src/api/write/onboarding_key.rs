@@ -59,7 +59,8 @@ fn bound_rule(
   }
 }
 
-/// The public key of a chosen onboarding private key.
+/// The public key of a chosen onboarding private key, with the
+/// fingerprint of its ML-DSA-65 key ([enrolled_public_key]).
 ///
 /// mogh_pki reads a value of 32 bytes or fewer as the raw Ed25519
 /// seed, zero padded, where it takes any form
@@ -77,16 +78,37 @@ fn bound_rule(
 /// value.
 fn chosen_public_key(
   private_key: &str,
-) -> mogh_error::Result<String> {
-  EncodedKeyPair::from_inline_key(
+) -> mogh_error::Result<(String, Option<String>)> {
+  let pair = EncodedKeyPair::from_inline_key(
     mogh_pki::PkiKind::Signature,
     private_key,
   )
-  .map(|pair| pair.public.into_inner())
   .map_err(|e| {
     e.context(INVALID_CHOSEN_KEY)
       .status_code(StatusCode::BAD_REQUEST)
-  })
+  })?;
+  enrolled_public_key(&pair)
+}
+
+/// The public key of a key pair Core holds the private key of (one
+/// it generated, or was given), with the fingerprint of the
+/// ML-DSA-65 key derived from it: stored with it, the key is
+/// enrolled from its creation. A bootstrap credential used by
+/// Cicada's own clients alone, which sign with both keys: enrolling
+/// it by its first request would protect nothing. Also a recovery
+/// key's ([CreateRecoveryKey](cicada_client::api::write::CreateRecoveryKey)).
+pub fn enrolled_public_key(
+  pair: &EncodedKeyPair,
+) -> mogh_error::Result<(String, Option<String>)> {
+  let hybrid = pair
+    .hybrid_public_key(mogh_pki::PkiKind::Signature)
+    .context("Failed to derive the post-quantum key")?;
+  Ok((
+    hybrid.public_key.into_inner(),
+    hybrid
+      .post_quantum
+      .map(mogh_pki::pq::PqFingerprint::into_inner),
+  ))
 }
 
 impl Resolve<WriteArgs> for CreateOnboardingKey {
@@ -127,7 +149,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       .private_key
       .as_deref()
       .filter(|private_key| !private_key.trim().is_empty());
-    let (private_key, public_key, bound) = match (bound, chosen) {
+    let (private_key, enrolled, bound) = match (bound, chosen) {
       (Some(_), Some(_)) => {
         return Err(
           anyhow!(
@@ -148,22 +170,28 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       // value, the all-zero key, an X25519 key from before requests
       // were signed with Ed25519) is the caller's to fix: 400.
       (None, Some(private_key)) => {
-        let public_key = chosen_public_key(private_key)?;
-        (private_key.to_string(), Some(public_key), None)
+        let enrolled = chosen_public_key(private_key)?;
+        (private_key.to_string(), Some(enrolled), None)
       }
       (None, None) => {
         let private_key = format!("O_{}_O", random_string(28));
-        let public_key = EncodedKeyPair::from_private_key(
-          mogh_pki::PkiKind::Signature,
-          &private_key,
-        )
-        .context("Failed to derive the onboarding public key")?
-        .public
-        .into_inner();
-        (private_key, Some(public_key), None)
+        let enrolled = enrolled_public_key(
+          &EncodedKeyPair::from_private_key(
+            mogh_pki::PkiKind::Signature,
+            &private_key,
+          )
+          .context("Failed to derive the onboarding public key")?,
+        )?;
+        (private_key, Some(enrolled), None)
       }
     };
     let (issuer_id, rule_id) = bound.unzip();
+    let (public_key, post_quantum) = match enrolled {
+      Some((public_key, post_quantum)) => {
+        (Some(public_key), post_quantum)
+      }
+      None => (None, None),
+    };
 
     let expires = expires_at_from_millis(self.expires)?;
     // Within the caller's managed groups, and the devices it
@@ -185,6 +213,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         enabled: self.enabled,
         groups,
         public_key,
+        post_quantum,
         issuer_id,
         rule_id,
         expires_at: expires,
