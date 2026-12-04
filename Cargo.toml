@@ -21,18 +21,18 @@ cicada_client = { version = "0.31.0", default-features = false }
 mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "4.0.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
-mogh_auth_client = "11.1.1"
-mogh_auth_server = "11.1.1"
+mogh_auth_client = "12.0.0"
+mogh_auth_server = "12.0.0"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
 mogh_rate_limit = "3.0.0"
-mogh_supporter = "5.0.2"
+mogh_supporter = "6.0.0"
 mogh_resolver = "2.0.1"
 mogh_config = "5.0.7"
 mogh_cache = "3.0.0"
 mogh_error = "2.0.1"
-mogh_pki = "4.1.1"
+mogh_pki = "4.2.0"
 
 # ASYNC
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
@@ -71,7 +71,7 @@ dotenvy = "0.15.7"
 envy = "0.4.2"
 
 # CRYPTO / AUTH
-rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
+rustls = { version = "0.23.48", features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-native-certs = "0.8.5"
 bcrypt = "0.19.3"
