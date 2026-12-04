@@ -125,7 +125,13 @@ async fn app() -> anyhow::Result<()> {
     // eternal JoinError retry loop) or feed the supervisor's
     // reconnect loop forever.
     let device = device::init()?;
-    info!("Public Key: {}", device.keys().load().public);
+    // With the fingerprint of its ML-DSA-65 key
+    // (`<public key>.<fingerprint>`), the form a device key is
+    // registered with on Core.
+    info!(
+      "Public Key: {}",
+      cicada_client::hybrid_public_key(&device.keys().load())?
+    );
 
     // Whether Core refuses the device goes into the refused marker
     // from here: who waits for the mounts stops waiting on it.

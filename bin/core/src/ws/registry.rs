@@ -29,6 +29,8 @@ use mogh_error::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::auth::middleware::DeviceSession;
+
 /// Connected devices by device id.
 static REGISTRY: LazyLock<DashMap<String, Arc<DeviceConnection>>> =
   LazyLock::new(DashMap::new);
@@ -272,6 +274,11 @@ pub struct DeviceConnection {
   /// rotation retiring it closes the session, and the periphery
   /// reconnects under its new key.
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key the upgrade was signed
+  /// with too (`None` for the Ed25519 key alone): the session stands
+  /// only while the key's own fingerprint takes it
+  /// ([session_still_valid](super::session_still_valid)).
+  pub post_quantum: Option<String>,
   pub remote_addr: Option<SocketAddr>,
   /// The client request ip at upgrade (forwarding headers from
   /// trusted proxies honored), re-checked against the device's
@@ -316,6 +323,8 @@ pub const CORE_REQUEST_TIMEOUT: std::time::Duration =
 const MAX_CORE_REQUESTS: usize = 32;
 
 impl DeviceConnection {
+  /// [Self::admitted] under the Ed25519 key alone.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   pub fn new(
     device: DeviceRecord,
@@ -328,9 +337,43 @@ impl DeviceConnection {
     interest: Interest,
     outbound: mpsc::Sender<CoreWsFrame>,
   ) -> Arc<Self> {
+    Self::admitted(
+      device,
+      DeviceSession {
+        public_key,
+        post_quantum: None,
+      },
+      remote_addr,
+      ip,
+      periphery_version,
+      agent,
+      mounts,
+      interest,
+      outbound,
+    )
+  }
+
+  /// The connection of a session admitted under the keys its
+  /// upgrade request was signed with (`session`).
+  #[allow(clippy::too_many_arguments)]
+  pub fn admitted(
+    device: DeviceRecord,
+    DeviceSession {
+      public_key,
+      post_quantum,
+    }: DeviceSession,
+    remote_addr: Option<SocketAddr>,
+    ip: IpAddr,
+    periphery_version: String,
+    agent: Option<String>,
+    mounts: Vec<MountInfo>,
+    interest: Interest,
+    outbound: mpsc::Sender<CoreWsFrame>,
+  ) -> Arc<Self> {
     Arc::new(Self {
       device,
       public_key,
+      post_quantum,
       remote_addr,
       ip,
       connected_at: Utc::now(),

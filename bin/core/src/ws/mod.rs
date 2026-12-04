@@ -119,8 +119,7 @@ async fn handler(
   };
   // Every device authentication records the key it was signed
   // with (auth::middleware); the session is admitted under it.
-  let Some(Extension(DeviceSession { public_key })) = device_key
-  else {
+  let Some(Extension(session)) = device_key else {
     return Err(
       anyhow!("Device authentication did not record its key").into(),
     );
@@ -141,7 +140,7 @@ async fn handler(
     async move {
       let device_repr = DeviceLabel(&device).to_string();
       if let Err(e) =
-        connection(socket, device, public_key, remote_addr, ip).await
+        connection(socket, device, session, remote_addr, ip).await
       {
         debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
       }
@@ -153,7 +152,7 @@ async fn handler(
 async fn connection(
   socket: WebSocket,
   device: cicada_client::entities::device::DeviceRecord,
-  public_key: String,
+  session: DeviceSession,
   remote_addr: Option<SocketAddr>,
   ip: IpAddr,
 ) -> mogh_error::Result<()> {
@@ -223,9 +222,9 @@ async fn connection(
   let mounts = declared_mounts(&device, hello.mounts);
   let interest = resolve_interest(&client, &mounts).await;
   let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
-  let conn = DeviceConnection::new(
+  let conn = DeviceConnection::admitted(
     device.clone(),
-    public_key,
+    session,
     remote_addr,
     ip,
     hello.version,
@@ -527,13 +526,15 @@ async fn reader(
 
 /// Whether a live session is still valid, given the device row as
 /// it is now (`fresh`), as the session was admitted with
-/// (`session`), and the key the session was admitted under
-/// (`public_key`). The `Err` is the reason the device is kicked
-/// with.
+/// (`session`), and the keys the session was admitted under
+/// (`public_key`, and `post_quantum` the fingerprint of the
+/// ML-DSA-65 key it was signed with too). The `Err` is the reason
+/// the device is kicked with.
 pub(crate) fn session_still_valid(
   fresh: &cicada_client::entities::device::DeviceRecord,
   session: &cicada_client::entities::device::DeviceRecord,
   public_key: &str,
+  post_quantum: Option<&str>,
   ip: IpAddr,
 ) -> Result<(), &'static str> {
   if !fresh.enabled {
@@ -550,6 +551,13 @@ pub(crate) fn session_still_valid(
   else {
     return Err(KICK_KEY_REMOVED);
   };
+  // Nor one its key no longer takes: enrolled since by a request
+  // signed with another post-quantum key, or an Ed25519 signature
+  // alone no longer taken for it.
+  crate::auth::post_quantum::session_still_valid(
+    key.post_quantum.as_deref(),
+    post_quantum,
+  )?;
   // Nor may a session outlive its key: the reconnect is refused
   // (403) until the device recovers.
   if key
@@ -591,6 +599,7 @@ async fn recheck_device(
         &fresh,
         device,
         &conn.public_key,
+        conn.post_quantum.as_deref(),
         conn.ip,
       ) {
         Ok(()) => {
@@ -660,6 +669,7 @@ async fn handle_request(
   let outbound = conn.outbound.clone();
   let ip = conn.ip;
   let session_key = conn.public_key.clone();
+  let session_post_quantum = conn.post_quantum.clone();
   // Tunneled requests run outside the connection span: that one
   // lives as long as the socket (hours, days), and an exporter
   // ships a span only once it closes, so anything nested in it
@@ -685,6 +695,7 @@ async fn handle_request(
     // The tunneled request authenticates as the session's key.
     let session = Some(DeviceSession {
       public_key: session_key,
+      post_quantum: session_post_quantum,
     });
     let res = match channel {
       Channel::Read => {
