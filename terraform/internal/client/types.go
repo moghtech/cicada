@@ -172,6 +172,11 @@ type DevicePublicKey struct {
 	// When the key stops authenticating (CreatedAt plus the device's
 	// KeyMaxAgeSecs), or nil when the device's keys never expire.
 	ExpiresAt *string `json:"expires_at"`
+	// The fingerprint of the key's ML-DSA-65 key once the key is
+	// enrolled for post-quantum signatures (registered as
+	// `<public key>.<fingerprint>`, or by its first request signed with
+	// both keys), nil until then.
+	PostQuantum *string `json:"post_quantum"`
 }
 
 type Device struct {
@@ -356,6 +361,10 @@ type OnboardingKey struct {
 	Id        string `json:"id"`
 	Name      string `json:"name"`
 	PublicKey string `json:"public_key"`
+	// The fingerprint of the ML-DSA-65 key of the public key once it is
+	// enrolled for post-quantum signatures, nil until then (and for a
+	// key bound to a trusted issuer rule).
+	PostQuantum *string `json:"post_quantum"`
 	// For a key bound to a trusted issuer rule, presented with a
 	// platform token: the issuer's and the rule's ids; empty for a
 	// key pair (which has the public key instead).
@@ -385,6 +394,9 @@ type RecoveryKey struct {
 	Id        string `json:"id"`
 	Device    string `json:"device"`
 	PublicKey string `json:"public_key"`
+	// The fingerprint of the ML-DSA-65 key of the public key once it is
+	// enrolled for post-quantum signatures, nil until then.
+	PostQuantum *string `json:"post_quantum"`
 	// Nil: no expiry.
 	ExpiresAt *string `json:"expires_at"`
 	// When the key recovered its device, nil while it is unused.
@@ -771,6 +783,19 @@ func (d *Device) PublicKeyStrings() []string {
 		keys = append(keys, key.PublicKey)
 	}
 	return keys
+}
+
+// PostQuantumFingerprints maps each of the device's public keys enrolled
+// for post-quantum signatures to the fingerprint of its ML-DSA-65 key.
+// A key which is not enrolled has no entry.
+func (d *Device) PostQuantumFingerprints() map[string]string {
+	fingerprints := make(map[string]string, len(d.PublicKeys))
+	for _, key := range d.PublicKeys {
+		if key.PostQuantum != nil && *key.PostQuantum != "" {
+			fingerprints[key.PublicKey] = *key.PostQuantum
+		}
+	}
+	return fingerprints
 }
 
 // SupporterKeyInfo is what the supporter api (mogh_supporter, served

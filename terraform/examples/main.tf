@@ -6,7 +6,9 @@ terraform {
 
 # Configured through CICADA_ADDRESS plus CICADA_SIGNING_KEY (a signing key's private key, an Ed25519 key:
 # requests are signed for the host of the address, which Core has to have as its `host` or in its `extra_hosts`),
-# or with CICADA_API_KEY / CICADA_API_SECRET.
+# or with CICADA_API_KEY / CICADA_API_SECRET. Each request is signed with the Ed25519 key and the post-quantum
+# (ML-DSA-65) key derived from it; for a Core from before post-quantum signatures, set
+# CICADA_SIGNATURE_SCHEME=ed25519 (or `signature_scheme = "ed25519"`) until it is upgraded.
 provider "cicada" {}
 
 # New installs come with the Disk key "Local" (default + app key), unless Core
@@ -435,6 +437,8 @@ resource "cicada_environment_env_file" "prod" {
 #   # leaves it (admin key; no credential_id, no bootstrap key):
 #   #   openssl genpkey -algorithm ed25519 -out /etc/cicada/upstream.key
 #   #   openssl pkey -in /etc/cicada/upstream.key -pubout
+#   # (or its registration string `<public key>.<fingerprint>`, see the
+#   # README, for a remote which takes only keys registered with it)
 #   # token_path = "/etc/cicada/upstream.key"
 #   # Or the workload identity (admin key):
 #   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -608,10 +612,14 @@ resource "cicada_onboarding_key" "app" {
 # The device's own key pair: generate it on the device, eg.
 #   openssl genpkey -algorithm ed25519 -out device.key
 #   openssl pkey -in device.key -pubout   # the base64 line is the key
+# or its registration string `<public key>.<fingerprint>` (the README
+# shows how to make it; a Periphery logs its own as `Public Key` at
+# startup), which enrolls the key for post-quantum signatures from the
+# start: current_post_quantum then reports its fingerprint.
 # Never an onboarding key's public key: every holder of that private
 # key (each onboarding Periphery) would authenticate as the device.
 variable "manual_device_public_key" {
-  description = "Base64 SPKI public key of the manual device's own Ed25519 key pair."
+  description = "Base64 SPKI public key of the manual device's own Ed25519 key pair, or its registration string."
   type        = string
   # A throwaway key whose private half was discarded: nothing can
   # authenticate with it.

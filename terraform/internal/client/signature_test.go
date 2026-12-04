@@ -1,14 +1,17 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +35,9 @@ import (
 const (
 	vectorPrivate = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC"
 	vectorPublic  = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE="
+	// The fingerprint of its ML-DSA-65 key (mogh_pki's README, the
+	// Rust test_hybrid_signature_vector).
+	vectorFingerprint = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM="
 )
 
 // An Ed25519 key pair written by `openssl genpkey -algorithm ed25519`
@@ -110,6 +117,81 @@ func verifySignature(publicKey, signature, host, method, pathAndQuery, timestamp
 		return errors.New("the signature does not verify")
 	}
 	return nil
+}
+
+// coreHybridMessage is the message Core verifies both halves of a
+// hybrid signature over, built as mogh_auth_server builds it, without
+// this package's hybridSignedMessage: the public key as
+// X-Api-Public-Key has it, and the fingerprint of the key
+// X-Api-Pq-Public-Key has.
+func coreHybridMessage(publicKey, fingerprint, host, method, pathAndQuery, timestamp, nonce string, body []byte) []byte {
+	return fmt.Appendf(nil, "MOGH2-ED25519-MLDSA65\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%x",
+		publicKey, fingerprint, host, method, pathAndQuery, timestamp, nonce, sha256.Sum256(body))
+}
+
+// parsePQPublicKey reads an X-Api-Pq-Public-Key as Core does
+// (mogh_auth_client::signature::parse_post_quantum_public_key): the
+// base64 of the spki der of an ML-DSA-65 key, in its one form. It
+// returns the key and its fingerprint (the base64 sha256 of the der).
+func parsePQPublicKey(encoded string) (*mldsa.PublicKey, string, error) {
+	if len(encoded) != 2632 {
+		return nil, "", errors.New("not 2632 characters")
+	}
+	der, err := b64.DecodeString(encoded)
+	if err != nil || len(der) != 1974 || !bytes.HasPrefix(der, pqSpkiPrefixOfCore) {
+		return nil, "", errors.New("not the spki der of an ML-DSA-65 key")
+	}
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA65(), der[len(pqSpkiPrefixOfCore):])
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(der)
+	return key, base64.StdEncoding.EncodeToString(sum[:]), nil
+}
+
+// pqSpkiPrefixOfCore is the spki header of an ML-DSA-65 public key, as
+// mogh_pki spells it (hex), apart from this package's pqSpkiPrefix.
+var pqSpkiPrefixOfCore, _ = hex.DecodeString("308207b2300b0609608648016503040312038207a100")
+
+// verifyHybrid is the verifier's side of a hybrid signature, what Core
+// does with a request carrying X-Api-Pq-Public-Key
+// (mogh_auth_client::signature::verify_request_signature): each half
+// verified on its own, the Ed25519 one with publicKey and the
+// ML-DSA-65 one (empty context) with pqPublicKey, over
+// coreHybridMessage. It returns the fingerprint of the ML-DSA-65 key
+// which signed.
+func verifyHybrid(publicKey, pqPublicKey, signature, host, method, pathAndQuery, timestamp, nonce string, body []byte) (string, error) {
+	der, err := b64.DecodeString(publicKey)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return "", err
+	}
+	key, ok := parsed.(ed25519.PublicKey)
+	if !ok {
+		return "", errors.New("not an Ed25519 public key")
+	}
+	pq, fingerprint, err := parsePQPublicKey(pqPublicKey)
+	if err != nil {
+		return "", err
+	}
+	sig, err := b64.DecodeString(signature)
+	if err != nil {
+		return "", err
+	}
+	if len(sig) != 3373 || len(signature) != 4500 {
+		return "", fmt.Errorf("signature is %d bytes, expected 3373", len(sig))
+	}
+	message := coreHybridMessage(publicKey, fingerprint, host, method, pathAndQuery, timestamp, nonce, body)
+	if !ed25519.Verify(key, message, sig[:64]) {
+		return "", errors.New("the Ed25519 half does not verify")
+	}
+	if err := mldsa.Verify(pq, message, sig[64:], nil); err != nil {
+		return "", errors.New("the ML-DSA-65 half does not verify")
+	}
+	return fingerprint, nil
 }
 
 // TestSignatureVector pins the signer byte for byte to Rust's
@@ -500,9 +582,16 @@ var (
 // received.
 type signedRequest struct {
 	path, host, timestamp, nonce, signature string
+	// pqPublicKey is the X-Api-Pq-Public-Key of a hybrid signature, ""
+	// for the Ed25519 signature alone, and fingerprint the fingerprint
+	// of the ML-DSA-65 key which signed.
+	pqPublicKey, fingerprint string
 	// authorization is the request's Authorization header, which
 	// Core passes over unless it holds a jwt.
 	authorization string
+	// signedHeaders are the names of the X-Api-* headers sent, sorted
+	// and comma separated.
+	signedHeaders string
 }
 
 // fakeSigningCore answers signed requests as Core does
@@ -511,20 +600,40 @@ type signedRequest struct {
 // timestamp near its clock, the host the request is signed for
 // (X-Api-Host, never where it arrived) one of its own, and then the
 // signature of the sent public key over the message it builds itself
-// (coreMessage), which it has not seen before. Its refusals are
+// (coreMessage, or both halves of a hybrid one over coreHybridMessage
+// with the sent X-Api-Pq-Public-Key), which it has not seen before
+// (its key, timestamp and nonce). A key which signed with both keys
+// is enrolled, as under Core's default policy (`enrolled`): its
+// fingerprint is kept, and its requests signed with the Ed25519 key
+// alone, or with another ML-DSA-65 key, are refused. Its refusals are
 // Core's. It answers with the signer's public key.
 type fakeSigningCore struct {
 	t *testing.T
 	// hosts are the ones this Core is configured with (its `host` and
 	// `extra_hosts`), as a client signs them.
 	hosts []string
-	mu    sync.Mutex
+	// old makes it a Core from before post-quantum signatures, which
+	// knows nothing of X-Api-Pq-Public-Key and takes the Ed25519
+	// signature alone.
+	old bool
+	mu  sync.Mutex
 	// refuseTime is how many of the next requests are answered as
 	// signed at another time, whatever their timestamp.
 	refuseTime int
-	signatures map[string]bool
+	// seen are the requests accepted, by key, timestamp and nonce.
+	seen map[string]bool
+	// enrolled is the fingerprint kept for each enrolled public key.
+	enrolled map[string]string
 	// Every signed request received, and the ones accepted.
 	received, accepted []signedRequest
+}
+
+// enrolledAs is the fingerprint the Core keeps for a public key, ""
+// while it is not enrolled.
+func (f *fakeSigningCore) enrolledAs(publicKey string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enrolled[publicKey]
 }
 
 func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -590,10 +699,18 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse("X-API-TIMESTAMP is not a unix timestamp in milliseconds")
 		return
 	}
+	var sent []string
+	for name := range r.Header {
+		if strings.HasPrefix(name, "X-Api-") {
+			sent = append(sent, name)
+		}
+	}
+	slices.Sort(sent)
 	request := signedRequest{
 		path: r.URL.Path, host: r.Header.Get("X-Api-Host"), timestamp: timestamp,
 		nonce: r.Header.Get("X-Api-Nonce"), signature: r.Header.Get("X-Api-Signature"),
-		authorization: r.Header.Get("Authorization"),
+		pqPublicKey: r.Header.Get("X-Api-Pq-Public-Key"), authorization: r.Header.Get("Authorization"),
+		signedHeaders: strings.Join(sent, ","),
 	}
 	f.mu.Lock()
 	refuseTime := f.refuseTime > 0
@@ -637,12 +754,35 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse("X-API-NONCE is not 16 to 64 characters of A-Z a-z 0-9 - _")
 		return
 	}
+	// The ML-DSA-65 key of a hybrid signature: with it, the request is
+	// signed with both keys. A Core from before knows nothing of it.
+	pqPublicKey := ""
+	if _, hybrid := r.Header["X-Api-Pq-Public-Key"]; hybrid && !f.old {
+		if pqPublicKey, ok = header("X-Api-Pq-Public-Key"); !ok {
+			return
+		}
+		if _, _, err := parsePQPublicKey(pqPublicKey); err != nil {
+			refuse("X-API-PQ-PUBLIC-KEY is not an ML-DSA-65 public key (base64 spki der)")
+			return
+		}
+	}
 	signature, ok := header("X-Api-Signature")
 	if !ok {
 		return
 	}
-	if raw, err := b64.DecodeString(signature); err != nil || len(signature) != 88 || len(raw) != ed25519.SignatureSize {
-		refuse("X-API-SIGNATURE is not a signature (64 bytes, base64)")
+	raw, err := b64.DecodeString(signature)
+	switch {
+	case pqPublicKey != "" && (err != nil || len(signature) != 4500 || len(raw) != 3373):
+		refuse("X-API-SIGNATURE is not a hybrid signature (3373 bytes, base64), as a request with X-API-PQ-PUBLIC-KEY carries one")
+		return
+	case pqPublicKey == "" && (err != nil || len(signature) != 88 || len(raw) != ed25519.SignatureSize):
+		// A hybrid signature whose key got lost on the way is told so,
+		// by a Core which knows them.
+		hint := ""
+		if !f.old && err == nil && len(raw) == 3373 {
+			hint = ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
+		}
+		refuse("X-API-SIGNATURE is not a signature (64 bytes, base64)" + hint)
 		return
 	}
 	// The host the client made the request for: a claim until the
@@ -674,21 +814,43 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"' is none of the hosts it takes signed requests for" + hint)
 		return
 	}
-	if verifySignature(signer, signature, host, r.Method, r.URL.RequestURI(), timestamp, nonce, body) != nil {
+	fingerprint := ""
+	if pqPublicKey != "" {
+		fingerprint, err = verifyHybrid(signer, pqPublicKey, signature, host, r.Method, r.URL.RequestURI(), timestamp, nonce, body)
+	} else {
+		err = verifySignature(signer, signature, host, r.Method, r.URL.RequestURI(), timestamp, nonce, body)
+	}
+	if err != nil {
 		refuse("Invalid client credentials")
 		return
 	}
+	request.fingerprint = fingerprint
+	// The fingerprint kept for the key against the one which signed
+	// (mogh_auth_server's check_post_quantum_pin, policy `enrolled`).
 	f.mu.Lock()
-	replay := f.signatures[signature]
-	f.signatures[signature] = true
-	if !replay {
-		f.accepted = append(f.accepted, request)
-	}
-	f.mu.Unlock()
-	if replay {
-		refuse("replayed signature")
+	defer f.mu.Unlock()
+	switch pinned := f.enrolled[signer]; {
+	case pinned != "" && fingerprint == "":
+		refuse("A post-quantum signature is required: this key is registered with its post-quantum key (or signed " +
+			"with it before), a request signed with the Ed25519 key alone is no longer taken. Sign with a client " +
+			"which makes both signatures")
+		return
+	case pinned != "" && fingerprint != pinned:
+		refuse("Signed with another post-quantum key than the one this key is registered with")
 		return
 	}
+	// A replay is the same key, timestamp and nonce: the ML-DSA-65 half
+	// of a signature is made anew by whoever broke that algorithm.
+	replayKey := signer + "|" + timestamp + "|" + nonce
+	if f.seen[replayKey] {
+		refuse("Invalid client credentials")
+		return
+	}
+	f.seen[replayKey] = true
+	if fingerprint != "" && f.enrolled[signer] == "" {
+		f.enrolled[signer] = fingerprint
+	}
+	f.accepted = append(f.accepted, request)
 	_ = json.NewEncoder(w).Encode(map[string]any{"version": signer})
 }
 
@@ -706,7 +868,7 @@ func (f *fakeSigningCore) requests() (received, accepted []signedRequest) {
 // by the address it listens at (returned).
 func newFakeSigningCore(t *testing.T) (*fakeSigningCore, *httptest.Server, string) {
 	t.Helper()
-	core := &fakeSigningCore{t: t, signatures: map[string]bool{}}
+	core := &fakeSigningCore{t: t, seen: map[string]bool{}, enrolled: map[string]string{}}
 	srv := httptest.NewUnstartedServer(core)
 	listen := srv.Listener.Addr().String()
 	core.hosts = []string{"cicada.example.com", listen}
@@ -870,7 +1032,7 @@ func TestSignedAtAnotherTime(t *testing.T) {
 		t.Fatalf("refused once for its time: %v %q", err, v.Version)
 	}
 	received, accepted := core.requests()
-	if len(received) != 2 || len(accepted) != 1 || accepted[0] != received[1] {
+	if len(received) != 2 || len(accepted) != 1 || accepted[0].nonce != received[1].nonce || accepted[0].signature != received[1].signature {
 		t.Fatalf("received %v, accepted %v, want two requests and the second accepted", received, accepted)
 	}
 	if received[0].nonce == received[1].nonce || received[0].signature == received[1].signature || received[0].path != received[1].path {
@@ -927,6 +1089,9 @@ func TestFakeSigningCoreHeaders(t *testing.T) {
 	core, srv, listen := newFakeSigningCore(t)
 	key := mustPrivate(t, vectorPrivate)
 	body := []byte(`{}`)
+	// hybrid is whether send signs with both keys.
+	hybrid := false
+	s := mustSigner(t)
 	// send makes a correctly signed request, then changes its headers.
 	send := func(change func(http.Header)) string {
 		t.Helper()
@@ -942,6 +1107,14 @@ func TestFakeSigningCoreHeaders(t *testing.T) {
 		req.Header.Set("X-Api-Timestamp", strconv.FormatInt(timestamp, 10))
 		req.Header.Set("X-Api-Nonce", nonce)
 		req.Header.Set("X-Api-Signature", signRequest(key, listen, http.MethodPost, "/read/GetVersion", timestamp, nonce, body))
+		if hybrid {
+			signature, err := signRequestHybrid(s, listen, http.MethodPost, "/read/GetVersion", timestamp, nonce, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-Api-Pq-Public-Key", s.pqPublicKey)
+			req.Header.Set("X-Api-Signature", signature)
+		}
 		change(req.Header)
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -991,5 +1164,68 @@ func TestFakeSigningCoreHeaders(t *testing.T) {
 	}
 	if _, accepted := core.requests(); len(accepted) != 1 {
 		t.Errorf("%d requests accepted, want the unchanged one alone", len(accepted))
+	}
+
+	// Signed with both keys: the ML-DSA-65 public key is given once,
+	// in its one form, and goes with a hybrid signature; each half has
+	// to verify.
+	hybrid = true
+	other := func() *signer {
+		o, err := newSigner(mustPrivate(t, opensslPrivatePem))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}()
+	for name, c := range map[string]struct {
+		change func(http.Header)
+		says   string
+	}{
+		"pq key twice":     {func(h http.Header) { h.Add("X-Api-Pq-Public-Key", s.pqPublicKey) }, "X-API-PQ-PUBLIC-KEY is given more than once"},
+		"pq key short":     {func(h http.Header) { h.Set("X-Api-Pq-Public-Key", s.pqPublicKey[:2628]) }, "X-API-PQ-PUBLIC-KEY is not an ML-DSA-65 public key"},
+		"pq key as Ed":     {func(h http.Header) { h.Set("X-Api-Pq-Public-Key", vectorPublic) }, "X-API-PQ-PUBLIC-KEY is not an ML-DSA-65 public key"},
+		"no pq key":        {func(h http.Header) { h.Del("X-Api-Pq-Public-Key") }, "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"},
+		"the Ed25519 half": {func(h http.Header) { h.Set("X-Api-Signature", h.Get("X-Api-Signature")[:86]+"==") }, "X-API-SIGNATURE is not a hybrid signature"},
+		"another pq key":   {func(h http.Header) { h.Set("X-Api-Pq-Public-Key", other.pqPublicKey) }, "Invalid client credentials"},
+		"another ML-DSA-65 half": {func(h http.Header) {
+			raw, _ := b64.DecodeString(h.Get("X-Api-Signature"))
+			raw[100] ^= 1
+			h.Set("X-Api-Signature", b64.EncodeToString(raw))
+		}, "Invalid client credentials"},
+		"another Ed25519 half": {func(h http.Header) {
+			raw, _ := b64.DecodeString(h.Get("X-Api-Signature"))
+			raw[10] ^= 1
+			h.Set("X-Api-Signature", b64.EncodeToString(raw))
+		}, "Invalid client credentials"},
+	} {
+		if answer := send(c.change); !strings.HasPrefix(answer, "401 ") || !strings.Contains(answer, c.says) {
+			t.Errorf("hybrid, %s: answered %s, want a 401 saying %q", name, answer, c.says)
+		}
+	}
+	if core.enrolledAs(vectorPublic) != "" {
+		t.Fatal("a refused request enrolled the key")
+	}
+	if answer := send(func(http.Header) {}); !strings.HasPrefix(answer, "200 ") {
+		t.Fatalf("a hybrid request: %s", answer)
+	}
+	// Enrolled now: the Ed25519 signature alone is refused, and so is
+	// another ML-DSA-65 key with a signature of its own.
+	if core.enrolledAs(vectorPublic) != vectorFingerprint {
+		t.Fatalf("enrolled as %q", core.enrolledAs(vectorPublic))
+	}
+	hybrid = false
+	if answer := send(func(http.Header) {}); !strings.HasPrefix(answer, "401 ") || !strings.Contains(answer, "A post-quantum signature is required") {
+		t.Errorf("an enrolled key, Ed25519 alone: answered %s", answer)
+	}
+	// Whoever found the Ed25519 private key signs with an ML-DSA-65 key
+	// of their own: a signature which verifies, by another key.
+	hybrid = true
+	s = &signer{ed25519: key, publicKey: vectorPublic, pq: other.pq, pqPublicKey: other.pqPublicKey, fingerprint: other.fingerprint}
+	if answer := send(func(http.Header) {}); !strings.HasPrefix(answer, "401 ") ||
+		!strings.Contains(answer, "Signed with another post-quantum key than the one this key is registered with") {
+		t.Errorf("an enrolled key, another ML-DSA-65 key: answered %s", answer)
+	}
+	if _, accepted := core.requests(); len(accepted) != 1 {
+		t.Errorf("%d hybrid requests accepted, want the unchanged one alone", len(accepted))
 	}
 }

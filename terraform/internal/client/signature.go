@@ -2,20 +2,36 @@ package client
 
 // Signed requests: a Cicada signing key authenticates each request by
 // signing it, as mogh_auth_client::signature::signed_request_headers
-// does. The signature is an Ed25519 signature over a message naming
-// the request: the host of the Core it is for, the method, path,
-// timestamp, a nonce and the body hash. It is sent with the host, the
-// timestamp, the nonce and the signing key's public key, each once and
-// in the one form Core takes. Core verifies it with that public key
-// alone, which has to be one it stores: nothing Core holds could sign
-// for a client, and the private key never leaves this process.
+// does. The signature covers a message naming the request: the host of
+// the Core it is for, the method, path, timestamp, a nonce and the
+// body hash. It is sent with the host, the timestamp, the nonce and
+// the signing key's public key, each once and in the one form Core
+// takes. Core verifies it with that public key alone, which has to be
+// one it stores: nothing Core holds could sign for a client, and the
+// private key never leaves this process.
 //
-// All of it is the standard library's. The message and its signature
-// (Ed25519 signs deterministically) are pinned byte for byte by the
-// test vector shared with Rust (signature_test.go).
+// By default a request carries two signatures (SignatureHybrid,
+// mogh_auth_client's SignatureScheme::Hybrid): the Ed25519 one, and
+// one by the ML-DSA-65 key (FIPS 204) every Ed25519 key has, derived
+// from its seed (postQuantumKey, mogh_pki::pq). A quantum computer
+// which finds the Ed25519 private key from its public key still can
+// not make the second. Both are over hybridSignedMessage, which names
+// both public keys, and the ML-DSA-65 public key goes along in
+// X-Api-Pq-Public-Key. Core keeps the fingerprint of that key with the
+// signing key (registered as `<public key>.<fingerprint>`, or from the
+// first request signed with both) and from then on takes no request
+// of the key signed with the Ed25519 key alone. SignatureEd25519 signs
+// that way, for a Core from before post-quantum signatures.
+//
+// All of it is the standard library's. The messages and the Ed25519
+// signature (deterministic) are pinned byte for byte by the test
+// vectors shared with Rust, and the ML-DSA-65 signatures (randomized)
+// of other implementations verify (signature_test.go).
 
 import (
 	"crypto/ed25519"
+	"crypto/hkdf"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -41,16 +57,68 @@ const (
 	apiTimestampHeader = "X-Api-Timestamp"
 	apiNonceHeader     = "X-Api-Nonce"
 	apiSignatureHeader = "X-Api-Signature"
+	// The ML-DSA-65 public key of a request with a hybrid signature
+	// (mogh_auth_client::signature::API_PQ_PUBLIC_KEY_HEADER): base64
+	// spki der, pqPublicKeyLen characters. Its presence is what says a
+	// request is signed with both keys.
+	apiPQPublicKeyHeader = "X-Api-Pq-Public-Key"
 
 	// The first line of every signed message
 	// (mogh_auth_client::signature::SIGNED_REQUEST_VERSION): a
 	// signature made with the same key for anything else never
 	// verifies as a request.
 	signedRequestVersion = "MOGH1-ED25519"
+	// The first line of every message a hybrid signature is over
+	// (mogh_auth_client::signature::HYBRID_SIGNED_REQUEST_VERSION).
+	hybridSignedRequestVersion = "MOGH2-ED25519-MLDSA65"
 
 	// The longest host a request is signed for: a name of 253
 	// characters, a trailing dot and a port.
 	maxHostLen = 260
+)
+
+// The ML-DSA-65 key of a signing key (mogh_pki::pq).
+const (
+	// What its seed is derived from the Ed25519 seed with
+	// (mogh_pki::pq::seed_of_signature_key): HKDF-SHA256, no salt.
+	pqSeedInfo = "mogh_pki ML-DSA-65 seed v1"
+	// The length of the base64 spki der of the public key (1974 bytes).
+	pqPublicKeyLen = (pqSpkiLen + 2) / 3 * 4
+	// The spki der of the public key: pqSpkiPrefix, then the key.
+	pqSpkiLen = 22 + mldsa.MLDSA65PublicKeySize
+	// FingerprintLen is the length of a post-quantum fingerprint: the
+	// base64 of a sha256.
+	FingerprintLen = 44
+	// The length of a hybrid signature: the Ed25519 signature, then
+	// the ML-DSA-65 one (3373 bytes, 4500 characters of base64).
+	hybridSignatureLen = ed25519.SignatureSize + mldsa.MLDSA65SignatureSize
+	// What separates a public key from the fingerprint of its
+	// ML-DSA-65 key in a registration string
+	// (mogh_pki::pq::HYBRID_SEPARATOR): no base64 character.
+	hybridSeparator = "."
+)
+
+// pqSpkiPrefix is the spki der of an ML-DSA-65 public key up to the key
+// bytes (RFC 9881: algorithm 2.16.840.1.101.3.4.3.18, no parameters),
+// as mogh_pki writes it.
+var pqSpkiPrefix = []byte{
+	0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+	0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+}
+
+// SignatureScheme is how requests are signed with a signing key
+// (mogh_auth_client::signature::SignatureScheme).
+type SignatureScheme string
+
+const (
+	// SignatureHybrid signs every request with both keys of the
+	// signing key, Ed25519 and ML-DSA-65: six headers. The default
+	// (the zero value too).
+	SignatureHybrid SignatureScheme = "hybrid"
+	// SignatureEd25519 signs with the Ed25519 key alone: five headers,
+	// what a Core from before post-quantum signatures takes. Core
+	// refuses it for a key enrolled for post-quantum signatures.
+	SignatureEd25519 SignatureScheme = "ed25519"
 )
 
 // b64 is the encoding mogh uses (data_encoding::BASE64): standard
@@ -76,16 +144,45 @@ var b64 = base64.StdEncoding.Strict()
 // their headers, body exactly the bytes sent (none hashes as empty
 // input).
 func signedMessage(host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
+	return strings.Join(append([]string{signedRequestVersion}, requestLines(host, method, pathAndQuery, timestampMs, nonce, body)...), "\n")
+}
+
+// hybridSignedMessage is what both signatures of a hybrid signature
+// cover (mogh_auth_client::signature::SignedRequest::hybrid_message):
+// the two public keys, then the request as signedMessage has it, one
+// line each, joined by `\n` without a trailing one:
+//
+//	MOGH2-ED25519-MLDSA65
+//	{public key}
+//	{post-quantum fingerprint}
+//	{host}
+//	{METHOD}
+//	{path_and_query}
+//	{timestamp}
+//	{nonce}
+//	{hex sha256(body)}
+//
+// publicKey is the Ed25519 public key as X-Api-Public-Key carries it
+// (base64 spki der), fingerprint the one of the ML-DSA-65 key
+// X-Api-Pq-Public-Key carries: each signature covers both keys, so
+// neither is good next to another key.
+func hybridSignedMessage(publicKey, fingerprint, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
+	head := []string{hybridSignedRequestVersion, publicKey, fingerprint}
+	return strings.Join(append(head, requestLines(host, method, pathAndQuery, timestampMs, nonce, body)...), "\n")
+}
+
+// requestLines are the lines naming the request, which both messages
+// end with.
+func requestLines(host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) []string {
 	sum := sha256.Sum256(body)
-	return strings.Join([]string{
-		signedRequestVersion,
+	return []string{
 		host,
 		method,
 		pathAndQuery,
 		strconv.FormatInt(timestampMs, 10),
 		nonce,
 		hex.EncodeToString(sum[:]),
-	}, "\n")
+	}
 }
 
 // signingHost is the host requests to the Core at u (an address as
@@ -367,4 +464,216 @@ func newNonce() string {
 func signRequest(private ed25519.PrivateKey, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
 	message := signedMessage(host, method, pathAndQuery, timestampMs, nonce, body)
 	return b64.EncodeToString(ed25519.Sign(private, []byte(message)))
+}
+
+// signer is a signing key with everything a signed request carries of
+// it, derived once (newSigner): its Ed25519 key and the ML-DSA-65 key
+// which goes with it, each with its public key.
+type signer struct {
+	ed25519 ed25519.PrivateKey
+	// publicKey is the Ed25519 public key, base64 spki der: what Core
+	// stores and X-Api-Public-Key carries.
+	publicKey string
+	pq        *mldsa.PrivateKey
+	// pqPublicKey is the ML-DSA-65 public key, base64 spki der: what
+	// X-Api-Pq-Public-Key carries.
+	pqPublicKey string
+	// fingerprint is the fingerprint of pqPublicKey, which Core keeps
+	// for an enrolled key and the hybrid message names.
+	fingerprint string
+}
+
+// newSigner derives what requests are signed with from the private key
+// of a signing key.
+func newSigner(private ed25519.PrivateKey) (*signer, error) {
+	public, err := spkiPublicKey(private)
+	if err != nil {
+		return nil, err
+	}
+	pq, err := postQuantumKey(private)
+	if err != nil {
+		return nil, err
+	}
+	der := pqSpki(pq.PublicKey())
+	return &signer{
+		ed25519: private, publicKey: public,
+		pq: pq, pqPublicKey: b64.EncodeToString(der), fingerprint: fingerprintOf(der),
+	}, nil
+}
+
+// postQuantumKey is the ML-DSA-65 key of an Ed25519 key
+// (mogh_pki::pq::seed_of_signature_key): the key of the seed
+//
+//	HKDF-SHA256(key: the Ed25519 seed, salt: none,
+//	            info: "mogh_pki ML-DSA-65 seed v1", length: 32)
+//
+// which every implementation derives alike (aws-lc, WebCrypto,
+// openssl): the same signing key has the same ML-DSA-65 key wherever
+// it is used, and nothing new is stored or handed out.
+func postQuantumKey(private ed25519.PrivateKey) (*mldsa.PrivateKey, error) {
+	seed, err := hkdf.Key(sha256.New, private.Seed(), nil, pqSeedInfo, mldsa.PrivateKeySize)
+	if err != nil {
+		return nil, errors.New("failed to derive the ML-DSA-65 seed of the signing key")
+	}
+	// mldsa keeps a copy of its own.
+	defer clear(seed)
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		return nil, errors.New("failed to make the ML-DSA-65 key of the signing key")
+	}
+	return key, nil
+}
+
+// pqSpki is the spki der of an ML-DSA-65 public key, as mogh_pki writes
+// it (pqSpkiPrefix and the key).
+func pqSpki(public *mldsa.PublicKey) []byte {
+	return append(append(make([]byte, 0, pqSpkiLen), pqSpkiPrefix...), public.Bytes()...)
+}
+
+// fingerprintOf is the fingerprint of an ML-DSA-65 public key
+// (mogh_pki::pq::PqPublicKey::fingerprint): the base64 sha256 of its
+// spki der, FingerprintLen characters. What Core keeps of the key, and
+// what a registration string names.
+func fingerprintOf(spkiDer []byte) string {
+	sum := sha256.Sum256(spkiDer)
+	return b64.EncodeToString(sum[:])
+}
+
+// signRequestHybrid is the X-Api-Signature value of a request with a
+// hybrid signature (mogh_auth_client::signature::sign_request_hybrid):
+// the base64 of the Ed25519 signature followed by the ML-DSA-65 one
+// (FIPS 204 ML-DSA.Sign, randomized, with an empty context), both over
+// hybridSignedMessage. It goes with X-Api-Pq-Public-Key
+// (s.pqPublicKey). The ML-DSA-65 half differs every time, also for the
+// same request.
+func signRequestHybrid(s *signer, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) (string, error) {
+	message := []byte(hybridSignedMessage(s.publicKey, s.fingerprint, host, method, pathAndQuery, timestampMs, nonce, body))
+	pq, err := s.pq.Sign(nil, message, nil)
+	if err != nil || len(pq) != mldsa.MLDSA65SignatureSize {
+		return "", errors.New("failed to sign the request with the ML-DSA-65 key of the signing key")
+	}
+	signature := append(ed25519.Sign(s.ed25519, message), pq...)
+	return b64.EncodeToString(signature), nil
+}
+
+// HybridPublicKey is a public key as a registration names it
+// (mogh_pki::pq::HybridPublicKey): the Ed25519 public key, alone or
+// with the fingerprint of the ML-DSA-65 key of its holder. Core
+// registers a key named with its fingerprint as enrolled for
+// post-quantum signatures: from then on it takes the key's requests
+// only signed with both keys.
+type HybridPublicKey struct {
+	// PublicKey is the Ed25519 public key, base64 spki der: the form
+	// Core stores and answers with.
+	PublicKey string
+	// PostQuantum is the fingerprint of the ML-DSA-65 key
+	// (FingerprintLen characters), "" for the public key alone.
+	PostQuantum string
+}
+
+// String is the registration string: `<public key>.<fingerprint>`, or
+// the public key alone.
+func (k HybridPublicKey) String() string {
+	if k.PostQuantum == "" {
+		return k.PublicKey
+	}
+	return k.PublicKey + hybridSeparator + k.PostQuantum
+}
+
+// Why a registration string is refused. Fixed texts: none repeats the
+// value (a private key may be given by mistake).
+var (
+	// ErrFingerprint is ParseHybridPublicKey's for a fingerprint which
+	// is not the base64 of 32 bytes.
+	ErrFingerprint = errors.New("the post-quantum fingerprint after the `.` is not the base64 of 32 bytes " +
+		"(44 characters ending in `=`)")
+	errPublicKeyEncoding  = errors.New("the public key is neither PEM nor base64 spki der")
+	errPublicKeyNotSpki   = errors.New("the public key is not spki der")
+	errPublicKeyAlgorithm = errors.New("the public key is not an Ed25519 public key")
+)
+
+// ParseHybridPublicKey reads a public key in any form Core registers
+// one in (mogh_pki::pq::HybridPublicKey::parse): an Ed25519 public key,
+// base64 spki der or PEM, alone or followed by `.` and the fingerprint
+// of its ML-DSA-65 key. Surrounding whitespace is ignored, the string
+// is split at its last `.`, and the fingerprint is the base64 of
+// exactly 32 bytes, padded. The public key comes back in the form Core
+// stores (base64 spki der). Whether its bytes are a point of the curve
+// only Core checks.
+func ParseHybridPublicKey(key string) (HybridPublicKey, error) {
+	key = strings.TrimSpace(key)
+	publicKey, fingerprint, hybrid := key, "", false
+	if i := strings.LastIndex(key, hybridSeparator); i >= 0 {
+		publicKey, fingerprint, hybrid = key[:i], key[i+1:], true
+	}
+	public, err := parseEd25519PublicKey(publicKey)
+	if err != nil {
+		return HybridPublicKey{}, err
+	}
+	if hybrid {
+		if err := CheckFingerprint(fingerprint); err != nil {
+			return HybridPublicKey{}, err
+		}
+	}
+	return HybridPublicKey{PublicKey: public, PostQuantum: fingerprint}, nil
+}
+
+// CheckFingerprint reports why fingerprint is not the fingerprint of an
+// ML-DSA-65 key (mogh_pki::pq::PqFingerprint::parse): the base64 of 32
+// bytes, FingerprintLen characters. Nil when it is one.
+func CheckFingerprint(fingerprint string) error {
+	raw, err := b64.DecodeString(fingerprint)
+	if len(fingerprint) != FingerprintLen || err != nil || len(raw) != sha256.Size {
+		return ErrFingerprint
+	}
+	return nil
+}
+
+// parseEd25519PublicKey reads an Ed25519 public key, base64 spki der or
+// PEM (surrounding whitespace ignored), into the form Core stores.
+func parseEd25519PublicKey(key string) (string, error) {
+	key = strings.TrimSpace(key)
+	var der []byte
+	if strings.HasPrefix(key, "-----BEGIN") {
+		block, rest := pem.Decode([]byte(key))
+		if block == nil || strings.TrimSpace(string(rest)) != "" {
+			return "", errPublicKeyEncoding
+		}
+		der = block.Bytes
+	} else {
+		var err error
+		if der, err = b64.DecodeString(key); err != nil {
+			return "", errPublicKeyEncoding
+		}
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return "", errPublicKeyNotSpki
+	}
+	public, ok := parsed.(ed25519.PublicKey)
+	if !ok {
+		return "", errPublicKeyAlgorithm
+	}
+	stored, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		return "", errPublicKeyNotSpki
+	}
+	return b64.EncodeToString(stored), nil
+}
+
+// HybridPublicKeyOf is the registration string of the private key of a
+// signing key (in a form CheckSigningKey takes): its public key with
+// the fingerprint of its ML-DSA-65 key, what the mogh_pki key cli
+// prints for it. Registered so, the key is enrolled for post-quantum
+// signatures from the start. No error repeats any of the key.
+func HybridPublicKeyOf(privateKey string) (HybridPublicKey, error) {
+	key, err := parsePrivateKey(privateKey)
+	if err != nil {
+		return HybridPublicKey{}, err
+	}
+	s, err := newSigner(key)
+	if err != nil {
+		return HybridPublicKey{}, err
+	}
+	return HybridPublicKey{PublicKey: s.publicKey, PostQuantum: s.fingerprint}, nil
 }
