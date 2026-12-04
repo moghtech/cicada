@@ -1,6 +1,6 @@
 # Connect Devices
 
-A **device** is an application or machine loading configuration from Cicada Core. They authenticate with Cicada by signing requests using an Ed25519 private key.
+A **device** is an application or machine loading configuration from Cicada Core. They authenticate with Cicada by signing requests using an Ed25519 private key plus the derived [post-quantum key](./advanced.mdx#post-quantum-signatures).
 
 While integrated applications can [load directly from Cicada](../delivery/application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration and secrets to applications. It does so by writing [environments](../environments.md) and [filesystems](../delivery/mounts.md) to files on a local tmpfs, with applications loading from the files. For more information, see [Mounting on Devices](../delivery/mounts.md).
 
@@ -25,6 +25,7 @@ CICADA_DEVICE_NAME="my-device"
 - Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control/index.md#policies) and [implied access](../access-control/index.md#implied-access).
 - Keys accept an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control/index.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - Keys can set **device key max age**. This will cause the onboarded device keys to subsequently [expire](#key-expiry) unless rotated.
+- Cicada enrolls the key for [post-quantum signatures](./advanced.mdx#post-quantum-signatures) when it makes the key. Unless `signed_request_post_quantum_signatures` is `optional`, an enrolled device must sign its onboarding request with the Ed25519 key and the post-quantum key. Periphery and the application loader both implement this.
 - Keys can set **delete devices after disconnect**. If this is set, Cicada will delete the device after a configurable period of inactivity. See [Ephemeral devices](#ephemeral-devices).
 - A key can be bound to a **trusted issuer rule** instead of a key pair. Devices then onboard with a platform token, for example one issued by a Kubernetes cluster. See [Onboard with a platform token](#onboard-with-a-platform-token).
 - Onboarding can only create a _new_ device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate or delete the device to re-onboard.
@@ -372,6 +373,7 @@ resource "cicada_device" "batch_runner" {
 A device is authenticated by its public key, which is transmitted to Cicada in the request signature. A key belongs to exactly one device.
 
 - Formatted as PEM or base64 SPKI, and listed in its base64 SPKI form.
+- You can add the fingerprint of the post-quantum key after the public key (`<public key>.<fingerprint>`). The key is then enrolled for [post-quantum signatures](./advanced.mdx#post-quantum-signatures) from the start.
 - The list normally holds one key. It may hold two only while the device [rotates](#key-rotation) its key pair, or when a device manager stages a replacement on the device page (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)) before switching the Periphery's key file.
 - After a device is given it's first public key, it must always keep at least one configured. If a device manager removes an _extra_ key which a live connection was signed with, that connection is closed.
 
@@ -381,10 +383,11 @@ Devices can be registered outside of the onboarding flow as well. This example c
 # On the device run:
 # `openssl genpkey -algorithm ed25519 -out device.key`
 # `openssl pkey -in device.key -pubout`
-# The base64 line is set as var.device_public_key
+# The base64 line is set as var.device_public_key. As an alternative,
+# use the `Public Key` value that Periphery writes to the log.
 resource "cicada_device" "app_server" {
   name             = "app-server-1"
-  public_keys      = [var.device_public_key] # base64 SPKI
+  public_keys      = [var.device_public_key] # base64 SPKI, or <public key>.<fingerprint>
   groups           = ["app-servers"]
   key_max_age_secs = 30 * 24 * 60 * 60
 }
@@ -393,7 +396,7 @@ resource "cicada_device" "app_server" {
 Terraform sends `public_keys` when it creates the device, and again only when the terraform configuration changes them. A [key rotation](#key-rotation) changes the keys in Cicada, but not the terraform configuration, so later applies keep the rotated key. The `current_public_keys` attribute shows the current keys the device holds. A device registered through the onboarding flow can be [imported](../integrations/terraform.md#importing-existing-resources) instead, and needs no `public_keys`.
 
 :::info
-A public key already in use is refused with `409`, whether it is another device's, an onboarding key's, or a user's [signing key](../integrations/api.md#signing-keys). Invalid public keys (not Ed25519) are refused with `400`.
+A public key already in use is refused with `409`, whether it is another device's, an onboarding key's, or a user's [signing key](../integrations/api.md#signing-keys). Cicada also rejects with `409` a key with a post-quantum fingerprint that is different from the fingerprint that Cicada keeps for this key. Remove the key and add it again. Invalid public keys (not Ed25519, or a malformed fingerprint) are refused with `400`.
 :::
 
 #### Devices without a key
@@ -424,7 +427,7 @@ The recovery key is stored in the Terraform state. Until it is used, whoever rea
 
 ### Key rotation
 
-A Periphery can rotate its own key pair when its `private_key` is a file (`file:<path>`) in a writable directory. The device stays authenticated at every step, and a rotation interrupted by a crash resumes on the next start. When rotation is complete, Cicada closes the websocket session the old key opened, and the Periphery reconnects immediately with the new key.
+A Periphery can rotate its own key pair (including the post-quantum fingerprint) when its `private_key` is a file (`file:<path>`) in a writable directory. The device stays authenticated at every step, and a rotation interrupted by a crash resumes on the next start. When rotation is complete, Cicada closes the websocket session the old key opened, and the Periphery reconnects immediately with the new key.
 
 ```bash
 # Add to cperiphery environment
@@ -468,10 +471,11 @@ A **recovery key** restores a device whose own key no longer works because it ex
 
 1. Navigate to the device's page in the UI, and create a key in the **Recovery keys** section (requires [`device:read`](../access-control/roles-and-capabilities.md#devices) and [`device:credential`](../access-control/roles-and-capabilities.md#devices)). In [Terraform](../integrations/terraform.md#devices-and-onboarding-keys), use `cicada_recovery_key`.
 2. Set it as `CICADA_RECOVERY_KEY` in the device environment and redeploy.
-3. On first startup, Periphery generates a new key pair, and sends `RecoverDevice` containing the new public key. This request is signed with the recovery key to authenticate. In one transaction, Cicada makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still using the old keys.
+3. On first startup, Periphery generates a new key pair, and sends `RecoverDevice` containing the new public key with its post-quantum fingerprint. This request is signed with the recovery key to authenticate. In one transaction, Cicada makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still using the old keys.
 
 #### Additional notes
 
+- Cicada enrolls each recovery key for [post-quantum signatures](./advanced.mdx#post-quantum-signatures).
 - The recovery flow needs a `file:` type private key, as rotation does.
 - A recovery key takes over everything the device's groups grant. Creating one therefore needs every one of those groups to grant nothing the creator lacks, see [Delegation](../access-control/index.md#delegation).
 - While the device's existing keys authenticate successfuly, Periphery ignores the recovery key and warns that it can be removed. A used one left in the environment does nothing.

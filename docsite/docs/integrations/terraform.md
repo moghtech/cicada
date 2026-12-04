@@ -72,6 +72,8 @@ Each attribute left unset or empty falls back to its environment variable.
 
 The provider authenticates as a user with a [signing key](./api.md#signing-keys), an API key, or a JWT. The user must be granted the required access on all the resources it manages, for example by granting a policy with the `manager` role over `["*"]`. Admin-only resources still require an admin key. See [Admin-only capabilities](../access-control/index.md#admin-only-capabilities).
 
+With a signing key, the provider signs each request with two keys: the Ed25519 key, and the post-quantum (ML-DSA-65) key that it calculates from the private key. This gives the signing key protection against quantum computers. Refer to [Post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures). The first request enrolls the signing key for post-quantum signatures. Cicada then accepts the requests of this key only with the two signatures. If `signed_request_post_quantum_signatures` is `required`, you must add the key as `<public key>.<fingerprint>` (refer to [Signing keys](./api.md#signing-keys)).
+
 ```hcl
 resource "cicada_policy" "terraform" {
   name            = "terraform"
@@ -400,6 +402,7 @@ output "onboarding_key" {
 # Manually onboarded device using a generated key pair:
 #   openssl genpkey -algorithm ed25519 -out device.key
 #   openssl pkey -in device.key -pubout   # the base64 line is the key
+# or its <public key>.<fingerprint>. Periphery shows this value in its log (`Public Key`).
 resource "cicada_device" "manual" {
   name             = "manual-device"
   public_keys      = [var.device_public_key]
@@ -430,6 +433,8 @@ output "recovery_key" {
 - The recovery key is stored in the Terraform state. Until it is used, whoever reads the state can take over the device. [Protect the state](https://developer.hashicorp.com/terraform/language/manage-sensitive-data) and set `expires`.
 - Terraform sends `public_keys` at creation, and again only when the configuration changes it. The new keys then replace the keys of the device.
 - A recovery key changes the keys in Cicada. So does a Periphery that [rotates its key pair](../setup/connect-devices.mdx#key-rotation). Later applies keep those keys, and `current_public_keys` shows them.
+- Each value of `public_keys` is a base64 SPKI public key or `<public key>.<fingerprint>`. The value with the fingerprint enrolls the key for [post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures) from the start. `current_post_quantum` gives the fingerprint of each key of the device that is enrolled. Cicada rejects a fingerprint that is different from the fingerprint that it keeps for the key (`409`). To change the fingerprint, remove the key from the device and add it again.
+- Cicada enrolls an onboarding key and a recovery key for post-quantum signatures when it makes their key pair. Cicada also enrolls an onboarding key that you make from a `private_key`. The `post_quantum` attribute of these keys contains the fingerprint.
 
 ### Users
 

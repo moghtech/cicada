@@ -139,6 +139,7 @@ Over plain `http://`, secret values and file contents cross the network unencryp
 - Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). Cicada logs a warning if the remote user is an admin. Give the remote user only the access that the provider uses. For secrets and files only the `reader` role is required. For encryption keys, the remote user needs `encryption_key:wrap` on any keys in use. See [Cicada as a KMS](./encryption.md#cicada-as-a-kms).
 - Cicadas can chain, with the remote sourcing its own secrets, filesystems, or keys from a third Cicada, and so on with more Cicadas.
 - A `token_path` file has to match the method. Cicada refuses a file holding a private key in API key mode, so a signing key is never sent as a secret.
+- A signing key signs each request including the [post-quantum key](./setup/advanced.mdx#post-quantum-signatures). See [Signing keys](./integrations/api.md#signing-keys).
 
 ## Git
 

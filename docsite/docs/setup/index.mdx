@@ -252,6 +252,8 @@ environment:
   CICADA_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST: 10.0.0.0/8 # default: empty, allows every ip
 ```
 
+You can give the key with the fingerprint of its post-quantum key, as `<public key>.<fingerprint>` (refer to [Signing keys](../integrations/api.md#signing-keys)). Cicada then enrolls the key for [post-quantum signatures](./advanced.mdx#post-quantum-signatures) from the start. This is necessary when `signed_request_post_quantum_signatures` is `required`.
+
 :::info
 The init admin signing key is a regular [signing key](../integrations/api.md#signing-keys) after the init user creation process on first start. Afterwards the admin can disable or delete it, and it won't be recreated on later restarts even when left on the environment.
 :::

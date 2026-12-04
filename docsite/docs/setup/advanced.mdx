@@ -121,12 +121,15 @@ A reverse proxy or load balancer that keeps idle connections should be configure
 
 ## Signed requests
 
-Devices and [signing keys](../integrations/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Cicada stores the associated public key, which is matched against request signatures to identify the client. Two things on Cicada's side influence whether a signed request is accepted:
+Devices and [signing keys](../integrations/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key, and with the [post-quantum key](#post-quantum-signatures) derived from it. Cicada stores the associated public key, which is matched against request signatures to identify the client. A few things on Cicada's side influence whether a signed request is accepted:
 
-| Error (`401`)                                                                   | Cause                                                                                                 | Fix                                                                                                        |
-| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Cicada address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Cicada has.                            |
-| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Cicada's by more than `signed_request_timestamp_tolerance_ms`.        | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
+| Error (`401`)                                                                   | Cause                                                                                                                                                                                | Fix                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Cicada address whose host is neither `host` nor one of `extra_hosts`.                                                                                | Add the address to `extra_hosts`, or point the client at an address Cicada has.                                                                                                                    |
+| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Cicada's by more than `signed_request_timestamp_tolerance_ms`.                                                                                       | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift.                                                                                         |
+| `A post-quantum signature is required`                                          | The client signed with only the Ed25519 key. The key is [enrolled for post-quantum signatures](#post-quantum-signatures), or `signed_request_post_quantum_signatures` is `required`. | Sign with the Ed25519 key and the post-quantum key. For the TypeScript client, use a runtime that has ML-DSA-65. For a script, refer to [Signed requests](../integrations/api.md#signed-requests). |
+| `This key is registered without its post-quantum key`                           | `signed_request_post_quantum_signatures` is `required`, and the key is not enrolled for post-quantum signatures.                                                                     | Add the key again as `<public key>.<fingerprint>`.                                                                                                                                                 |
+| `Signed with another post-quantum key than the one this key is registered with` | Cicada keeps the fingerprint of a different post-quantum key for this key. The fingerprint was incorrect when you added the key.                                                     | Remove the key, and add it again with the correct fingerprint.                                                                                                                                     |
 
 ### Signed request hosts
 
@@ -148,6 +151,48 @@ Every signed request carries the time it was signed, and Cicada refuses one furt
 ```toml title="core.config.toml"
 signed_request_timestamp_tolerance_ms = 1000
 ```
+
+### Post-quantum signatures
+
+Cicada has post-quantum protection for signed requests. A client signs each request with two keys: its Ed25519 key, and a post-quantum ML-DSA-65 key (FIPS 204). This applies to signing keys, device keys, onboarding keys, and recovery keys. The client calculates the ML-DSA-65 key from the Ed25519 private key.
+
+A sufficiently large quantum computer could make Ed25519 signatures with only the public key. An attacker could then sign requests as the client. There is no known attack of this type on ML-DSA-65.
+
+#### Enrolled keys
+
+A key is **enrolled** for post-quantum signatures when Cicada holds the fingerprint of its ML-DSA-65 key. By default, Cicada then accepts the requests of this key only with both signatures. Only an enrolled key has post-quantum protection. A key becomes enrolled in one of these conditions:
+
+- The key signs its first request with both keys.
+- You add the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../integrations/api.md#signing-keys)).
+
+Periphery, the [application loader](../delivery/application-loader.md), the [Terraform provider](../integrations/terraform.md), and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
+
+#### `signed_request_post_quantum_signatures` setting
+
+The `signed_request_post_quantum_signatures` configuration options tells Cicada which requests to accept with only the Ed25519 signature:
+
+| `signed_request_post_quantum_signatures` | Requests with only the Ed25519 signature                                                                                                                                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `optional`                               | Cicada accepts them from all keys. A request with the two signatures enrolls the key.                                                                                                           |
+| `enrolled` (default)                     | Cicada accepts them from a key until the key is enrolled.                                                                                                                                       |
+| `required`                               | Cicada rejects them. You must add each key with its fingerprint, or Cicada must make the key. Cicada rejects all requests of a key that is not enrolled, also requests with the two signatures. |
+
+```toml title="core.config.toml"
+signed_request_post_quantum_signatures = "enrolled" # CICADA_SIGNED_REQUEST_POST_QUANTUM_SIGNATURES
+```
+
+With `enrolled`, a key that is not enrolled authenticates with only its Ed25519 signature. A device or a user then has the protection of its weakest key. These are examples of keys that are not enrolled:
+
+- A device key that you added without its fingerprint.
+- A signing key that you added with only its public key.
+
+The UI shows which keys are enrolled. When all keys in use are enrolled, set `required`. Cicada then accepts only enrolled keys. If a key becomes enrolled while the websocket of its device is open, Cicada examines the websocket again in less than one minute.
+
+- More than one client can use the same signing key. When one of them signs with the two keys, all of them must sign with the two keys. Some clients sign with only the Ed25519 key, for example the TypeScript client in a runtime without ML-DSA-65, or a script. Give such a client a different signing key, or set `optional`.
+- Unless the setting is `optional`, Cicada closes a device websocket that started with only the Ed25519 signature when the key becomes enrolled.
+- Before you set `required`, make sure that all keys in use are enrolled. With `enrolled`, the first request of a key with the two signatures enrolls the key. With `required`, Cicada rejects with `400` a key that you add without its fingerprint.
+- `init_admin_signing_key` also accepts `<public key>.<fingerprint>`, and Cicada then makes the key enrolled. With `required`, Cicada rejects a key without the fingerprint at startup. Cicada then does not make the admin user or the key, and writes the cause to the log.
+- If a proxy removes the `X-API-PQ-PUBLIC-KEY` header, Cicada rejects the request with this error: `X-API-SIGNATURE is not a signature (64 bytes, base64): it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY`.
 
 ## Content Security Policy
 
