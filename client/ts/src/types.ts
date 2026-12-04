@@ -13,6 +13,19 @@ export interface DevicePublicKey {
 	 * device pages show, and the one signed requests resolve to).
 	 */
 	public_key: string;
+	/**
+	 * The fingerprint of the ML-DSA-65 key that goes with
+	 * `public_key`, when the key is enrolled: registered as
+	 * `<public key>.<fingerprint>`, or by its first request signed
+	 * with both keys. Core then takes the key's requests signed with
+	 * both keys alone (`post_quantum_signatures`), never one signed
+	 * with another ML-DSA-65 key. Null for a key which is not
+	 * enrolled. A write naming the key without its fingerprint keeps
+	 * it; to change it, remove the key and add it again. Where Core
+	 * takes enrolled keys only (`post_quantum_signatures =
+	 * "required"`), a write leaving a key without one is refused (400).
+	 */
+	post_quantum?: string;
 	/** When the key was added to the device, as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/**
@@ -1216,6 +1229,17 @@ export interface OnboardingKeyRecord {
 	 */
 	public_key: string;
 	/**
+	 * The fingerprint of the ML-DSA-65 key that goes with
+	 * `public_key`, when the key is enrolled: a key Core generated, or
+	 * derived from a given private key, from its creation; a public
+	 * key set as `<public key>.<fingerprint>`; else from its first
+	 * request signed with both keys. Core then takes onboarding
+	 * requests signed with both keys alone
+	 * (`post_quantum_signatures`). Null for a key which is not
+	 * enrolled, and for a key bound to a trusted issuer rule.
+	 */
+	post_quantum?: string;
+	/**
 	 * For a key bound to a trusted issuer rule: the id of the
 	 * trusted issuer whose rule `rule_id` a platform token has to be
 	 * verified by and match to onboard with this key. Empty for a
@@ -1723,6 +1747,13 @@ export interface RecoveryKeyRecord {
 	 */
 	public_key: string;
 	/**
+	 * The fingerprint of the ML-DSA-65 key that goes with
+	 * `public_key`: Core generates the key, and stores it enrolled,
+	 * so the recovery request has to be signed with both keys (as
+	 * Periphery and `cicada_loader` sign it).
+	 */
+	post_quantum?: string;
+	/**
 	 * Expiry timestamp, or null for no expiry. An expired recovery
 	 * key cannot be used.
 	 */
@@ -1974,11 +2005,14 @@ export type SigningKeyId = string;
 
 /**
  * A key pair a user signs requests with (the auth api's
- * `CreateSigningKey`), an Ed25519 pair. The user keeps the private
- * key and signs each request with it (`X-API-PUBLIC-KEY` /
- * `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
- * `X-API-SIGNATURE`); Core keeps the public key only, verifies the
- * signature with it, and recognizes the signer by it.
+ * `CreateSigningKey`), an Ed25519 pair, with the ML-DSA-65 key
+ * derived from its private key. The user keeps the private key and
+ * signs each request with it (`X-API-PUBLIC-KEY` /
+ * `X-API-PQ-PUBLIC-KEY` / `X-API-HOST` / `X-API-TIMESTAMP` /
+ * `X-API-NONCE` / `X-API-SIGNATURE`); Core keeps the public key
+ * (and the fingerprint of the ML-DSA-65 key, once enrolled) only,
+ * verifies the signature with it, and recognizes the signer by
+ * it.
  */
 export interface SigningKeyRecord {
 	/** The unique signing key id */
@@ -1996,6 +2030,18 @@ export interface SigningKeyRecord {
 	 * device keys, onboarding and recovery keys).
 	 */
 	public_key: string;
+	/**
+	 * The fingerprint of the ML-DSA-65 key that goes with
+	 * `public_key` (the base64 of the sha256 of its spki der), when
+	 * the key is enrolled: Core then takes the key's requests signed
+	 * with both keys alone (the Core config's
+	 * `post_quantum_signatures`, `enrolled` by default) and refuses
+	 * one signed with another ML-DSA-65 key whatever that says. Null
+	 * for a key which is not enrolled: its first request signed with
+	 * both keys enrolls it. Set at creation when the public key is
+	 * given as `<public key>.<fingerprint>`.
+	 */
+	post_quantum?: string;
 	/**
 	 * Whether the signing key is enabled.
 	 * Disabled signing keys cannot access the api.
@@ -3844,14 +3890,18 @@ export interface ActorActivity {
  * authenticate from here on. Device clients only (a user sets a
  * device's keys with [UpdateDevice], under `device:credential`);
  * the target is the device the request authenticated as, no id is
- * taken. Idempotent for a key already on the device; a key on
- * another device is a conflict (409).
+ * taken. Idempotent for a key already on the device (which keeps
+ * its fingerprint when given without one, and is enrolled when
+ * given with one it has none of); a key on another device, or on
+ * this one with another fingerprint, is a conflict (409).
  * Response: [AddDevicePublicKeyResponse].
  */
 export interface AddDevicePublicKey {
 	/**
-	 * The public key to add: an Ed25519 key, PEM or base64 spki der
-	 * (400 otherwise).
+	 * The public key to add: an Ed25519 key, PEM or base64 spki der,
+	 * optionally followed by the fingerprint of its ML-DSA-65 key
+	 * (`<public key>.<fingerprint>`, as Periphery registers its new
+	 * key); 400 otherwise.
 	 */
 	public_key: string;
 }
@@ -4386,11 +4436,15 @@ export interface CreateDevice {
 	name: string;
 	/**
 	 * The public keys of the device: Ed25519 keys, PEM or base64
-	 * spki der (400 otherwise). A request signed by any of them
-	 * authenticates as this device. Empty or omitted, the device is
-	 * created without a key, which an onboarding key can't do (400):
-	 * a recovery key gives it its first, or [UpdateDevice] sets its
-	 * keys.
+	 * spki der, each optionally followed by the fingerprint of its
+	 * ML-DSA-65 key (`<public key>.<fingerprint>`, which enrolls the
+	 * key from the start, see
+	 * [DevicePublicKey::post_quantum](crate::entities::device::DevicePublicKey::post_quantum));
+	 * 400 otherwise, and for one given twice with two fingerprints.
+	 * A request signed by any of them authenticates as this device.
+	 * Empty or omitted, the device is created without a key, which
+	 * an onboarding key can't do (400): a recovery key gives it its
+	 * first, or [UpdateDevice] sets its keys.
 	 */
 	public_keys?: string[];
 	/** Whether device is enabled. Default: true */
@@ -4853,7 +4907,10 @@ export interface CreateOnboardingKey {
 	 * padded), a longer one that is no PKCS#8 key, or one that reads
 	 * as a key file's path is refused (400 Bad Request), never
 	 * repeating the value. This key is not stored directly, only
-	 * the public key.
+	 * the public key, with the fingerprint of the ML-DSA-65 key
+	 * derived from it: the key is enrolled from its creation, and
+	 * takes onboarding requests signed with both keys (as Periphery
+	 * and `cicada_loader` sign them).
 	 */
 	private_key?: string;
 	/** Whether onboarding key is enabled. Default: true */
@@ -6390,6 +6447,12 @@ export interface GetDevicePublicKeyInfo {
 export interface GetDevicePublicKeyInfoResponse {
 	/** The public key the request was signed with. */
 	public_key: string;
+	/**
+	 * The fingerprint of the key's ML-DSA-65 key, when the key is
+	 * enrolled (see
+	 * [DevicePublicKey::post_quantum](crate::entities::device::DevicePublicKey::post_quantum)).
+	 */
+	post_quantum?: string;
 	/** When the key was added to the device. */
 	created_at: Iso8601Timestamp;
 	/** Seconds since `created_at`, by Core's clock */
@@ -8460,8 +8523,12 @@ export interface MoveNode {
 export interface RecoverDevice {
 	/**
 	 * The device's new public key, its only key from here on: an
-	 * Ed25519 key, PEM or base64 spki der. One which is not is
-	 * refused (400) without using up the recovery key.
+	 * Ed25519 key, PEM or base64 spki der, optionally followed by the
+	 * fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`,
+	 * as Periphery registers its new key, which is then enrolled).
+	 * The key is stored as given, the fingerprint of a key the
+	 * device had before included. One which is not a key is refused
+	 * (400) without using up the recovery key.
 	 */
 	public_key: string;
 }
@@ -9430,10 +9497,17 @@ export interface UpdateDevice {
 	name?: string;
 	/**
 	 * Replace the public keys of the device (at least one): Ed25519
-	 * keys, PEM or base64 spki der. Keys already on the device keep
-	 * their `created_at`; a key still in use by a live websocket
-	 * session that is dropped here kicks that session. Refused (400)
-	 * when empty, or when one is no Ed25519 public key.
+	 * keys, PEM or base64 spki der, each optionally followed by the
+	 * fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`).
+	 * Keys already on the device keep their `created_at`, and their
+	 * fingerprint when given without one; given with one where the
+	 * key has none, it is enrolled. A key given with another
+	 * fingerprint than the one it is enrolled with is refused (409):
+	 * remove the key, then add it again. A key still in use by a live
+	 * websocket session that is dropped here kicks that session.
+	 * Refused (400) when empty, when one is no Ed25519 public key, or
+	 * its fingerprint is malformed. A key on another device is a
+	 * conflict (409).
 	 */
 	public_keys?: string[];
 	/** Whether the device is enabled / has access. */
@@ -10119,7 +10193,12 @@ export interface UpdateOnboardingKey {
 	name?: string;
 	/**
 	 * The onboarding key public key: an Ed25519 key, PEM or base64
-	 * spki der (400 otherwise).
+	 * spki der, optionally followed by the fingerprint of its
+	 * ML-DSA-65 key (`<public key>.<fingerprint>`, which enrolls it);
+	 * 400 otherwise. The key the onboarding key has keeps its
+	 * fingerprint when given without one; given with another one it
+	 * is refused (409): set another key first, then this one again.
+	 * A key another credential holds is a conflict (409).
 	 */
 	public_key?: string;
 	/** Whether the onboarding key is enabled / can onboard. */

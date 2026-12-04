@@ -3,6 +3,7 @@ import {
   fetchJson,
   fetchJsonWithCredential,
   fetchSignedJson,
+  hybridPublicKey,
   requestFailed,
   requestSigner,
   signingKeys,
@@ -29,8 +30,13 @@ import {
 export * as MoghAuth from "mogh_auth_client";
 export * as Types from "./types.js";
 export type { ReadResponses, WriteResponses } from "./responses.js";
-export { generateSigningKey, signingKeys } from "mogh_auth_client";
-export type { SigningKeys } from "mogh_auth_client";
+export {
+  generateSigningKey,
+  hybridPublicKey,
+  postQuantumSignaturesSupported,
+  signingKeys,
+} from "mogh_auth_client";
+export type { SignatureScheme, SigningKeys } from "mogh_auth_client";
 
 /**
  * What a signed request is signed as, named in `X-API-TYPE`: which
@@ -56,9 +62,20 @@ export type ClientType = "User" | "Device" | "OnboardingKey" | "RecoveryKey";
  *
  * The signed clients sign with WebCrypto (`crypto.subtle`), so they
  * need a runtime whose WebCrypto has Ed25519: node 22 or later, Deno,
- * Bun, and current browsers. Their requests follow no redirect and
- * carry no cookies. A key which doesn't parse rejects every request
- * (`status: 1`, the reason as the `trace`, never the key).
+ * Bun, and current browsers. Where it has ML-DSA-65 too
+ * (`postQuantumSignaturesSupported`: eg. node 24.7 or later built
+ * with OpenSSL 3.5 or later, Deno 2.9, Chromium 159), every request
+ * is signed with both keys of the private key, the Ed25519 key and
+ * the post-quantum (ML-DSA-65) key derived from it: six headers,
+ * about 7 KB. Elsewhere with the Ed25519 key alone, which Core
+ * refuses (`401`, "A post-quantum signature is required", with why
+ * this client signed so as the first line of the `trace`) for a key
+ * which is enrolled: registered with the fingerprint of its
+ * post-quantum key, or by its first request signed with both keys
+ * (Core's `post_quantum_signatures`). Their requests follow no
+ * redirect and carry no cookies. A key which doesn't parse rejects
+ * every request (`status: 1`, the reason as the `trace`, never the
+ * key).
  */
 export type InitOptions =
   | { type: "jwt"; params: { jwt: string } }
@@ -112,10 +129,12 @@ export type RecoverOptions = {
   recoveryKey: string;
   /**
    * The device's new public key, its only key from here on (base64
-   * spki der, or pem). Default: this client's, so a client built with
-   * the new key recovers and then authenticates with it. Persist the
-   * new private key before recovering: Core consumes the recovery key
-   * as it switches.
+   * spki der, or pem), optionally followed by the fingerprint of its
+   * post-quantum key (`<public key>.<fingerprint>`, which registers it
+   * enrolled). Default: this client's, with its fingerprint where the
+   * runtime has ML-DSA-65, so a client built with the new key recovers
+   * and then authenticates with it. Persist the new private key before
+   * recovering: Core consumes the recovery key as it switches.
    */
   publicKey?: string;
 };
@@ -309,10 +328,25 @@ export function CicadaClient(url: string, options: InitOptions) {
 
   /**
    * The public key of a `signing-key` or `device` client, base64 spki
-   * der: what Core stores for it. Rejects with the reason the private
-   * key doesn't parse, and for a `jwt` or `api-key` client.
+   * der: what Core stores for it, and lists as its `public_key`.
+   * Rejects with the reason the private key doesn't parse, and for a
+   * `jwt` or `api-key` client.
    */
   const publicKey = async () => (await ownKeys()).publicKey;
+
+  /**
+   * The public key of a `signing-key` or `device` client followed by
+   * the fingerprint of its post-quantum key: `<public key>.<fingerprint>`
+   * (105 characters), the form to register the key with enrolled
+   * from the start (`CreateSigningKey`, a device's `public_keys`,
+   * `AddDevicePublicKey`, `RecoverDevice`): Core then takes its
+   * requests signed with both keys only. Only the holder of the
+   * private key can tell the fingerprint. Rejects where the runtime
+   * has no ML-DSA-65 (register `publicKey()` there: the key is
+   * enrolled by its first request signed with both), and like
+   * `publicKey`.
+   */
+  const ownHybridPublicKey = async () => hybridPublicKey(await ownKeys());
 
   /** A signed `POST` of `body` to `path`, by `sign`. */
   const signedWrite = async <Res>(
@@ -332,7 +366,10 @@ export function CicadaClient(url: string, options: InitOptions) {
 
   /**
    * Register this device on Core (`/write/CreateDevice`), with its own
-   * public key, by the onboarding key or platform token of `options`:
+   * public key (with the fingerprint of its post-quantum key where the
+   * runtime has ML-DSA-65: enrolled from the start, as this client
+   * signs with both keys there), by the onboarding key or platform
+   * token of `options`:
    * a `device` client whose key Core doesn't know yet (`401`). Core
    * applies the onboarding key's groups, key max age and ephemeral
    * window. A `409` says a device of the name exists already: this
@@ -361,7 +398,7 @@ export function CicadaClient(url: string, options: InitOptions) {
     const body: CreateDevice = {
       name: options.name,
       enabled: true,
-      public_keys: [own.publicKey],
+      public_keys: [registered(own)],
       // Empty inherits the onboarding key's whitelist on Core.
       cidr_whitelist: options.cidrWhitelist ?? [],
     };
@@ -392,10 +429,12 @@ export function CicadaClient(url: string, options: InitOptions) {
    * Restore this device's access (`/write/RecoverDevice`) with a
    * single-use recovery key, when Core refuses the device's key
    * (expired, lost or replaced, or the device was created without
-   * one): Core makes the new public key the
-   * device's only key and consumes the recovery key, in one
-   * transaction. The sessions of the replaced keys are closed. A
-   * disabled device is refused (`403`) without consuming the key.
+   * one): Core makes the new public key (by default this client's,
+   * with the fingerprint of its post-quantum key where the runtime
+   * has ML-DSA-65) the device's only key and consumes the recovery
+   * key, in one transaction. The sessions of the replaced keys are
+   * closed. A disabled device is refused (`403`) without consuming
+   * the key.
    */
   const recover = async (options: RecoverOptions): Promise<DeviceRecord> => {
     if (clientType !== "Device") {
@@ -406,7 +445,7 @@ export function CicadaClient(url: string, options: InitOptions) {
     let public_key = options.publicKey?.trim();
     if (!public_key) {
       try {
-        public_key = (await ownKeys()).publicKey;
+        public_key = registered(await ownKeys());
       } catch (error) {
         throw requestFailed(error);
       }
@@ -494,6 +533,17 @@ export function CicadaClient(url: string, options: InitOptions) {
      */
     publicKey,
     /**
+     * The public key of a `signing-key` or `device` client with the
+     * fingerprint of its post-quantum key, `<public key>.<fingerprint>`:
+     * what to register it with, enrolled from the start. Rejects where
+     * the runtime has no ML-DSA-65.
+     *
+     * ```
+     * console.log(await device.hybridPublicKey());
+     * ```
+     */
+    hybridPublicKey: ownHybridPublicKey,
+    /**
      * Register a `device` client's device on Core, with an onboarding
      * key or a platform token.
      *
@@ -512,6 +562,17 @@ export function CicadaClient(url: string, options: InitOptions) {
      */
     recover,
   };
+}
+
+/**
+ * The public key `keys` register with: followed by the fingerprint of
+ * its post-quantum key where the runtime has ML-DSA-65 (the keys sign
+ * with both there, and Core takes the key enrolled from the start),
+ * the public key alone elsewhere (where they sign with the Ed25519 key
+ * alone, which an enrolled key could no longer do).
+ */
+function registered(keys: SigningKeys): string {
+  return keys.postQuantum ? hybridPublicKey(keys) : keys.publicKey;
 }
 
 /**
