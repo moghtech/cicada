@@ -40,8 +40,10 @@ import {
   StatusBadge,
   CidrWhitelistInput,
   ExpiresIn,
+  PostQuantumStatus,
   publicKeyError,
   publicKeyValue,
+  splitHybridPublicKey,
 } from "mogh_ui";
 import { useMemo, useState, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -455,7 +457,7 @@ function DevicePage() {
                       public_keys: (public_keys, set) => (
                         <ConfigItem
                           label="Public keys"
-                          description="The public keys the device's requests are signed with."
+                          description="The public keys the device's requests are signed with. Followed by . and the fingerprint of its post-quantum key, as the device logs it, a key is enrolled at once."
                         >
                           {canRead ? (
                             <PublicKeysInput
@@ -559,8 +561,11 @@ function DevicePage() {
 /** The device's public keys: any of them authenticates it. The
  * list is edited as a whole (UpdateDevice replaces it), so the
  * Config save applies the adds and removes together. Keys kept
- * keep their `created_at`, shown (with the saved expiry) under the
- * ones already on the device. */
+ * keep their `created_at`, shown (with the saved expiry and whether
+ * the key is enrolled with its post-quantum key) under the ones
+ * already on the device. A row takes `<public key>.<fingerprint>`
+ * too: a saved key given with the fingerprint it has none of is
+ * enrolled, one given with another is refused (409). */
 function PublicKeysInput({
   value,
   added,
@@ -589,7 +594,9 @@ function PublicKeysInput({
         </Text>
       )}
       {value.map((key, i) => {
-        const saved = added.find((k) => k.public_key === key);
+        // By the public key: the row may carry its fingerprint.
+        const { publicKey } = splitHybridPublicKey(publicKeyValue(key));
+        const saved = added.find((k) => k.public_key === publicKey);
         return (
           <TextInput
             key={i}
@@ -601,7 +608,9 @@ function PublicKeysInput({
               publicKeyError(key, KEY_HINTS.device) ??
               (none && i === 0 ? NO_KEY : null)
             }
-            description={saved && <PublicKeyDates publicKey={saved} />}
+            description={saved && <SavedKeyDetails publicKey={saved} />}
+            // The description holds the enrollment badge (a div).
+            descriptionProps={{ component: "div" }}
             // The error is listed too: Mantine renders only these.
             inputWrapperOrder={["input", "description", "error"]}
             onChange={(e) =>
@@ -649,23 +658,27 @@ function PublicKeysInput({
 }
 
 /** When a saved device key was added, and when it expires (or
- * expired, in the warning color) when the device's keys expire. */
-function PublicKeyDates({ publicKey }: { publicKey: Types.DevicePublicKey }) {
-  const { created_at, expires_at } = publicKey;
+ * expired, in the warning color) when the device's keys expire, and
+ * whether it is enrolled with its post-quantum key. */
+function SavedKeyDetails({ publicKey }: { publicKey: Types.DevicePublicKey }) {
+  const { created_at, expires_at, post_quantum } = publicKey;
   const expired = !!expires_at && new Date(expires_at).getTime() <= Date.now();
   return (
-    <>
-      Added {new Date(created_at).toLocaleString()}
-      {expires_at && (
-        <>
-          {" | "}
-          <Text span inherit c={expired ? "Warning" : undefined}>
-            {expired ? "Expired" : "Expires"}{" "}
-            {new Date(expires_at).toLocaleString()}
-          </Text>
-        </>
-      )}
-    </>
+    <Group gap="xs" wrap="nowrap">
+      <PostQuantumStatus fingerprint={post_quantum} />
+      <span>
+        Added {new Date(created_at).toLocaleString()}
+        {expires_at && (
+          <>
+            {" | "}
+            <Text span inherit c={expired ? "Warning" : undefined}>
+              {expired ? "Expired" : "Expires"}{" "}
+              {new Date(expires_at).toLocaleString()}
+            </Text>
+          </>
+        )}
+      </span>
+    </Group>
   );
 }
 
@@ -792,6 +805,16 @@ function RecoveryKeysSection({
               accessorKey: "expires_at",
               cell: ({ row }) => (
                 <ExpiresIn expires={row.original.expires_at} />
+              ),
+            },
+            {
+              // Core generates the pair, and stores it enrolled.
+              header: () => (
+                <span style={{ whiteSpace: "nowrap" }}>Post-Quantum</span>
+              ),
+              id: "post_quantum",
+              cell: ({ row }) => (
+                <PostQuantumStatus fingerprint={row.original.post_quantum} />
               ),
             },
           ]}

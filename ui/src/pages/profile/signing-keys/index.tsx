@@ -38,7 +38,8 @@ const PUBLIC_KEY_COLUMN: CredentialKeyColumn<Types.SigningKeyRecord> = {
 };
 
 /** The profile page's signing keys list: the current user's keys,
- * managed like the api keys next to it. */
+ * managed like the api keys next to it, with whether each is enrolled
+ * with its post-quantum key (its `post_quantum`). */
 export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
   const inv = useInvalidate();
 
@@ -73,6 +74,7 @@ export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
       noBorder={noBorder}
       data={data}
       keyColumn={PUBLIC_KEY_COLUMN}
+      postQuantumColumn
       // Paged, sorted and searched by Core.
       sortBy={Types.SigningKeySortBy}
       tableSortProps={list.tableSortProps}

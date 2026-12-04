@@ -50,6 +50,39 @@ describe("KEY_HINTS", () => {
   });
 });
 
+describe("KEY_HINTS of a fingerprint", () => {
+  // The fingerprint of the post-quantum key of PUBLIC.
+  const FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+
+  it("takes a key with the fingerprint of its post-quantum key", () => {
+    for (const hints of Object.values(KEY_HINTS)) {
+      expect(publicKeyError(`${PUBLIC}.${FINGERPRINT}`, hints)).toBeNull();
+    }
+  });
+
+  it("says where the fingerprint of a device's key is", () => {
+    expect(publicKeyError(`${PUBLIC}.x`, KEY_HINTS.device)).toMatch(
+      /Paste the whole Public Key the device logs when it starts, or the public key alone$/,
+    );
+    for (const hints of [KEY_HINTS.signingKey, KEY_HINTS.onboardingKey]) {
+      expect(publicKeyError(`${PUBLIC}.x`, hints)).toMatch(
+        /as the client holding the private key prints it/,
+      );
+    }
+  });
+
+  it("refuses the SHA-256 of nothing, a recipe's output without ML-DSA-65", () => {
+    for (const hints of Object.values(KEY_HINTS)) {
+      expect(
+        publicKeyError(
+          `${PUBLIC}.47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=`,
+          hints,
+        ),
+      ).toMatch(/SHA-256 of nothing/);
+    }
+  });
+});
+
 describe("requiredPublicKeyError", () => {
   it("needs a key, and checks it", () => {
     expect(requiredPublicKeyError(PUBLIC, KEY_HINTS.device)).toBeNull();

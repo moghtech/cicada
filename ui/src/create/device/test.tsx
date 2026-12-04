@@ -38,6 +38,9 @@ vi.mock("cicada_client", async (importOriginal) => {
 const PRIVATE =
   "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
 const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+// The fingerprint of its post-quantum key: Periphery logs
+// `Public Key: <public key>.<fingerprint>`.
+const FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
 
 /** The persisted create-form draft (the signed in test user's). */
 const DRAFT_KEY = draftStorageKey("test-user", "create-device-draft-v1");
@@ -129,6 +132,40 @@ describe("CreateDevice", () => {
         color: "green",
       }),
     );
+  });
+
+  it("creates the device with its key enrolled, as Periphery logs it", async () => {
+    await openForm();
+    expect(
+      screen.getByText(/with the fingerprint of its post-quantum key/),
+    ).toBeVisible();
+    fireEvent.change(publicKeyInput(), {
+      target: { value: `${PUBLIC}.${FINGERPRINT}` },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateDevice",
+        expect.objectContaining({ public_keys: [`${PUBLIC}.${FINGERPRINT}`] }),
+      ),
+    );
+  });
+
+  it("refuses a malformed fingerprint, saying where the right one is", async () => {
+    await openForm();
+    fireEvent.change(publicKeyInput(), {
+      target: { value: `${PUBLIC}.${FINGERPRINT.slice(0, 40)}` },
+    });
+    // Shown as the key is pasted: the disabled button can't submit.
+    expect(
+      await screen.findByText(
+        /Paste the whole Public Key the device logs when it starts/,
+      ),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+    fireEvent.submit(submit().closest("form")!);
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 
   it("refuses a private key pasted as the public key", async () => {

@@ -28,9 +28,11 @@ const EMPTY_DRAFT = {
 
 type DeviceDraft = typeof EMPTY_DRAFT;
 
-/** Create a device by hand, with a public key of its own, or without
- * one: prepared with its groups and settings, it connects once a
- * recovery key (its page) gives it its first key. Core needs a
+/** Create a device by hand, with a public key of its own (as the
+ * device logs it: `<public key>.<fingerprint>`, enrolled with its
+ * post-quantum key from the start), or without one: prepared with its
+ * groups and settings, it connects once a recovery key (its page)
+ * gives it its first key. Core needs a
  * recent login for a public key (the reauthentication prompt
  * otherwise: the login page and back), so the form keeps its
  * draft. */
@@ -87,6 +89,9 @@ function CreateDeviceForm({
       public_key: draftPublicKey(draft.public_key, KEY_HINTS.device),
       key_max_age_secs: keyMaxAgeOption(draft.key_max_age_secs),
     },
+    // The submit button is disabled while the key is refused: its
+    // hint shows as it is pasted, not on a submit which can't happen.
+    validateInputOnChange: ["public_key"],
     validate: {
       name: labelError,
       // None creates the device without a key.
@@ -136,7 +141,7 @@ function CreateDeviceForm({
       <TextInput
         {...form.getInputProps("public_key")}
         label="Public Key"
-        description="Leave empty to connect the device with a recovery key."
+        description="As the device logs it when it starts, with the fingerprint of its post-quantum key. Leave empty to connect the device with a recovery key."
         placeholder="Enter key"
         key={form.key("public_key")}
       />

@@ -37,6 +37,11 @@ vi.mock("cicada_client", async (importOriginal) => {
 const PRIVATE =
   "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
 const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+// The fingerprint of its post-quantum (ML-DSA-65) key, as mogh_pki
+// derives it: `<public key>.<fingerprint>` registers the key enrolled.
+const FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+// What a fingerprint recipe prints where the ML-DSA-65 step failed.
+const FINGERPRINT_OF_NOTHING = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 // An X25519 public key, which Core refuses.
 const X25519_PUBLIC =
   "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
@@ -139,7 +144,7 @@ describe("CreateSigningKey", () => {
   it("tells a pasted X25519 public key that signing keys are Ed25519 keys", async () => {
     await openForm();
     // The hint offers Core's own pair.
-    expect(screen.getByText(/^Empty: Core generates the pair/)).toBeVisible();
+    expect(screen.getByText(/Empty: Core generates the pair/)).toBeVisible();
     fireEvent.change(publicKeyInput(), { target: { value: X25519_PUBLIC } });
 
     expect(
@@ -147,6 +152,59 @@ describe("CreateSigningKey", () => {
         /^This is an X25519 key: signing keys are Ed25519 keys/,
       ),
     ).toBeVisible();
+    await waitFor(() => expect(submit()).toBeDisabled());
+    fireEvent.submit(submit().closest("form")!);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mocks.manage).not.toHaveBeenCalled();
+  });
+});
+
+describe("CreateSigningKey post-quantum key", () => {
+  it("sends a public key with the fingerprint of its post-quantum key", async () => {
+    mocks.manage.mockResolvedValue({});
+    await openForm();
+    // Where the fingerprint comes from.
+    expect(
+      screen.getByText(/the fingerprint of its post-quantum key/),
+    ).toBeVisible();
+    fireEvent.change(publicKeyInput(), {
+      target: { value: ` ${PUBLIC}.${FINGERPRINT}\n` },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+
+    // Core registers the key enrolled.
+    await waitFor(() =>
+      expect(mocks.manage).toHaveBeenCalledWith(
+        "CreateSigningKey",
+        expect.objectContaining({ public_key: `${PUBLIC}.${FINGERPRINT}` }),
+      ),
+    );
+    expect(
+      await screen.findByText(/Core stored your public key/),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Core refuses its requests signed with the Ed25519/),
+    ).toBeVisible();
+  });
+
+  it("refuses a malformed fingerprint before sending, saying what it is", async () => {
+    await openForm();
+    fireEvent.change(publicKeyInput(), {
+      target: { value: `${PUBLIC}.${FINGERPRINT.slice(1)}` },
+    });
+    expect(
+      await screen.findByText(
+        /fingerprint of its post-quantum key: 44 characters of base64/,
+      ),
+    ).toBeVisible();
+    await waitFor(() => expect(submit()).toBeDisabled());
+
+    // The SHA-256 of nothing, from a recipe whose ML-DSA-65 step failed.
+    fireEvent.change(publicKeyInput(), {
+      target: { value: `${PUBLIC}.${FINGERPRINT_OF_NOTHING}` },
+    });
+    expect(await screen.findByText(/SHA-256 of nothing/)).toBeVisible();
     await waitFor(() => expect(submit()).toBeDisabled());
     fireEvent.submit(submit().closest("form")!);
     await new Promise((resolve) => setTimeout(resolve, 20));

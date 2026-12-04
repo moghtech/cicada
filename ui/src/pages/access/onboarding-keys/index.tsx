@@ -5,6 +5,7 @@ import {
   Page,
   CidrWhitelistInput,
   ExpiresIn,
+  PostQuantumStatus,
 } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
 import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
@@ -14,6 +15,7 @@ import { Types } from "cicada_client";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import { holds, managedGroups, manages, useMyAccess } from "@/lib/access";
+import { Group } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { refuseNoGroups } from "@/lib/principal-groups";
 import { useMemo } from "react";
@@ -80,9 +82,21 @@ export default function OnboardingKeysPage() {
             id: "credential",
             enableSorting: false,
             cell: ({ row }) =>
-              row.original.rule_id
-                ? `${row.original.issuer_id} / ${row.original.rule_id}`
-                : "Key pair",
+              row.original.rule_id ? (
+                `${row.original.issuer_id} / ${row.original.rule_id}`
+              ) : (
+                <Group gap="xs" wrap="nowrap">
+                  Key pair
+                  {/* Whether it is enrolled with its post-quantum key,
+                      which Core tells with onboarding_key:read (the
+                      public key and its fingerprint cleared without). */}
+                  {row.original.public_key && (
+                    <PostQuantumStatus
+                      fingerprint={row.original.post_quantum}
+                    />
+                  )}
+                </Group>
+              ),
           },
           {
             header: "Groups",

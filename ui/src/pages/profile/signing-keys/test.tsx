@@ -117,6 +117,24 @@ describe("SigningKeyTable", () => {
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("taken");
   });
 
+  it("shows whether each key is enrolled with its post-quantum key", async () => {
+    const enrolled = {
+      ...KEY,
+      id: "sigkey_2",
+      name: "laptop",
+      public_key:
+        "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=",
+      post_quantum: "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=",
+    };
+    mocks.read.mockImplementation(async () => [KEY, enrolled]);
+    renderApp(<SigningKeyTable />);
+    expect(await screen.findByText("Post-Quantum")).toBeInTheDocument();
+    const status = async (name: string) =>
+      within(await rowOf(name)).getByTestId("post-quantum-status");
+    expect(await status("terraform")).toHaveTextContent("Not enrolled");
+    expect(await status("laptop")).toHaveTextContent("Enrolled");
+  });
+
   it("disables a key", async () => {
     serve();
     renderApp(<SigningKeyTable />);

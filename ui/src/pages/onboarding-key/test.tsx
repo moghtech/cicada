@@ -40,6 +40,8 @@ const PUBLIC = "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=";
 /** Another key pair's. */
 const OTHER_PUBLIC =
   "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+/** The fingerprint of its post-quantum key. */
+const OTHER_FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
 
 const onboardingKey = (
   over: Partial<Types.OnboardingKeyRecord>,
@@ -524,6 +526,54 @@ describe("OnboardingKeyPage config", () => {
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith(
         expect.objectContaining({ message: refusal, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("shows the key enrolled, and takes another with its fingerprint", async () => {
+    // A key Core generated: stored with its fingerprint.
+    serve([onboardingKey({ post_quantum: OTHER_FINGERPRINT })]);
+    mocks.write.mockResolvedValue(onboardingKey({}));
+    renderPage();
+    const input = await screen.findByLabelText("Public key");
+    expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
+      "Enrolled",
+    );
+    fireEvent.change(input, {
+      target: { value: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
+    });
+    // Another key: the saved one's status no longer applies.
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("post-quantum-status"),
+      ).not.toBeInTheDocument(),
+    );
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
+        id: "ok1",
+        public_key: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}`,
+      }),
+    );
+  });
+
+  it("refuses a malformed fingerprint", async () => {
+    serve([onboardingKey({})]);
+    renderPage();
+    expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
+      "Not enrolled",
+    );
+    fireEvent.change(screen.getByLabelText("Public key"), {
+      target: { value: `${PUBLIC}.x` },
+    });
+    expect(
+      await screen.findByText(/fingerprint of its post-quantum key: 44/),
+    ).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ color: "red" }),
       ),
     );
     expect(mocks.write).not.toHaveBeenCalled();

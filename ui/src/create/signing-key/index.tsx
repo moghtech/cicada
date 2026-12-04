@@ -1,5 +1,6 @@
 import {
   CopyButton,
+  PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   RevealOnce,
   credentialNameError,
   publicKeyError,
@@ -44,8 +45,10 @@ type SigningKeyDraft = CredentialBasics & { public_key: string };
 const EMPTY_DRAFT: SigningKeyDraft = { ...CREDENTIAL_BASICS, public_key: "" };
 
 /** Create a signing key over the auth api: a key pair whose public
- * key Core keeps, the private key signing each request. Core needs a
- * recent login for it (the auth api's reauthentication prompt
+ * key Core keeps, the private key signing each request. A public key
+ * followed by the fingerprint of its post-quantum key
+ * (`<public key>.<fingerprint>`) registers the key enrolled. Core
+ * needs a recent login for it (the auth api's reauthentication prompt
  * otherwise: the login page and back), so the form keeps its draft.
  * No Shift+N: the api key form next to it has that. */
 export default function CreateSigningKey() {
@@ -153,8 +156,8 @@ function CreateSigningKeyForm({
       <Textarea
         {...form.getInputProps("public_key")}
         label="Public key"
-        description="Empty: Core generates the pair and shows the private key once."
-        placeholder="MCowBQYDK2VwAyEA… or -----BEGIN PUBLIC KEY-----"
+        description={`${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: Core generates the pair and shows the private key once.`}
+        placeholder="MCowBQYDK2VwAyEA…(.<fingerprint>) or -----BEGIN PUBLIC KEY-----"
         autosize
         minRows={2}
         maxRows={5}
@@ -209,10 +212,12 @@ function CreatedSigningKey({
       onDone={close}
     >
       <Text size="sm" c="dimmed">
-        Clients sign each request with the private key to authenticate. The
-        private key itself is never transmitted directly. A request is signed
-        for the address the client reaches Core at, which has to be Core&apos;s
-        host or one of its extra_hosts.
+        Clients sign each request with the private key and the post-quantum key
+        derived from it, which are never sent. Once the key is enrolled (by its
+        first request signed with both keys, or at once when registered with its
+        fingerprint), Core refuses its requests signed with the Ed25519 key
+        alone. A request is signed for the address the client reaches Core at,
+        which has to be Core&apos;s host or one of its extra_hosts.
       </Text>
       <Group justify="space-between">
         <SegmentedControl

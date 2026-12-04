@@ -22,8 +22,11 @@ import {
   EntityPage,
   PageGuard,
   CidrWhitelistInput,
+  PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
+  PostQuantumStatus,
   publicKeyError,
   publicKeyValue,
+  splitHybridPublicKey,
 } from "mogh_ui";
 import { useMemo, useState, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -221,9 +224,25 @@ function OnboardingKeyPage() {
                         canRead ? (
                           <ConfigInput
                             label="Public key"
-                            description="The public key of the key pair devices onboard with."
+                            description={`The public key of the key pair devices onboard with. ${PUBLIC_KEY_FINGERPRINT_DESCRIPTION}`}
                             value={public_key}
                             onValueChange={(public_key) => set({ public_key })}
+                            // Whether the saved key is enrolled with its
+                            // post-quantum key (one Core generated is),
+                            // while the field holds it. Always a node:
+                            // the input stays mounted (and focused) as
+                            // the badge comes and goes.
+                            inputRight={
+                              <span>
+                                {splitHybridPublicKey(
+                                  publicKeyValue(public_key),
+                                ).publicKey === onboardingKey.public_key && (
+                                  <PostQuantumStatus
+                                    fingerprint={onboardingKey.post_quantum}
+                                  />
+                                )}
+                              </span>
+                            }
                             inputProps={{
                               w: { base: "100%", md: 580 },
                               ff: "monospace",

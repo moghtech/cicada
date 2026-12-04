@@ -63,9 +63,14 @@ vi.mock("@/components/group-multi-selector", () => ({
 }));
 
 const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+/** The fingerprint of its post-quantum key, as Periphery logs it
+ * after the public key (`Public Key: <public key>.<fingerprint>`). */
+const FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
 /** Another key pair's. */
 const OTHER_PUBLIC =
   "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=";
+/** And its fingerprint (made up: the UI checks the form alone). */
+const OTHER_FINGERPRINT = "c2s/3Kt6Iuw6x0n0JXgRZJYIQcVu3XaHq3rqJ1+Zq0Q=";
 
 const DEVICE = {
   id: "dev1",
@@ -262,6 +267,117 @@ describe("DevicePage public keys", () => {
         public_keys: [PUBLIC, OTHER_PUBLIC],
       }),
     );
+  });
+});
+
+/** Each key Core keeps the fingerprint of its post-quantum key of
+ * (enrolled) is shown so, and a row takes the key with its
+ * fingerprint, as the device logs it. */
+describe("DevicePage post-quantum keys", () => {
+  const TWO_KEYS = {
+    ...DEVICE,
+    public_keys: [
+      {
+        public_key: PUBLIC,
+        post_quantum: FINGERPRINT,
+        created_at: "2026-10-01T10:00:00Z",
+      },
+      { public_key: OTHER_PUBLIC, created_at: "2026-10-02T10:00:00Z" },
+    ],
+  } as unknown as Types.DeviceRecord;
+
+  it("shows which keys are enrolled", async () => {
+    member("device:read", "device:credential");
+    serve(TWO_KEYS);
+    await renderPage();
+    await screen.findByRole("button", { name: "Add key" });
+    const statuses = screen.getAllByTestId("post-quantum-status");
+    expect(statuses.map((status) => status.textContent)).toEqual([
+      "Enrolled",
+      "Not enrolled",
+    ]);
+    // Still the saved key's, given with its fingerprint.
+    fireEvent.change(keyInputs()[1], {
+      target: { value: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
+    });
+    expect(
+      screen.getAllByTestId("post-quantum-status").map((s) => s.textContent),
+    ).toEqual(["Enrolled", "Not enrolled"]);
+  });
+
+  it("saves a key with its fingerprint, which enrolls it", async () => {
+    member("device:read", "device:credential");
+    serve(TWO_KEYS);
+    mocks.write.mockResolvedValue(TWO_KEYS);
+    await renderPage();
+    await screen.findByRole("button", { name: "Add key" });
+    fireEvent.change(keyInputs()[1], {
+      target: { value: ` ${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
+    });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateDevice", {
+        id: "dev1",
+        public_keys: [PUBLIC, `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}`],
+      }),
+    );
+  });
+
+  it("refuses a malformed fingerprint, saying where the right one is", async () => {
+    member("device:read", "device:credential");
+    serve(TWO_KEYS);
+    await renderPage();
+    await screen.findByRole("button", { name: "Add key" });
+    fireEvent.change(keyInputs()[1], {
+      target: { value: `${OTHER_PUBLIC}.not-a-fingerprint` },
+    });
+    const hint = await screen.findByText(
+      /Paste the whole Public Key the device logs when it starts/,
+    );
+    expect(hint).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: hint.textContent, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("shows the recovery keys enrolled", async () => {
+    member("device:read", "device:credential");
+    serve();
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetMyAccess":
+          return { admin: false, grants: mocks.grants };
+        case "GetDevice":
+          return DEVICE;
+        case "ListRecoveryKeys":
+          return [
+            {
+              id: "rec1",
+              device: "dev1",
+              public_key: OTHER_PUBLIC,
+              post_quantum: OTHER_FINGERPRINT,
+              created_at: "2026-10-03T10:00:00Z",
+            },
+          ];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    await renderPage();
+    // A column of the recovery keys table.
+    expect(await screen.findByText("Post-Quantum")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Add key" });
+    // The recovery key (its section comes first), then the device's
+    // one key, which is not enrolled.
+    expect(
+      screen.getAllByTestId("post-quantum-status").map((s) => s.textContent),
+    ).toEqual(["Enrolled", "Not enrolled"]);
   });
 });
 

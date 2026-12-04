@@ -4,8 +4,15 @@
 // what only Cicada knows: whose key a field takes (a user's signing
 // key, a device's, an onboarding key's) and so what the user is told
 // to do with a key which can't be used, the drafts' rule, and the
-// signing key snippets.
-import { publicKeyError, publicKeyHints, type PublicKeyHints } from "mogh_ui";
+// signing key snippets. Every field takes a public key followed by
+// `.` and the fingerprint of its post-quantum key (mogh_ui's
+// `splitHybridPublicKey`), which registers the key enrolled.
+import {
+  FINGERPRINT_HINT,
+  publicKeyError,
+  publicKeyHints,
+  type PublicKeyHints,
+} from "mogh_ui";
 
 /** What `publicKeyError` tells about a key which can't be used, by
  * whose key a field takes: who holds its private key, and so what
@@ -14,12 +21,15 @@ import { publicKeyError, publicKeyHints, type PublicKeyHints } from "mogh_ui";
 export const KEY_HINTS = {
   /** A user's own pair, generated with openssl into `cicada.key`. */
   signingKey: publicKeyHints("cicada.key"),
-  /** A device generates its own pair. */
+  /** A device generates its own pair, and logs its public key with
+   * the fingerprint of its post-quantum key. */
   device: {
     privateKey:
       "This is a private key, which never leaves the device. Paste its public key: the device logs it when it starts, and keeps it in the .pub file beside its key file",
     x25519:
       "This is an X25519 key: device keys are Ed25519 keys. A device generates its key pair when it starts without a key file: paste the public key it then logs, or give the device a recovery key",
+    fingerprint:
+      'After the public key and a "." comes the fingerprint of its post-quantum key: 44 characters of base64. Paste the whole Public Key the device logs when it starts, or the public key alone',
   },
   /** Core generates the pair of an onboarding key. */
   onboardingKey: {
@@ -27,6 +37,7 @@ export const KEY_HINTS = {
       "This is a private key: the one devices onboard with. Paste the public key of the pair",
     x25519:
       "This is an X25519 key: onboarding keys are Ed25519 keys. Create a new onboarding key",
+    fingerprint: FINGERPRINT_HINT,
   },
 } satisfies Record<string, PublicKeyHints>;
 
