@@ -1919,6 +1919,7 @@ pub(super) async fn batch_delete_suite() {
         query::onboarding_key::CreateOnboardingKeyQuery {
           name: String::from(name),
           public_key: Some(format!("{name}-pk")),
+          post_quantum: None,
           enabled: true,
           expires_at: None,
           groups: None,

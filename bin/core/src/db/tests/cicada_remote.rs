@@ -670,6 +670,7 @@ pub(super) async fn cicada_remote_suite() {
       user: remote_user.id.clone(),
       name: String::from("crs-remote-signing"),
       public_key: signing.public.as_str().to_string(),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       cidr_whitelist: Vec::new(),

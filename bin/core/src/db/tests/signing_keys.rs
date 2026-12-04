@@ -27,6 +27,9 @@ use tower::ServiceExt as _;
 
 use crate::{auth::CicadaAuthImpl, db::query::log::LogFilters};
 
+mod post_quantum;
+pub(super) use post_quantum::post_quantum_suite;
+
 /// A fresh client ip per request: the refusals below count against
 /// the auth rate limiter, per ip. In 10.77/16, which the whitelists
 /// under test name.
@@ -42,43 +45,104 @@ fn now_ms() -> i64 {
 
 /// The headers of the request signature a client makes
 /// (cicada_client / mogh_auth_client alike), for the host this Core
-/// is configured as.
+/// is configured as: with both keys of `signed`'s private key, with
+/// its Ed25519 key alone, or (`post_quantum_of`) its Ed25519 key with
+/// the ML-DSA-65 key of another one, as whoever holds the Ed25519
+/// key alone signs with both.
 fn sign(
-  private_key: &str,
+  signed: &Signed<'_>,
   method: &Method,
   path: &str,
   timestamp: i64,
   body: &[u8],
-) -> [(&'static str, String); 5] {
-  let keys =
-    EncodedKeyPair::from_private_key(PkiKind::Signature, private_key)
-      .unwrap();
+) -> Vec<(&'static str, String)> {
+  let keys = EncodedKeyPair::from_private_key(
+    PkiKind::Signature,
+    signed.private_key,
+  )
+  .unwrap();
   let host =
     cicada_client::url_host(&crate::config::core_config().host)
       .unwrap();
   let nonce = mogh_auth_server::rand::random_string(32);
-  let message = cicada_client::SignedRequest {
+  let request = cicada_client::SignedRequest {
     host: &host,
     method: method.as_str(),
     path_and_query: path,
     timestamp,
     nonce: &nonce,
     body,
+  };
+  let (post_quantum, signature) =
+    match (signed.hybrid, signed.post_quantum_of) {
+      (_, Some(other)) => {
+        use data_encoding::BASE64;
+        let other =
+          EncodedKeyPair::from_private_key(PkiKind::Signature, other)
+            .unwrap();
+        let signer = mogh_pki::signature::hybrid::HybridSigner::new(
+          &other.private,
+        )
+        .unwrap();
+        let post_quantum = signer.post_quantum_public_key();
+        let message = request.hybrid_message(
+          keys.public.as_str(),
+          post_quantum.fingerprint().as_str(),
+        );
+        let mut signature = BASE64
+          .decode(
+            mogh_pki::signature::sign(
+              &keys.private,
+              message.as_bytes(),
+            )
+            .unwrap()
+            .as_bytes(),
+          )
+          .unwrap();
+        let theirs = BASE64
+          .decode(signer.sign(message.as_bytes()).unwrap().as_bytes())
+          .unwrap();
+        signature.extend_from_slice(&theirs[64..]);
+        (
+          Some(post_quantum.as_str().to_string()),
+          BASE64.encode(&signature),
+        )
+      }
+      (true, None) => {
+        let signed =
+          mogh_auth_client::signature::sign_request_hybrid(
+            &keys, &request,
+          )
+          .unwrap();
+        (Some(signed.post_quantum_public_key), signed.signature)
+      }
+      (false, None) => {
+        let message = request.message();
+        (
+          None,
+          mogh_pki::signature::sign(
+            &keys.private,
+            message.as_bytes(),
+          )
+          .unwrap(),
+        )
+      }
+    };
+  let mut headers = vec![(
+    cicada_client::API_PUBLIC_KEY_HEADER,
+    keys.public.into_inner(),
+  )];
+  if let Some(post_quantum) = post_quantum {
+    headers
+      .push((cicada_client::API_PQ_PUBLIC_KEY_HEADER, post_quantum));
   }
-  .message();
-  let signature =
-    mogh_pki::signature::sign(&keys.private, message.as_bytes())
-      .unwrap();
-  [
-    (
-      cicada_client::API_PUBLIC_KEY_HEADER,
-      keys.public.into_inner(),
-    ),
+  headers.extend([
     (cicada_client::API_HOST_HEADER, host),
     (cicada_client::API_TIMESTAMP_HEADER, timestamp.to_string()),
     (cicada_client::API_NONCE_HEADER, nonce),
     (cicada_client::API_SIGNATURE_HEADER, signature),
-  ]
+  ]);
+  headers
 }
 
 /// How a test request presents itself.
@@ -89,6 +153,12 @@ struct Signed<'a> {
   /// The timestamp signed (and sent), `now` by default.
   timestamp: Option<i64>,
   ip: Option<IpAddr>,
+  /// Signed with both keys, as Cicada's clients sign (the default),
+  /// or with the Ed25519 key alone.
+  hybrid: bool,
+  /// Signed with the ML-DSA-65 key of this private key in place of
+  /// the key's own.
+  post_quantum_of: Option<&'a str>,
 }
 
 impl<'a> Signed<'a> {
@@ -98,6 +168,16 @@ impl<'a> Signed<'a> {
       api_type: Some("User"),
       timestamp: None,
       ip: None,
+      hybrid: true,
+      post_quantum_of: None,
+    }
+  }
+
+  /// With the Ed25519 key alone.
+  fn ed25519(self) -> Self {
+    Signed {
+      hybrid: false,
+      ..self
     }
   }
 }
@@ -109,8 +189,7 @@ fn signed_request(
   body: &[u8],
 ) -> axum::http::Request<Body> {
   let timestamp = signed.timestamp.unwrap_or_else(now_ms);
-  let headers =
-    sign(signed.private_key, &method, path, timestamp, body);
+  let headers = sign(signed, &method, path, timestamp, body);
   let mut request = axum::http::Request::builder()
     .method(method)
     .uri(path)
@@ -424,6 +503,7 @@ pub(super) async fn signing_keys_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("sigkey-onboarding"),
       public_key: Some(generated_public.clone()),
+      post_quantum: None,
       enabled: true,
       groups: None,
       expires_at: None,
@@ -1184,6 +1264,7 @@ pub(super) async fn signing_keys_suite() {
           .public
           .as_str()
           .to_string(),
+        None,
       )
       .await
       .unwrap_err();

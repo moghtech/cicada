@@ -49,6 +49,7 @@ async fn onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from(name),
       public_key: Some(test_public_key(name)),
+      post_quantum: None,
       issuer_id: None,
       rule_id: None,
       enabled,

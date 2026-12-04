@@ -528,6 +528,7 @@ pub(super) async fn resolver_guards_suite() {
         user: owner.id.clone(),
         name: String::from("guard-raced-signing-key"),
         public_key: test_public_key("guard-raced-signing-key"),
+        post_quantum: None,
         enabled: true,
         expires_at: None,
         cidr_whitelist: Vec::new(),
@@ -1217,6 +1218,7 @@ pub(super) async fn resolver_guards_suite() {
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from("guard-onboarding-key"),
         public_key: Some(String::from("guard-onboarding-key-pk")),
+        post_quantum: None,
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("guard-group")]),

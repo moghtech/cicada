@@ -1517,6 +1517,7 @@ async fn credential_registry_checks() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("registry-onboarding"),
       public_key: Some(String::from("registry-onboarding-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       groups: None,

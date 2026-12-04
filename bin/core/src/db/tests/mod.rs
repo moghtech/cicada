@@ -920,6 +920,9 @@ async fn full_db_suite(pool: PgPool) {
   // After the workload identity suite (whose prune takes every
   // workload user without a rule, the one here included).
   suite!(suites, signing_keys_suite());
+  // Every credential which signs requests, with both keys. Serves
+  // this Core on a loopback port for the device runtime.
+  suite!(suites, post_quantum_suite());
   suite!(suites, workload_sync_audit_suite());
   // Last: they leave more admins behind. The remainder
   // suite needs an instance holding no other app secret, which the

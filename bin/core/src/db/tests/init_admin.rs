@@ -300,12 +300,15 @@ pub(super) async fn init_admin_suite() {
   assert_eq!(stored.id.0, key.id.0);
   // The key authenticates as the admin would with it: usable
   // (enabled, unexpired) and owned by the init admin.
-  let verified = crate::auth::signing_key::find_verify_signing_key(
-    pair.public.as_str(),
-  )
-  .await
-  .unwrap();
+  let (verified, _) =
+    crate::auth::signing_key::find_verify_signing_key(
+      &mogh_auth_server::SignedBy::ed25519(pair.public.as_str()),
+    )
+    .await
+    .unwrap();
   assert_eq!(verified.user, created.user.id);
+  // Given without its fingerprint: not enrolled yet.
+  assert_eq!(key.post_quantum, None);
   let recorded = rows(
     LogTargetKind::SigningKey,
     crate::db::sql::id_uuid(&key.id).unwrap(),

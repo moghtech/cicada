@@ -3069,6 +3069,7 @@ pub(super) async fn batch_answer_order_suite() {
         query::onboarding_key::CreateOnboardingKeyQuery {
           name: String::from(name),
           public_key: Some(format!("{name}-pk")),
+          post_quantum: None,
           enabled: true,
           expires_at: None,
           groups: None,
@@ -3204,6 +3205,7 @@ pub(super) async fn batch_answer_order_suite() {
           user: admin_id.clone(),
           name: format!("bao-signing-key-{name}"),
           public_key: test_public_key(&format!("bao-signing-{name}")),
+          post_quantum: None,
           enabled: true,
           expires_at: None,
           cidr_whitelist: Vec::new(),

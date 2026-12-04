@@ -322,22 +322,30 @@ fn verify(
   if header(cicada_client::API_HOST_HEADER)? != state.host {
     return None;
   }
-  let message = cicada_client::SignedRequest {
-    host: &state.host,
-    method: method.as_str(),
-    path_and_query: path,
-    timestamp,
-    nonce: header(cicada_client::API_NONCE_HEADER)?,
-    body,
-  }
-  .message();
-  mogh_pki::signature::verify(&signer, message.as_bytes(), signature)
-    .ok()?;
+  let nonce = header(cicada_client::API_NONCE_HEADER)?;
+  // Both signatures, when the request is signed with both keys (as
+  // Cicada's clients sign), as Core verifies them.
+  mogh_auth_client::signature::verify_request_signature(
+    &cicada_client::SignedRequest {
+      host: &state.host,
+      method: method.as_str(),
+      path_and_query: path,
+      timestamp,
+      nonce,
+      body,
+    },
+    signer.as_str(),
+    header(cicada_client::API_PQ_PUBLIC_KEY_HEADER),
+    signature,
+  )
+  .ok()?;
+  // A replay as Core tells one: the key, timestamp and nonce, which
+  // a hybrid signature made anew keeps.
   state
     .signatures
     .lock()
     .unwrap()
-    .insert(signature.to_string())
+    .insert(format!("{}\n{timestamp}\n{nonce}", signer.as_str()))
     .then(|| signer.into_inner())
 }
 

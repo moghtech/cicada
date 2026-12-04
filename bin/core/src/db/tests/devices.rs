@@ -719,7 +719,9 @@ pub(super) async fn device_keys_suite() {
   headers.insert("x-api-type", HeaderValue::from_static("Device"));
   let resolve = |public_key: &str| {
     get_client_from_auth(
-      RequestAuthentication::PublicKey(String::from(public_key)),
+      RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519(String::from(public_key)),
+      ),
       TEST_IP,
       true,
       &headers,
@@ -772,6 +774,7 @@ pub(super) async fn device_keys_suite() {
     token: None,
     device_key: Some(DeviceSession {
       public_key: String::from(signed_with),
+      post_quantum: None,
     }),
     authenticated_at: None,
   };
@@ -845,6 +848,7 @@ pub(super) async fn device_keys_suite() {
     token: None,
     device_key: Some(DeviceSession {
       public_key: String::from(signed_with),
+      post_quantum: None,
     }),
     found_node: Default::default(),
   };

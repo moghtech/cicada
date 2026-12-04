@@ -1584,6 +1584,7 @@ pub(super) async fn recent_login_suite() {
       user: caller_id.clone(),
       name: String::from("rl-signing-key"),
       public_key: test_public_key("rl-signing-key"),
+      post_quantum: None,
       enabled: false,
       expires_at: None,
       cidr_whitelist: Vec::new(),

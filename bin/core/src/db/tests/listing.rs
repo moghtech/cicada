@@ -488,6 +488,7 @@ pub(super) async fn search_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("srch-admin-onboarding"),
       public_key: Some(String::from("srch-admin-onboarding-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       groups: None,
@@ -807,6 +808,7 @@ pub(super) async fn sorting_suite() {
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from(name),
         public_key: Some(format!("{name}-pk")),
+        post_quantum: None,
         enabled: true,
         expires_at: None,
         groups: None,
@@ -1830,6 +1832,7 @@ pub(super) async fn group_filters_suite() {
         query::onboarding_key::CreateOnboardingKeyQuery {
           name: String::from(name),
           public_key: Some(test_public_key(name)),
+          post_quantum: None,
           issuer_id: None,
           rule_id: None,
           enabled: true,

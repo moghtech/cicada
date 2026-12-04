@@ -294,7 +294,9 @@ pub(super) async fn cidr_whitelist_suite() {
   let resolve_device = |ip| {
     get_client_from_auth(
       RequestAuthentication::PublicKey(
-        device.public_keys[0].public_key.clone(),
+        mogh_auth_server::SignedBy::ed25519(
+          device.public_keys[0].public_key.clone(),
+        ),
       ),
       ip,
       true,
@@ -327,6 +329,7 @@ pub(super) async fn cidr_whitelist_suite() {
     query::recovery_key::CreateRecoveryKeyQuery {
       device_id: crate::db::sql::id_uuid(&device.id).unwrap(),
       public_key: test_public_key("cidr-device-recovery-pk"),
+      post_quantum: None,
       expires_at: None,
     },
   )
@@ -337,7 +340,11 @@ pub(super) async fn cidr_whitelist_suite() {
     .insert("x-api-type", HeaderValue::from_static("RecoveryKey"));
   let resolve_recovery = |ip| {
     get_client_from_auth(
-      RequestAuthentication::PublicKey(recovery.public_key.clone()),
+      RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519(
+          recovery.public_key.clone(),
+        ),
+      ),
       ip,
       true,
       &recovery_headers,
@@ -381,6 +388,7 @@ pub(super) async fn cidr_whitelist_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("cidr-onboarding-key"),
       public_key: Some(String::from("cidr-onboarding-key-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       groups: None,
@@ -400,7 +408,9 @@ pub(super) async fn cidr_whitelist_suite() {
   let resolve_onboarding = |ip| {
     get_client_from_auth(
       RequestAuthentication::PublicKey(
-        onboarding_key.public_key.clone(),
+        mogh_auth_server::SignedBy::ed25519(
+          onboarding_key.public_key.clone(),
+        ),
       ),
       ip,
       true,
@@ -761,7 +771,9 @@ pub(super) async fn cidr_whitelist_suite() {
   assert!(
     get_client_from_auth(
       RequestAuthentication::PublicKey(
-        elsewhere.public_keys[0].public_key.clone()
+        mogh_auth_server::SignedBy::ed25519(
+          elsewhere.public_keys[0].public_key.clone()
+        )
       ),
       IpAddr::V4(Ipv4Addr::new(192, 168, 5, 5)),
       true,
@@ -773,7 +785,9 @@ pub(super) async fn cidr_whitelist_suite() {
   forbidden(
     get_client_from_auth(
       RequestAuthentication::PublicKey(
-        elsewhere.public_keys[0].public_key.clone(),
+        mogh_auth_server::SignedBy::ed25519(
+          elsewhere.public_keys[0].public_key.clone(),
+        ),
       ),
       TEST_IP,
       true,

@@ -149,7 +149,9 @@ pub(super) async fn auth_client_suite() {
     let mut headers = HeaderMap::new();
     headers.insert("x-api-type", HeaderValue::from_static(kind));
     get_client_from_auth(
-      RequestAuthentication::PublicKey(public_key),
+      RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519(public_key),
+      ),
       TEST_IP,
       true,
       &headers,
@@ -218,6 +220,7 @@ pub(super) async fn auth_client_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-live-key"),
       public_key: Some(String::from("auth-suite-live-key-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       groups: None,
@@ -241,6 +244,7 @@ pub(super) async fn auth_client_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-future-key"),
       public_key: Some(String::from("auth-suite-future-key-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: Some(
         chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -264,6 +268,7 @@ pub(super) async fn auth_client_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-expired-key"),
       public_key: Some(String::from("auth-suite-expired-key-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: Some(
         chrono::Utc::now() - chrono::TimeDelta::hours(1),
@@ -292,6 +297,7 @@ pub(super) async fn auth_client_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-disabled-key"),
       public_key: Some(String::from("auth-suite-disabled-key-pk")),
+      post_quantum: None,
       enabled: false,
       expires_at: None,
       groups: None,
@@ -813,6 +819,7 @@ pub(super) async fn metadata_read_suite() {
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from("meta-onboarding-key"),
         public_key: Some(String::from("meta-onboarding-key-pk")),
+        post_quantum: None,
         enabled: true,
         expires_at: None,
         groups: None,
@@ -2045,7 +2052,9 @@ pub(super) async fn api_key_auth_suite() {
     .await
     .unwrap();
     let err = manage(RequestAuthentication::PublicKey(
-      test_public_key("api-key-auth-device-pk"),
+      mogh_auth_server::SignedBy::ed25519(test_public_key(
+        "api-key-auth-device-pk",
+      )),
     ))
     .await
     .err()
@@ -2055,7 +2064,9 @@ pub(super) async fn api_key_auth_suite() {
       .await
       .unwrap();
     let err = manage(RequestAuthentication::PublicKey(
-      test_public_key("api-key-auth-device-pk"),
+      mogh_auth_server::SignedBy::ed25519(test_public_key(
+        "api-key-auth-device-pk",
+      )),
     ))
     .await
     .err()

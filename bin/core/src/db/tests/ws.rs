@@ -20,6 +20,7 @@ fn ws_session_stands() {
   fn key(public_key: &str) -> DevicePublicKey {
     DevicePublicKey {
       public_key: String::from(public_key),
+      post_quantum: None,
       created_at: chrono::Utc::now(),
       expires_at: None,
     }
@@ -50,7 +51,7 @@ fn ws_session_stands() {
   // in either spelling (the empty whitelist allows every ip).
   for ip in [TEST_IP, mapped] {
     assert_eq!(
-      session_still_valid(&session, &session, session_key, ip),
+      session_still_valid(&session, &session, session_key, None, ip),
       Ok(())
     );
   }
@@ -93,7 +94,13 @@ fn ws_session_stands() {
     ),
   ] {
     assert_eq!(
-      session_still_valid(&fresh, &session, session_key, TEST_IP),
+      session_still_valid(
+        &fresh,
+        &session,
+        session_key,
+        None,
+        TEST_IP
+      ),
       Err(reason)
     );
   }
@@ -104,7 +111,13 @@ fn ws_session_stands() {
       Some(chrono::Utc::now() + chrono::TimeDelta::hours(1))
   });
   assert_eq!(
-    session_still_valid(&expiring, &session, session_key, TEST_IP),
+    session_still_valid(
+      &expiring,
+      &session,
+      session_key,
+      None,
+      TEST_IP
+    ),
     Ok(())
   );
 
@@ -113,7 +126,7 @@ fn ws_session_stands() {
   let added =
     changed(|d| d.public_keys.push(key("ws-session-new-pk")));
   assert_eq!(
-    session_still_valid(&added, &session, session_key, TEST_IP),
+    session_still_valid(&added, &session, session_key, None, TEST_IP),
     Ok(())
   );
 
@@ -123,8 +136,82 @@ fn ws_session_stands() {
     changed(|d| d.cidr_whitelist = vec![String::from("10.1.2.0/24")]);
   for ip in [TEST_IP, mapped] {
     assert_eq!(
-      session_still_valid(&narrowed, &session, session_key, ip),
+      session_still_valid(&narrowed, &session, session_key, None, ip),
       Ok(())
+    );
+  }
+
+  // The post-quantum key: the session stands while the key's own
+  // fingerprint (as it is now) takes what it was signed with.
+  use crate::auth::post_quantum::{
+    KICK_OTHER_POST_QUANTUM_KEY, KICK_POST_QUANTUM_REQUIRED,
+    TEST_POLICY,
+  };
+  use mogh_auth_client::config::PostQuantumSignatures::{
+    Enrolled, Optional, Required,
+  };
+  let enrolled = |fingerprint: &str| {
+    let mut fresh = session.clone();
+    fresh.public_keys[0].post_quantum = Some(fingerprint.to_string());
+    fresh
+  };
+  for (policy, fresh, proved, expected) in [
+    // Enrolled with the key the session was signed with.
+    (Enrolled, enrolled("FP"), Some("FP"), Ok(())),
+    (Required, enrolled("FP"), Some("FP"), Ok(())),
+    // A session signed with both keys before the key was enrolled
+    // (the enrollment lands after the admission).
+    (Enrolled, session.clone(), Some("FP"), Ok(())),
+    (Optional, session.clone(), None, Ok(())),
+    (Enrolled, session.clone(), None, Ok(())),
+    // Enrolled since by a request signed with another post-quantum
+    // key: whichever holds the key, the session ends.
+    (
+      Enrolled,
+      enrolled("OTHER"),
+      Some("FP"),
+      Err(KICK_OTHER_POST_QUANTUM_KEY),
+    ),
+    (
+      Optional,
+      enrolled("OTHER"),
+      Some("FP"),
+      Err(KICK_OTHER_POST_QUANTUM_KEY),
+    ),
+    // An Ed25519 session of a key enrolled since: no longer taken,
+    // unless Core takes the Ed25519 signature alone.
+    (
+      Enrolled,
+      enrolled("FP"),
+      None,
+      Err(KICK_POST_QUANTUM_REQUIRED),
+    ),
+    (Optional, enrolled("FP"), None, Ok(())),
+    // Only enrolled keys taken.
+    (
+      Required,
+      session.clone(),
+      Some("FP"),
+      Err(KICK_POST_QUANTUM_REQUIRED),
+    ),
+    (
+      Required,
+      session.clone(),
+      None,
+      Err(KICK_POST_QUANTUM_REQUIRED),
+    ),
+  ] {
+    assert_eq!(
+      TEST_POLICY.sync_scope(policy, || session_still_valid(
+        &fresh,
+        &session,
+        session_key,
+        proved,
+        TEST_IP
+      )),
+      expected,
+      "{policy:?} {proved:?} {:?}",
+      fresh.public_keys[0].post_quantum
     );
   }
 }
@@ -393,6 +480,7 @@ pub(super) async fn ws_interest_suite() {
         public_key: Some(String::from(
           "ws-interest-onboarding-key-pk",
         )),
+        post_quantum: None,
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("ws-interest-group")]),

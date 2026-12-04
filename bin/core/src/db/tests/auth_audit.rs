@@ -539,7 +539,9 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(
     CicadaAuthImpl
       .get_user_id_from_request_authentication(
-        RequestAuthentication::PublicKey(String::from("device")),
+        RequestAuthentication::PublicKey(
+          mogh_auth_server::SignedBy::ed25519(String::from("device"))
+        ),
         TEST_IP
       )
       .await

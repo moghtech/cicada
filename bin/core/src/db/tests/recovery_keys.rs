@@ -96,7 +96,9 @@ pub(super) async fn device_key_expiry_suite() {
   headers.insert("x-api-type", HeaderValue::from_static("Device"));
   let resolve = |public_key: &str| {
     get_client_from_auth(
-      RequestAuthentication::PublicKey(String::from(public_key)),
+      RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519(String::from(public_key)),
+      ),
       TEST_IP,
       true,
       &headers,
@@ -111,6 +113,7 @@ pub(super) async fn device_key_expiry_suite() {
       token: None,
       device_key: Some(DeviceSession {
         public_key: expiry_key.clone(),
+        post_quantum: None,
       }),
       found_node: Default::default(),
     })
@@ -366,20 +369,31 @@ pub(super) async fn recovery_keys_suite() {
   let mut headers = HeaderMap::new();
   headers
     .insert("x-api-type", HeaderValue::from_static("RecoveryKey"));
-  let resolve_recovery = |public_key: &str| {
-    get_client_from_auth(
-      RequestAuthentication::PublicKey(String::from(public_key)),
-      TEST_IP,
-      true,
-      &headers,
-    )
-  };
+  // Signed as its holder signs: with the post-quantum key Core
+  // generated with it too, whose fingerprint it is stored with.
+  let resolve_recovery =
+    |key: &cicada_client::entities::recovery_key::RecoveryKeyRecord| {
+      assert!(key.post_quantum.is_some());
+      get_client_from_auth(
+        RequestAuthentication::PublicKey(
+          mogh_auth_server::SignedBy::new(
+            key.public_key.clone(),
+            key.post_quantum.clone(),
+          ),
+        ),
+        TEST_IP,
+        true,
+        &headers,
+      )
+    };
   let mut device_headers = HeaderMap::new();
   device_headers
     .insert("x-api-type", HeaderValue::from_static("Device"));
   let resolve_device = |public_key: &str| {
     get_client_from_auth(
-      RequestAuthentication::PublicKey(String::from(public_key)),
+      RequestAuthentication::PublicKey(
+        mogh_auth_server::SignedBy::ed25519(String::from(public_key)),
+      ),
       TEST_IP,
       true,
       &device_headers,
@@ -468,7 +482,7 @@ pub(super) async fn recovery_keys_suite() {
   .unwrap();
   assert_eq!(listed.len(), 1);
   let recovery_client =
-    resolve_recovery(&recovery.public_key).await.unwrap().client;
+    resolve_recovery(&recovery).await.unwrap().client;
   assert!(matches!(
     &recovery_client,
     Client::RecoveryKey(key, d)
@@ -529,8 +543,7 @@ pub(super) async fn recovery_keys_suite() {
   // A disabled device: refused at authentication, and by the
   // transaction for a client admitted before the disable.
   set_enabled(&device, false).await.unwrap();
-  let err =
-    resolve_recovery(&recovery.public_key).await.err().unwrap();
+  let err = resolve_recovery(&recovery).await.err().unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   // In the device's own text, which its client tells it by.
   assert!(
@@ -587,7 +600,7 @@ pub(super) async fn recovery_keys_suite() {
   // Each left the recovery key unused (it authenticates, and
   // recovers below) and the keys where they were.
   assert!(list(&device).await.unwrap()[0].consumed_at.is_none());
-  resolve_recovery(&recovery.public_key).await.unwrap();
+  resolve_recovery(&recovery).await.unwrap();
   assert_eq!(
     key_list(&query::device::get_device(&device.id.0).await.unwrap()),
     old_keys
@@ -633,11 +646,7 @@ pub(super) async fn recovery_keys_suite() {
   // ==== once ====
 
   assert_eq!(
-    resolve_recovery(&recovery.public_key)
-      .await
-      .err()
-      .unwrap()
-      .status,
+    resolve_recovery(&recovery).await.err().unwrap().status,
     StatusCode::UNAUTHORIZED
   );
   // Even for a client admitted before the first use (a race).
@@ -678,6 +687,7 @@ pub(super) async fn recovery_keys_suite() {
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("recovery-onboarding-key"),
       public_key: Some(String::from("recovery-onboarding-key-pk")),
+      post_quantum: None,
       enabled: true,
       expires_at: None,
       groups: None,
@@ -727,8 +737,7 @@ pub(super) async fn recovery_keys_suite() {
   .unwrap()
   .created;
   let first_key = test_public_key("recovery-first");
-  let first_client =
-    resolve_recovery(&first.public_key).await.unwrap().client;
+  let first_client = resolve_recovery(&first).await.unwrap().client;
   let enrolled = RecoverDevice {
     public_key: first_key.clone(),
   }
@@ -762,11 +771,7 @@ pub(super) async fn recovery_keys_suite() {
   .unwrap()
   .created;
   assert_eq!(
-    resolve_recovery(&expired.public_key)
-      .await
-      .err()
-      .unwrap()
-      .status,
+    resolve_recovery(&expired).await.err().unwrap().status,
     StatusCode::UNAUTHORIZED
   );
 
