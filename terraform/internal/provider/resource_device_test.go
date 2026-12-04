@@ -112,8 +112,7 @@ func (c *deviceCore) written() map[string]any {
 // rotate stands for the device's Periphery rotating its key pair: the
 // stored keys change with no request from the provider. A key given
 // as its registration string (`<public key>.<fingerprint>`, as a
-// Periphery with post-quantum signatures registers its new key) is
-// enrolled.
+// Periphery registers its new key) is enrolled.
 func (c *deviceCore) rotate(keys ...string) {
 	c.device.PublicKeys = c.device.PublicKeys[:0]
 	for _, key := range keys {
@@ -222,8 +221,7 @@ func (c *deviceCore) handlers() map[string]fakeHandler {
 // enrolled with that fingerprint (`current_post_quantum`), and a key
 // configured without one matches whether it is enrolled or not, so
 // neither form plans a change when Core answers the key alone. A held
-// key the configuration enrolls is set (the plan warns: a Periphery
-// signing with the Ed25519 key alone is locked out), and so is one
+// key the configuration enrolls is set (the plan warns), and so is one
 // configured with another fingerprint than its own, which Core refuses
 // (the plan warns too).
 func TestDeviceKeysPlan(t *testing.T) {
@@ -737,8 +735,9 @@ func TestDeviceRegistrationStrings(t *testing.T) {
 	applied = applyThroughServer(t, "cicada_device", r, &applied, config, handlers)
 	check("caught up", applied, false, nil, mustSet(t, hybridB), []string{keyB}, map[string]string{keyB: fpB})
 
-	// A Periphery from before rotates to a key it registers alone,
-	// which its first request signed with both keys enrolls later.
+	// The device's key is replaced by one registered alone, without
+	// its fingerprint, which its first request signed with both keys
+	// enrolls later.
 	core.rotate(keyC)
 	applied = refresh("rotated without a fingerprint", applied, config)
 	check("rotated without a fingerprint", applied, false, nil, mustSet(t, hybridB), []string{keyC}, map[string]string{})

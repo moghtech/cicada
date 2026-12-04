@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -43,8 +42,6 @@ type providerModel struct {
 	Jwt       types.String `tfsdk:"jwt"`
 	// A signing key's private key.
 	SigningKey types.String `tfsdk:"signing_key"`
-	// How requests are signed with it: hybrid (default) or ed25519.
-	SignatureScheme types.String `tfsdk:"signature_scheme"`
 	// How long a request may take, in seconds.
 	RequestTimeoutSecs types.Int64 `tfsdk:"request_timeout_secs"`
 }
@@ -61,7 +58,7 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
 			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
-			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, `CICADA_SIGNATURE_SCHEME`, " +
+			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, " +
 			"`CICADA_REQUEST_TIMEOUT_SECS` " +
 			"(an empty value in the provider block counts as unset). The kind of " +
 			"credential set in the provider block wins over the environment's other kinds (a `CICADA_JWT` in " +
@@ -105,25 +102,11 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 					"key itself is never sent) for the host of `address`, which has to be one Core is configured " +
 					"with (its `host`, or one of its `extra_hosts`), and the clock of the machine running Terraform " +
 					"must be within Core's tolerance (a second by default, `signed_request_timestamp_tolerance_ms`) " +
-					"of Core's. By default each request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
-					"(whose key is derived from the private key): see `signature_scheme`. Not together with an API " +
+					"of Core's. Each request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
+					"(whose key is derived from the private key). Not together with an API " +
 					"key pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
 				Optional:  true,
 				Sensitive: true,
-			},
-			"signature_scheme": schema.StringAttribute{
-				MarkdownDescription: "How requests are signed with `signing_key`: `hybrid` (the default) signs each " +
-					"with both the Ed25519 key and the post-quantum ML-DSA-65 key derived from it, `ed25519` with the " +
-					"Ed25519 key alone, for a Cicada Core from before post-quantum signatures (which refuses a hybrid " +
-					"signature with `401 X-API-SIGNATURE is not a signature (64 bytes, base64)`). There is no " +
-					"automatic fallback. Core enrolls a signing key on its first request signed with both keys " +
-					"(or when it is registered with its fingerprint), and from then on refuses its requests signed " +
-					"with the Ed25519 key alone: drop `ed25519` once Core is upgraded, and do not go back. Ignored " +
-					"without `signing_key`. Env: `CICADA_SIGNATURE_SCHEME`.",
-				Optional: true,
-				Validators: []validator.String{
-					stringvalidator.OneOf(string(client.SignatureHybrid), string(client.SignatureEd25519)),
-				},
 			},
 			"request_timeout_secs": schema.Int64Attribute{
 				MarkdownDescription: "How long a request to Core may take, its response included, in seconds " +
@@ -252,31 +235,6 @@ func resolveRequestTimeout(v types.Int64, getenv func(string) string, diags *dia
 	return time.Duration(secs) * time.Second
 }
 
-// resolveSignatureScheme resolves `signature_scheme` like the other
-// settings: the provider block, else CICADA_SIGNATURE_SCHEME, else
-// hybrid (an empty value counts as unset). The attribute's validator
-// has checked a configured value; the environment's is checked here.
-func resolveSignatureScheme(v types.String, getenv func(string) string, diags *diag.Diagnostics) client.SignatureScheme {
-	if v.IsUnknown() {
-		diags.AddAttributeError(path.Root("signature_scheme"), "Unknown provider configuration",
-			"The provider cannot be configured with an unknown value for signature_scheme. Set it "+
-				"statically or through the CICADA_SIGNATURE_SCHEME environment variable.")
-		return ""
-	}
-	if s := v.ValueString(); s != "" {
-		return client.SignatureScheme(s)
-	}
-	switch env := client.SignatureScheme(strings.TrimSpace(getenv("CICADA_SIGNATURE_SCHEME"))); env {
-	case "":
-		return client.SignatureHybrid
-	case client.SignatureHybrid, client.SignatureEd25519:
-		return env
-	}
-	diags.AddError("Invalid CICADA_SIGNATURE_SCHEME",
-		"CICADA_SIGNATURE_SCHEME must be `hybrid` (the default) or `ed25519`.")
-	return ""
-}
-
 func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRequest, res *provider.ConfigureResponse) {
 	var cfg providerModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -286,7 +244,6 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	creds := resolveCredentials(cfg, os.Getenv, &res.Diagnostics)
 	timeout := resolveRequestTimeout(cfg.RequestTimeoutSecs, os.Getenv, &res.Diagnostics)
-	scheme := resolveSignatureScheme(cfg.SignatureScheme, os.Getenv, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -305,13 +262,12 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	c, err := client.New(client.Config{
-		Address:         creds.address,
-		ApiKey:          creds.apiKey,
-		ApiSecret:       creds.apiSecret,
-		Jwt:             creds.jwt,
-		SigningKey:      creds.signingKey,
-		SignatureScheme: scheme,
-		Timeout:         timeout,
+		Address:    creds.address,
+		ApiKey:     creds.apiKey,
+		ApiSecret:  creds.apiSecret,
+		Jwt:        creds.jwt,
+		SigningKey: creds.signingKey,
+		Timeout:    timeout,
 	})
 	if err != nil {
 		res.Diagnostics.AddError("Invalid provider configuration", err.Error())
@@ -334,8 +290,8 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 // request is signed for is none of its own (its hosts have to change,
 // or the address), or the time it was signed at is too far from its
 // clock (the client has sent it twice by then, and says it is the
-// clocks). The client's error already says what to change when Core
-// refuses the way the request is signed (signature_scheme). A key
+// clocks). The client's error already says what to change when the
+// X-Api-Pq-Public-Key header of the request did not reach Core. A key
 // registered without its post-quantum key where Core takes only keys
 // which are, or with another one, is registered again: the detail gives
 // the registration string (public, not secret). Any other 401 is about
@@ -354,8 +310,7 @@ func signedRequestHint(c *client.Client, err error) string {
 	case client.IsSignedAtAnotherTime(err):
 		return "\n\nSynchronize the clock of the machine running Terraform with Core's (NTP), or raise " +
 			"`signed_request_timestamp_tolerance_ms` on Core. No other signing key would get through."
-	case client.IsHybridSignatureRefused(err), client.IsPostQuantumHeaderLost(err),
-		client.IsPostQuantumSignatureRequired(err):
+	case client.IsPostQuantumHeaderLost(err):
 		return ""
 	case client.IsPostQuantumKeyNotRegistered(err):
 		return "\n\nCore takes only signing keys registered with the fingerprint of their post-quantum key " +

@@ -33,9 +33,6 @@ type Client struct {
 	// signer is the signing key, with its ML-DSA-65 key and both
 	// public keys, derived once; set when requests are signed.
 	signer *signer
-	// scheme is how requests are signed: SignatureHybrid or
-	// SignatureEd25519.
-	scheme SignatureScheme
 	// signingHost is the host of the address, which every request is
 	// signed for (signingHost).
 	signingHost string
@@ -53,13 +50,10 @@ type Config struct {
 	// Alternatively, a JWT (Authorization header).
 	Jwt string
 	// Or the private key of a signing key (Ed25519 pkcs8, PEM or base64
-	// der): every request is signed with it for the host of Address,
-	// the key itself is never sent.
+	// der): every request is signed with it and with the ML-DSA-65 key
+	// derived from it, for the host of Address. The key itself is never
+	// sent.
 	SigningKey string
-	// How requests are signed with SigningKey: SignatureHybrid (also
-	// for "", the default) or SignatureEd25519, for a Core from before
-	// post-quantum signatures.
-	SignatureScheme SignatureScheme
 	// Optional http client override.
 	HttpClient *http.Client
 	// How long a request may take, its response included:
@@ -153,22 +147,13 @@ func New(cfg Config) (*Client, error) {
 		apiSecret: cfg.ApiSecret,
 		jwt:       cfg.Jwt,
 	}
-	switch cfg.SignatureScheme {
-	case "", SignatureHybrid:
-		c.scheme = SignatureHybrid
-	case SignatureEd25519:
-		c.scheme = SignatureEd25519
-	default:
-		return nil, fmt.Errorf("signature_scheme must be %q (the default) or %q", SignatureHybrid, SignatureEd25519)
-	}
 	if hasSigning {
 		key, err := parsePrivateKey(cfg.SigningKey)
 		if err != nil {
 			return nil, fmt.Errorf("signing_key is not an Ed25519 private key: %w", err)
 		}
-		// Both keys and their public keys are derived once, whichever
-		// scheme signs: the registration string of the key is named
-		// in errors.
+		// Both keys and their public keys are derived once: every
+		// request is signed with both.
 		s, err := newSigner(key)
 		if err != nil {
 			return nil, fmt.Errorf("signing_key: %w", err)
@@ -226,12 +211,6 @@ func parseAddress(address string) (*url.URL, error) {
 // Signs reports whether requests are signed with a signing key.
 func (c *Client) Signs() bool {
 	return c.signer != nil
-}
-
-// SignatureScheme is how requests are signed with the signing key:
-// SignatureHybrid (the default) or SignatureEd25519.
-func (c *Client) SignatureScheme() SignatureScheme {
-	return c.scheme
 }
 
 // SigningHost is the host signed requests are made for: the lowercase
@@ -330,20 +309,14 @@ const (
 	signedAtAnotherTime = "Signed at a time too far from the clock of this server"
 )
 
-// How Core's 401 starts when it refuses a signed request for the way it
-// is signed, which the signature scheme has to change for.
+// What Core's 401 says when a request signed with both keys arrives
+// without its X-Api-Pq-Public-Key header: without the header Core reads
+// the signature as an Ed25519 one, which it is too long for
+// (notAnEd25519Signature), and says which header a signature of that
+// length comes with (postQuantumHeaderLost).
 const (
-	// A Core from before post-quantum signatures, which takes the
-	// Ed25519 signature alone and reads a hybrid one as malformed. A
-	// Core which does take them says so too, for a hybrid signature
-	// which arrived without its X-Api-Pq-Public-Key, and then goes on
-	// to say that (postQuantumHeaderLost).
 	notAnEd25519Signature = "X-API-SIGNATURE is not a signature (64 bytes, base64)"
 	postQuantumHeaderLost = "which comes with X-API-PQ-PUBLIC-KEY"
-	// The key is enrolled for post-quantum signatures, or Core takes no
-	// other (mogh_auth_client::signature::POST_QUANTUM_SIGNATURE_REQUIRED):
-	// a request signed with the Ed25519 key alone is refused.
-	postQuantumSignatureRequired = "A post-quantum signature is required"
 )
 
 // How Core's 401 starts when it refuses a request signed with both
@@ -376,25 +349,11 @@ func IsSignedWithAnotherPostQuantumKey(err error) bool {
 }
 
 // IsPostQuantumHeaderLost reports whether err is Core's 401 for a
-// hybrid signature which arrived without its X-Api-Pq-Public-Key
-// header: something between the client and Core drops it.
+// request signed with both keys which arrived without its
+// X-Api-Pq-Public-Key header: something between the client and Core
+// drops it.
 func IsPostQuantumHeaderLost(err error) bool {
 	return isRefusal(err, notAnEd25519Signature) && isRefusal(err, postQuantumHeaderLost)
-}
-
-// IsPostQuantumSignatureRequired reports whether err is Core's 401 for a
-// request signed with the Ed25519 key alone, where Core takes the key's
-// requests only signed with both keys: the key is enrolled for
-// post-quantum signatures, or Core requires them of every key.
-func IsPostQuantumSignatureRequired(err error) bool {
-	return isRefusal(err, postQuantumSignatureRequired)
-}
-
-// IsHybridSignatureRefused reports whether err is the 401 a Core from
-// before post-quantum signatures answers a hybrid signature with: it
-// takes the Ed25519 signature alone.
-func IsHybridSignatureRefused(err error) bool {
-	return isRefusal(err, notAnEd25519Signature) && !isRefusal(err, postQuantumHeaderLost)
 }
 
 // IsSignedForAnotherHost reports whether err is Core's 401 for a
@@ -475,7 +434,7 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 		}
 	}
 	if err != nil {
-		return c.schemeRefusal(err)
+		return c.headerLost(err)
 	}
 	if out == nil {
 		return nil
@@ -619,24 +578,19 @@ func escapeControl(text string, keepLineBreaks bool) string {
 // signature, and what it was made with and for, each given once. The
 // host it is signed for is the address's (SigningHost), which Core
 // reads from X-Api-Host and never from where the request arrives.
-// A hybrid signature (the default) goes with the ML-DSA-65 public key
-// (X-Api-Pq-Public-Key), the Ed25519 signature alone without:
-// mogh_auth_client::signature::signed_request_headers_as.
+// The signature is made with both keys of the signing key, and goes
+// with the ML-DSA-65 public key (X-Api-Pq-Public-Key):
+// mogh_auth_client::signature::signed_request_headers.
 func (c *Client) sign(req *http.Request, path string, body []byte) error {
 	timestamp := time.Now().UnixMilli()
 	nonce := newNonce()
-	var signature string
-	if c.scheme == SignatureEd25519 {
-		signature = signRequest(c.signer.ed25519, c.signingHost, req.Method, path, timestamp, nonce, body)
-	} else {
-		var err error
-		if signature, err = signRequestHybrid(c.signer, c.signingHost, req.Method, path, timestamp, nonce, body); err != nil {
-			return err
-		}
-		req.Header.Set(apiPQPublicKeyHeader, c.signer.pqPublicKey)
+	signature, err := signRequestHybrid(c.signer, c.signingHost, req.Method, path, timestamp, nonce, body)
+	if err != nil {
+		return err
 	}
 	req.Header.Set(apiTypeHeader, "User")
 	req.Header.Set(apiPublicKeyHeader, c.signer.publicKey)
+	req.Header.Set(apiPQPublicKeyHeader, c.signer.pqPublicKey)
 	req.Header.Set(apiHostHeader, c.signingHost)
 	req.Header.Set(apiTimestampHeader, strconv.FormatInt(timestamp, 10))
 	req.Header.Set(apiNonceHeader, nonce)
@@ -644,31 +598,14 @@ func (c *Client) sign(req *http.Request, path string, body []byte) error {
 	return nil
 }
 
-// schemeRefusal is err, saying what to change when Core refused the
-// request for how it is signed: a hybrid signature, which a Core from
-// before post-quantum signatures can not read (or a proxy dropped the
-// header it comes with), or the Ed25519 signature alone, which Core
-// takes no more for the key. Any other error is passed on as it is.
-// The options named are the provider's.
-func (c *Client) schemeRefusal(err error) error {
-	switch {
-	case c.signer == nil:
+// headerLost is err, saying what to change when Core refused a signed
+// request because its X-Api-Pq-Public-Key header did not arrive
+// (IsPostQuantumHeaderLost). Any other error is passed on as it is.
+func (c *Client) headerLost(err error) error {
+	if c.signer == nil || !IsPostQuantumHeaderLost(err) {
 		return err
-	case c.scheme == SignatureHybrid && IsPostQuantumHeaderLost(err):
-		return fmt.Errorf("the request was signed with both keys of the signing key (post-quantum), and its "+
-			"X-Api-Pq-Public-Key header did not reach Cicada Core: something in between (a proxy) drops it. Let "+
-			"the header through: %w", err)
-	case c.scheme == SignatureHybrid && IsHybridSignatureRefused(err):
-		return fmt.Errorf("the request was signed with both keys of the signing key (post-quantum), which a "+
-			"Cicada Core from before post-quantum signatures does not take: it takes the Ed25519 signature alone. "+
-			"Upgrade Core, or until then set `signature_scheme = %q` in the provider block (or "+
-			"CICADA_SIGNATURE_SCHEME=%s): %w", SignatureEd25519, SignatureEd25519, err)
-	case c.scheme == SignatureEd25519 && IsPostQuantumSignatureRequired(err):
-		return fmt.Errorf("the request was signed with the Ed25519 key alone (`signature_scheme = %q`), and "+
-			"Cicada Core takes this signing key's requests only signed with both keys: the key is enrolled for "+
-			"post-quantum signatures (registered with its fingerprint, or it signed a request with both keys "+
-			"before), or Core requires them of every key. Remove `signature_scheme` from the provider block (and "+
-			"CICADA_SIGNATURE_SCHEME from the environment) so the provider signs with both: %w", SignatureEd25519, err)
 	}
-	return err
+	return fmt.Errorf("the request was signed with both keys of the signing key (post-quantum), and its "+
+		"X-Api-Pq-Public-Key header did not reach Cicada Core: something in between (a proxy) drops it. Let "+
+		"the header through: %w", err)
 }

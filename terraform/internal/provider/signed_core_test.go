@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -13,9 +14,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
@@ -36,10 +39,6 @@ type coreSignatures struct {
 	// policy is Core's `post_quantum_signatures`: optional, enrolled
 	// (the default, also for "") or required.
 	policy string
-	// old makes it a Core from before post-quantum signatures, which
-	// knows nothing of X-Api-Pq-Public-Key and takes the Ed25519
-	// signature alone.
-	old bool
 	// enrolled is the fingerprint kept for each enrolled public key.
 	enrolled map[string]string
 	seen     map[string]bool
@@ -64,12 +63,11 @@ func (s *coreSignatures) taken() (hybrid, classical int) {
 	return s.hybrid, s.classical
 }
 
-// set changes Core's policy, and whether it is from before
-// post-quantum signatures.
-func (s *coreSignatures) set(policy string, old bool) {
+// set changes Core's policy.
+func (s *coreSignatures) set(policy string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.policy, s.old = policy, old
+	s.policy = policy
 }
 
 // The refusals of mogh_auth_server's signature checks.
@@ -115,10 +113,10 @@ func (s *coreSignatures) verify(r *http.Request, body []byte, host string, known
 		return "X-API-PUBLIC-KEY is not an Ed25519 public key"
 	}
 	// The ML-DSA-65 key of a hybrid signature: with it, the request is
-	// signed with both keys. A Core from before knows nothing of it.
+	// signed with both keys.
 	var pq *mldsa.PublicKey
 	fingerprint := ""
-	if values, hybrid := r.Header["X-Api-Pq-Public-Key"]; hybrid && !s.old {
+	if values, hybrid := r.Header["X-Api-Pq-Public-Key"]; hybrid {
 		if len(values) != 1 {
 			return "X-API-PQ-PUBLIC-KEY is given more than once"
 		}
@@ -139,7 +137,7 @@ func (s *coreSignatures) verify(r *http.Request, body []byte, host string, known
 			"X-API-PQ-PUBLIC-KEY carries one"
 	case pq == nil && (err != nil || len(signature) != ed25519.SignatureSize):
 		hint := ""
-		if !s.old && err == nil && len(signature) == 3373 {
+		if err == nil && len(signature) == 3373 {
 			hint = ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
 		}
 		return "X-API-SIGNATURE is not a signature (64 bytes, base64)" + hint
@@ -197,6 +195,48 @@ func (s *coreSignatures) verify(r *http.Request, body []byte, host string, known
 // signing key the test Cores know.
 func isTestSigningKey(publicKey string) bool { return publicKey == testPublicKey }
 
+// sendEd25519Alone sends the provider's credentials check to the Core
+// at address signed with testSigningKey's Ed25519 key alone
+// (MOGH1-ED25519, without X-Api-Pq-Public-Key), and returns Core's
+// answer: the status and the body. The provider signs no request so:
+// Core takes one from a key which is not enrolled, and the tests check
+// with it what coreSignatures answers one.
+func sendEd25519Alone(t *testing.T, address string) string {
+	t.Helper()
+	der, err := base64.StdEncoding.DecodeString(testSigningKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path, body = "/read/GetVersion", "{}"
+	req, err := http.NewRequest(http.MethodPost, address+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	message := strings.Join([]string{"MOGH1-ED25519", req.URL.Host, http.MethodPost, path, timestamp,
+		hex.EncodeToString(nonce), fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}, "\n")
+	req.Header.Set("X-Api-Type", "User")
+	req.Header.Set("X-Api-Public-Key", testPublicKey)
+	req.Header.Set("X-Api-Host", req.URL.Host)
+	req.Header.Set("X-Api-Timestamp", timestamp)
+	req.Header.Set("X-Api-Nonce", hex.EncodeToString(nonce))
+	req.Header.Set("X-Api-Signature", base64.StdEncoding.EncodeToString(
+		ed25519.Sign(parsed.(ed25519.PrivateKey), []byte(message))))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	answer, _ := io.ReadAll(res.Body)
+	return fmt.Sprintf("%d %s", res.StatusCode, strings.TrimSpace(string(answer)))
+}
+
 // signedOnly serves next as Cicada Core serves its API: a request has
 // to be signed (coreSignatures) by testSigningKey for host, or it is
 // answered with Core's 401, which fails the test unless refusals are
@@ -233,8 +273,7 @@ func (s *signedOnly) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // newSignedServer serves next for the test's lifetime behind Core's
 // signature checks (signedOnly) and returns the server, its checks and
-// a client signing with testSigningKey for it, with both keys (the
-// provider's default).
+// a client signing with testSigningKey for it, with both keys.
 func newSignedServer(t *testing.T, next http.Handler) (*httptest.Server, *signedOnly, *client.Client) {
 	t.Helper()
 	guard := &signedOnly{t: t, sigs: &coreSignatures{}, next: next}
@@ -245,9 +284,6 @@ func newSignedServer(t *testing.T, next http.Handler) (*httptest.Server, *signed
 	c, err := client.New(client.Config{Address: srv.URL, SigningKey: testSigningKey})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if c.SignatureScheme() != client.SignatureHybrid {
-		t.Fatalf("the client signs with %q by default", c.SignatureScheme())
 	}
 	return srv, guard, c
 }

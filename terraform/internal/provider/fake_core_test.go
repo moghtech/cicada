@@ -42,8 +42,7 @@ type fakeHandler func(params map[string]any) (int, any)
 // its path and recorded in order. A request without a handler fails
 // the test. It serves behind Core's signature checks (signedOnly): the
 // client signs every request with testSigningKey, with both keys, as
-// the provider does by default, and each is verified as Core verifies
-// it.
+// the provider does, and each is verified as Core verifies it.
 type fakeCore struct {
 	t        *testing.T
 	mu       sync.Mutex

@@ -7,8 +7,7 @@ terraform {
 # Configured through CICADA_ADDRESS plus CICADA_SIGNING_KEY (a signing key's private key, an Ed25519 key:
 # requests are signed for the host of the address, which Core has to have as its `host` or in its `extra_hosts`),
 # or with CICADA_API_KEY / CICADA_API_SECRET. Each request is signed with the Ed25519 key and the post-quantum
-# (ML-DSA-65) key derived from it; for a Core from before post-quantum signatures, set
-# CICADA_SIGNATURE_SCHEME=ed25519 (or `signature_scheme = "ed25519"`) until it is upgraded.
+# (ML-DSA-65) key derived from it.
 provider "cicada" {}
 
 # New installs come with the Disk key "Local" (default + app key), unless Core

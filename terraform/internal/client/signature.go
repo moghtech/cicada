@@ -10,23 +10,21 @@ package client
 // one it stores: nothing Core holds could sign for a client, and the
 // private key never leaves this process.
 //
-// By default a request carries two signatures (SignatureHybrid,
-// mogh_auth_client's SignatureScheme::Hybrid): the Ed25519 one, and
-// one by the ML-DSA-65 key (FIPS 204) every Ed25519 key has, derived
-// from its seed (postQuantumKey, mogh_pki::pq). A quantum computer
-// which finds the Ed25519 private key from its public key still can
-// not make the second. Both are over hybridSignedMessage, which names
-// both public keys, and the ML-DSA-65 public key goes along in
-// X-Api-Pq-Public-Key. Core keeps the fingerprint of that key with the
-// signing key (registered as `<public key>.<fingerprint>`, or from the
-// first request signed with both) and from then on takes no request
-// of the key signed with the Ed25519 key alone. SignatureEd25519 signs
-// that way, for a Core from before post-quantum signatures.
+// A request carries two signatures: the Ed25519 one, and one by the
+// ML-DSA-65 key (FIPS 204) every Ed25519 key has, derived from its
+// seed (postQuantumKey, mogh_pki::pq). A quantum computer which finds
+// the Ed25519 private key from its public key still can not make the
+// second. Both are over hybridSignedMessage, which names both public
+// keys, and the ML-DSA-65 public key goes along in X-Api-Pq-Public-Key.
+// Core keeps the fingerprint of that key with the signing key
+// (registered as `<public key>.<fingerprint>`, or from the first
+// request signed with both) and from then on takes no request of the
+// key signed with the Ed25519 key alone.
 //
-// All of it is the standard library's. The messages and the Ed25519
-// signature (deterministic) are pinned byte for byte by the test
-// vectors shared with Rust, and the ML-DSA-65 signatures (randomized)
-// of other implementations verify (signature_test.go).
+// All of it is the standard library's. The message and the Ed25519
+// half of the signature (deterministic) are pinned byte for byte by
+// the test vectors shared with Rust, and the ML-DSA-65 halves
+// (randomized) of other implementations verify (hybrid_test.go).
 
 import (
 	"crypto/ed25519"
@@ -64,12 +62,9 @@ const (
 	apiPQPublicKeyHeader = "X-Api-Pq-Public-Key"
 
 	// The first line of every signed message
-	// (mogh_auth_client::signature::SIGNED_REQUEST_VERSION): a
-	// signature made with the same key for anything else never
+	// (mogh_auth_client::signature::HYBRID_SIGNED_REQUEST_VERSION): a
+	// signature made with the same keys for anything else never
 	// verifies as a request.
-	signedRequestVersion = "MOGH1-ED25519"
-	// The first line of every message a hybrid signature is over
-	// (mogh_auth_client::signature::HYBRID_SIGNED_REQUEST_VERSION).
 	hybridSignedRequestVersion = "MOGH2-ED25519-MLDSA65"
 
 	// The longest host a request is signed for: a name of 253
@@ -106,51 +101,14 @@ var pqSpkiPrefix = []byte{
 	0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
 }
 
-// SignatureScheme is how requests are signed with a signing key
-// (mogh_auth_client::signature::SignatureScheme).
-type SignatureScheme string
-
-const (
-	// SignatureHybrid signs every request with both keys of the
-	// signing key, Ed25519 and ML-DSA-65: six headers. The default
-	// (the zero value too).
-	SignatureHybrid SignatureScheme = "hybrid"
-	// SignatureEd25519 signs with the Ed25519 key alone: five headers,
-	// what a Core from before post-quantum signatures takes. Core
-	// refuses it for a key enrolled for post-quantum signatures.
-	SignatureEd25519 SignatureScheme = "ed25519"
-)
-
 // b64 is the encoding mogh uses (data_encoding::BASE64): standard
 // alphabet, padded, strict.
 var b64 = base64.StdEncoding.Strict()
 
-// signedMessage is what a request signature covers
-// (mogh_auth_client::signature::SignedRequest::message), one line
-// each, joined by `\n` without a trailing one:
-//
-//	MOGH1-ED25519
-//	{host}
-//	{METHOD}
-//	{path_and_query}
-//	{timestamp}
-//	{nonce}
-//	{hex sha256(body)}
-//
-// Every field is signed as it is given: host is Core's as signingHost
-// derives it (the X-Api-Host value), method the request's as it is
-// sent (methods are case sensitive), pathAndQuery the path Core
-// receives, timestampMs (unix milliseconds) and nonce the values of
-// their headers, body exactly the bytes sent (none hashes as empty
-// input).
-func signedMessage(host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
-	return strings.Join(append([]string{signedRequestVersion}, requestLines(host, method, pathAndQuery, timestampMs, nonce, body)...), "\n")
-}
-
-// hybridSignedMessage is what both signatures of a hybrid signature
-// cover (mogh_auth_client::signature::SignedRequest::hybrid_message):
-// the two public keys, then the request as signedMessage has it, one
-// line each, joined by `\n` without a trailing one:
+// hybridSignedMessage is what both signatures of a request cover
+// (mogh_auth_client::signature::SignedRequest::hybrid_message): the
+// two public keys, then the request, one line each, joined by `\n`
+// without a trailing one:
 //
 //	MOGH2-ED25519-MLDSA65
 //	{public key}
@@ -165,24 +123,25 @@ func signedMessage(host, method, pathAndQuery string, timestampMs int64, nonce s
 // publicKey is the Ed25519 public key as X-Api-Public-Key carries it
 // (base64 spki der), fingerprint the one of the ML-DSA-65 key
 // X-Api-Pq-Public-Key carries: each signature covers both keys, so
-// neither is good next to another key.
+// neither is good next to another key. Every field of the request is
+// signed as it is given: host is Core's as signingHost derives it (the
+// X-Api-Host value), method the request's as it is sent (methods are
+// case sensitive), pathAndQuery the path Core receives, timestampMs
+// (unix milliseconds) and nonce the values of their headers, body
+// exactly the bytes sent (none hashes as empty input).
 func hybridSignedMessage(publicKey, fingerprint, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
-	head := []string{hybridSignedRequestVersion, publicKey, fingerprint}
-	return strings.Join(append(head, requestLines(host, method, pathAndQuery, timestampMs, nonce, body)...), "\n")
-}
-
-// requestLines are the lines naming the request, which both messages
-// end with.
-func requestLines(host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) []string {
 	sum := sha256.Sum256(body)
-	return []string{
+	return strings.Join([]string{
+		hybridSignedRequestVersion,
+		publicKey,
+		fingerprint,
 		host,
 		method,
 		pathAndQuery,
 		strconv.FormatInt(timestampMs, 10),
 		nonce,
 		hex.EncodeToString(sum[:]),
-	}
+	}, "\n")
 }
 
 // signingHost is the host requests to the Core at u (an address as
@@ -454,16 +413,6 @@ func newNonce() string {
 	// out anything but random bytes.
 	_, _ = rand.Read(raw[:])
 	return hex.EncodeToString(raw[:])
-}
-
-// signRequest is the X-Api-Signature value for a request (base64 of the
-// 64 byte Ed25519 signature over signedMessage),
-// mogh_auth_client::signature::sign_request. The same request signs
-// the same: the nonce (newNonce outside tests) is what makes every
-// signature differ.
-func signRequest(private ed25519.PrivateKey, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
-	message := signedMessage(host, method, pathAndQuery, timestampMs, nonce, body)
-	return b64.EncodeToString(ed25519.Sign(private, []byte(message)))
 }
 
 // signer is a signing key with everything a signed request carries of

@@ -81,18 +81,32 @@ func addressHost(address string) (string, error) {
 	return signingHost(u)
 }
 
-// coreMessage is the message Core verifies a signature over, built as
-// mogh_auth_server builds it and without this package's signedMessage
-// (which TestSignatureVector pins to the same literal): the host,
-// timestamp and nonce are the values of their headers, as received.
+// coreMessage is the message a request signed with the Ed25519 key
+// alone is signed over
+// (mogh_auth_client::signature::SignedRequest::message), built as
+// mogh_auth_server builds it to verify one (TestEd25519AloneVector
+// pins it): the host, timestamp and nonce are the values of their
+// headers, as received. Core takes such a request from a key which is
+// not enrolled for post-quantum signatures; the client makes none.
 func coreMessage(host, method, pathAndQuery, timestamp, nonce string, body []byte) []byte {
 	return fmt.Appendf(nil, "MOGH1-ED25519\n%s\n%s\n%s\n%s\n%s\n%x",
 		host, method, pathAndQuery, timestamp, nonce, sha256.Sum256(body))
 }
 
-// verifySignature is the verifier's side, what Core does with a signed
-// request: an error unless signature is the one the private half of
-// publicKey (base64 spki) made over the request, for host.
+// signEd25519Alone is the X-Api-Signature value of a request signed
+// with the Ed25519 key alone (mogh_auth_client::signature::sign_request):
+// the base64 of the 64 byte signature over coreMessage, which goes
+// without X-Api-Pq-Public-Key. The client signs no request so: the
+// tests do, to check what the fake Core answers.
+func signEd25519Alone(private ed25519.PrivateKey, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
+	message := coreMessage(host, method, pathAndQuery, strconv.FormatInt(timestampMs, 10), nonce, body)
+	return b64.EncodeToString(ed25519.Sign(private, message))
+}
+
+// verifySignature is the verifier's side of a request signed with the
+// Ed25519 key alone, what Core does with one: an error unless signature
+// is the one the private half of publicKey (base64 spki) made over the
+// request, for host.
 func verifySignature(publicKey, signature, host, method, pathAndQuery, timestamp, nonce string, body []byte) error {
 	der, err := b64.DecodeString(publicKey)
 	if err != nil {
@@ -194,24 +208,25 @@ func verifyHybrid(publicKey, pqPublicKey, signature, host, method, pathAndQuery,
 	return fingerprint, nil
 }
 
-// TestSignatureVector pins the signer byte for byte to Rust's
-// (mogh_auth_client::signature::sign_request) and to
-// `openssl pkeyutl -sign -rawin` over the message: Ed25519 signs
-// deterministically, so the signature must be exactly theirs.
-func TestSignatureVector(t *testing.T) {
+// TestEd25519AloneVector checks the fake Core's side of a request
+// signed with the Ed25519 key alone against the vector shared with
+// Rust (mogh_auth_client::signature::sign_request) and
+// `openssl pkeyutl -sign -rawin`: the message (coreMessage) is theirs
+// byte for byte, and so is the signature (signEd25519Alone: Ed25519
+// signs deterministically), which verifySignature takes as this
+// request for this host and nothing else.
+func TestEd25519AloneVector(t *testing.T) {
 	body := []byte(`{"type":"GetUserId","params":{}}`)
 	const (
 		host  = "example.com"
 		path  = "/read?x=1"
 		ts    = int64(1718000000000)
+		sent  = "1718000000000"
 		nonce = "0123456789abcdef0123456789abcdef"
 	)
 	wantMessage := "MOGH1-ED25519\nexample.com\nPOST\n/read?x=1\n1718000000000\n" +
 		"0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
-	if got := signedMessage(host, "POST", path, ts, nonce, body); got != wantMessage {
-		t.Fatalf("message = %q, want %q", got, wantMessage)
-	}
-	if got := string(coreMessage(host, "POST", path, "1718000000000", nonce, body)); got != wantMessage {
+	if got := string(coreMessage(host, "POST", path, sent, nonce, body)); got != wantMessage {
 		t.Fatalf("the fake Core's message = %q, want %q", got, wantMessage)
 	}
 	key := mustPrivate(t, vectorPrivate)
@@ -219,7 +234,7 @@ func TestSignatureVector(t *testing.T) {
 		t.Fatalf("public key = %s (%v), want %s", public, err, vectorPublic)
 	}
 	const want = "6bjRdFlvAuIZdoF5TkwRxSbdaW4hlMGmr2/b8EA7kJk8kvlXlG/dCfaJv7BdFs25rxNJNvRIrlcl7/S7YuRcAg=="
-	got := signRequest(key, host, "POST", path, ts, nonce, body)
+	got := signEd25519Alone(key, host, "POST", path, ts, nonce, body)
 	if got != want {
 		t.Fatalf("signature = %s, want %s", got, want)
 	}
@@ -229,7 +244,6 @@ func TestSignatureVector(t *testing.T) {
 
 	// The public key alone verifies it, as this request for this host
 	// and nothing else.
-	const sent = "1718000000000"
 	if err := verifySignature(vectorPublic, want, host, "POST", path, sent, nonce, body); err != nil {
 		t.Fatal(err)
 	}
@@ -248,36 +262,6 @@ func TestSignatureVector(t *testing.T) {
 		if err == nil {
 			t.Errorf("a changed %s still verifies", name)
 		}
-	}
-}
-
-// TestSignedMessage pins the message to the one mogh_auth_server builds
-// to verify a signature with (the cases of signature.rs
-// test_message_format_is_stable).
-func TestSignedMessage(t *testing.T) {
-	const nonce = "0123456789abcdef0123456789abcdef"
-	// No body hashes as empty input.
-	want := "MOGH1-ED25519\nexample.com\nPOST\n/auth/manage?x=1\n1234\n" + nonce +
-		"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	if got := signedMessage("example.com", "POST", "/auth/manage?x=1", 1234, nonce, nil); got != want {
-		t.Errorf("message = %q, want %q", got, want)
-	}
-	want = "MOGH1-ED25519\nexample.com\nPOST\n/read\n1234\n" + nonce +
-		"\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
-	if got := signedMessage("example.com", "POST", "/read", 1234, nonce, []byte("{}")); got != want {
-		t.Errorf("message = %q, want %q", got, want)
-	}
-	// Every field is signed as it is given: methods are case sensitive,
-	// and the host has one form (signingHost's).
-	if got := signedMessage("example.com", "post", "/read", 1234, nonce, []byte("{}")); got == want || !strings.Contains(got, "\npost\n") {
-		t.Errorf("message = %q, want the method as it is given", got)
-	}
-	if got := signedMessage("Example.com", "POST", "/read", 1234, nonce, []byte("{}")); got == want {
-		t.Errorf("message = %q, want the host as it is given", got)
-	}
-	// Every field is its own line, without a trailing one.
-	if got := signedMessage("example.com", "GET", "/", 1, nonce, nil); strings.Count(got, "\n") != 6 || strings.HasSuffix(got, "\n") {
-		t.Errorf("message = %q, want 7 lines", got)
 	}
 }
 
@@ -417,7 +401,10 @@ func TestSigningHost(t *testing.T) {
 // (Core refuses one it has seen), and each verifies as the signer's,
 // for the host it was made for alone.
 func TestSignRoundTrip(t *testing.T) {
-	key := mustPrivate(t, opensslPrivatePem)
+	signer, err := newSigner(mustPrivate(t, opensslPrivatePem))
+	if err != nil {
+		t.Fatal(err)
+	}
 	body := make([]byte, 100_000)
 	_, _ = rand.Read(body)
 	seen := map[string]bool{}
@@ -428,19 +415,24 @@ func TestSignRoundTrip(t *testing.T) {
 			t.Fatalf("nonce %q is not 16 bytes of lowercase hex", nonce)
 		}
 		// The same request at the same time: only the nonce differs.
-		sig := signRequest(key, "example.com:9120", "POST", "/write/UpdateNode", 7, nonce, body)
-		if seen[sig] || seen[nonce] {
+		sig, err := signRequestHybrid(signer, "example.com:9120", "POST", "/write/UpdateNode", 7, nonce, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 64 bytes are 85 characters and a third: the Ed25519 half,
+		// which only differs with the request.
+		if seen[sig[:85]] || seen[nonce] {
 			t.Fatal("a signature or a nonce repeated")
 		}
-		seen[sig], seen[nonce] = true, true
-		if err := verifySignature(opensslPublic, sig, "example.com:9120", "POST", "/write/UpdateNode", "7", nonce, body); err != nil {
+		seen[sig[:85]], seen[nonce] = true, true
+		if _, err := verifyHybrid(opensslPublic, signer.pqPublicKey, sig, "example.com:9120", "POST", "/write/UpdateNode", "7", nonce, body); err != nil {
 			t.Fatal(err)
 		}
 		// Signed for another Core, or by another key: not valid here.
-		if verifySignature(opensslPublic, sig, "example.com", "POST", "/write/UpdateNode", "7", nonce, body) == nil {
+		if _, err := verifyHybrid(opensslPublic, signer.pqPublicKey, sig, "example.com", "POST", "/write/UpdateNode", "7", nonce, body); err == nil {
 			t.Error("a signature for another host verifies")
 		}
-		if verifySignature(vectorPublic, sig, "example.com:9120", "POST", "/write/UpdateNode", "7", nonce, body) == nil {
+		if _, err := verifyHybrid(vectorPublic, signer.pqPublicKey, sig, "example.com:9120", "POST", "/write/UpdateNode", "7", nonce, body); err == nil {
 			t.Error("a signature verifies as another key's")
 		}
 	}
@@ -612,11 +604,7 @@ type fakeSigningCore struct {
 	// hosts are the ones this Core is configured with (its `host` and
 	// `extra_hosts`), as a client signs them.
 	hosts []string
-	// old makes it a Core from before post-quantum signatures, which
-	// knows nothing of X-Api-Pq-Public-Key and takes the Ed25519
-	// signature alone.
-	old bool
-	mu  sync.Mutex
+	mu    sync.Mutex
 	// refuseTime is how many of the next requests are answered as
 	// signed at another time, whatever their timestamp.
 	refuseTime int
@@ -755,9 +743,9 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The ML-DSA-65 key of a hybrid signature: with it, the request is
-	// signed with both keys. A Core from before knows nothing of it.
+	// signed with both keys.
 	pqPublicKey := ""
-	if _, hybrid := r.Header["X-Api-Pq-Public-Key"]; hybrid && !f.old {
+	if _, hybrid := r.Header["X-Api-Pq-Public-Key"]; hybrid {
 		if pqPublicKey, ok = header("X-Api-Pq-Public-Key"); !ok {
 			return
 		}
@@ -776,10 +764,9 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse("X-API-SIGNATURE is not a hybrid signature (3373 bytes, base64), as a request with X-API-PQ-PUBLIC-KEY carries one")
 		return
 	case pqPublicKey == "" && (err != nil || len(signature) != 88 || len(raw) != ed25519.SignatureSize):
-		// A hybrid signature whose key got lost on the way is told so,
-		// by a Core which knows them.
+		// A hybrid signature whose key got lost on the way is told so.
 		hint := ""
-		if !f.old && err == nil && len(raw) == 3373 {
+		if err == nil && len(raw) == 3373 {
 			hint = ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
 		}
 		refuse("X-API-SIGNATURE is not a signature (64 bytes, base64)" + hint)
@@ -1106,7 +1093,7 @@ func TestFakeSigningCoreHeaders(t *testing.T) {
 		req.Header.Set("X-Api-Host", listen)
 		req.Header.Set("X-Api-Timestamp", strconv.FormatInt(timestamp, 10))
 		req.Header.Set("X-Api-Nonce", nonce)
-		req.Header.Set("X-Api-Signature", signRequest(key, listen, http.MethodPost, "/read/GetVersion", timestamp, nonce, body))
+		req.Header.Set("X-Api-Signature", signEd25519Alone(key, listen, http.MethodPost, "/read/GetVersion", timestamp, nonce, body))
 		if hybrid {
 			signature, err := signRequestHybrid(s, listen, http.MethodPost, "/read/GetVersion", timestamp, nonce, body)
 			if err != nil {

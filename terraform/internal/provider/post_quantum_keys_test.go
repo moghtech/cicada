@@ -45,11 +45,11 @@ func (c *onboardingKeyCore) handlers() map[string]fakeHandler {
 // TestOnboardingKeyPostQuantum runs an onboarding key through
 // Terraform's own checks (applyThroughServer): `post_quantum` is the
 // fingerprint Core enrolled the key with at creation, which no refresh
-// or plan changes. A key from before post-quantum signatures is not
-// enrolled (null) until its first onboarding request signed with both
-// keys: an update which meets that enrollment keeps the planned null,
-// which the next refresh replaces without planning a change. The data
-// source reports the same.
+// or plan changes. A key which is not enrolled (null) is enrolled by
+// its first onboarding request signed with both keys: an update which
+// meets that enrollment keeps the planned null, which the next refresh
+// replaces without planning a change. The data source reports the
+// same.
 func TestOnboardingKeyPostQuantum(t *testing.T) {
 	core := &onboardingKeyCore{}
 	handlers := core.handlers()
@@ -60,7 +60,7 @@ func TestOnboardingKeyPostQuantum(t *testing.T) {
 		t.Fatalf("created: public_key %v, post_quantum %v", applied.PublicKey, applied.PostQuantum)
 	}
 
-	// A key created before Core took post-quantum signatures.
+	// A key which is not enrolled.
 	core.key.PostQuantum = nil
 	refreshed, diags := refreshThroughServer(t, "cicada_onboarding_key", r, applied, handlers)
 	failOnErrors(t, "not enrolled: refresh", diags)

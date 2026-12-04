@@ -238,8 +238,8 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"stores this form). Each may be followed by the fingerprint of the post-quantum (ML-DSA-65) key " +
 					"derived from its private key, as its registration string `<public key>.<fingerprint>` (105 " +
 					"characters, see the provider's README for how to get it): the key is then enrolled from the " +
-					"start, and Core takes its requests only signed with both keys, as a Periphery with post-quantum " +
-					"signatures signs them (`current_post_quantum`). A key given without its fingerprint is enrolled " +
+					"start, and Core takes its requests only signed with both keys, as Periphery signs them " +
+					"(`current_post_quantum`). A key given without its fingerprint is enrolled " +
 					"by its first request signed with both keys. Never reuse an onboarding key's public key: every " +
 					"holder of its private key (which each onboarding Periphery is handed) would authenticate as this " +
 					"device. " +
@@ -280,8 +280,8 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"current_post_quantum": schema.MapAttribute{
 				MarkdownDescription: "The device's keys enrolled for post-quantum signatures: each of " +
 					"`current_public_keys` which is, mapped to the fingerprint of its ML-DSA-65 key. A key is enrolled " +
-					"when it is registered as `<public key>.<fingerprint>` (in `public_keys`, by a Periphery with " +
-					"post-quantum signatures rotating its key pair, or a recovery key), or by its first request " +
+					"when it is registered as `<public key>.<fingerprint>` (in `public_keys`, by a Periphery " +
+					"rotating its key pair, or a recovery key), or by its first request " +
 					"signed with both keys. Core then takes the key's requests only signed with both keys " +
 					"(`post_quantum_signatures`, `enrolled` by default), never with another ML-DSA-65 key. Empty " +
 					"when none is, and when the provider's key lacks `device:read` on the device.",
@@ -350,8 +350,8 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 // known yet (knownDeviceKeys) may be set once they are, which the plan
 // warns of as well. Keys the device holds which the apply only
 // enrolls for post-quantum signatures (configured with fingerprints)
-// are warned of too: a Periphery signing with the Ed25519 key alone is
-// refused from then on. Any other update leaves the keys alone, so
+// are warned of too: Core then takes the requests of each such key
+// only signed with both keys. Any other update leaves the keys alone, so
 // `current_public_keys` and `current_post_quantum`, which the
 // framework plans unknown on every update, are planned from state, and
 // so is `updated_at` when the update sends nothing
@@ -375,8 +375,6 @@ func (r *deviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		return
 	}
 	if sendsDeviceKeys(plan.PublicKeys, &state) {
-		const ed25519Alone = " A Periphery from before post-quantum signatures, which signs with the Ed25519 key " +
-			"alone, can then no longer authenticate as the device with it."
 		replaces, enrolls, conflicts := deviceKeyChanges(plan.PublicKeys, &state)
 		if replaces {
 			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public keys replaced",
@@ -386,7 +384,7 @@ func (r *deviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public keys enrolled",
 				"This apply registers the configured fingerprints of the post-quantum keys of device "+
 					state.Name.ValueString()+"'s public keys, which it holds already: Core then takes the requests "+
-					"of each such key only signed with both keys (`current_post_quantum`)."+ed25519Alone)
+					"of each such key only signed with both keys (`current_post_quantum`).")
 		}
 		if conflicts {
 			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public key enrolled with another post-quantum key",

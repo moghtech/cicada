@@ -537,7 +537,7 @@ func TestConfigureSigningKey(t *testing.T) {
 	if got := core.requests(); got != check {
 		t.Errorf("requests %q, want the credentials check alone", got)
 	}
-	// Signed with both keys by default, which enrolls the key.
+	// Signed with both keys, which enrolls the key.
 	registration, err := client.HybridPublicKeyOf(testSigningKey)
 	if err != nil {
 		t.Fatal(err)
@@ -665,22 +665,24 @@ func TestConfigureSigningKey(t *testing.T) {
 	}
 }
 
-// TestConfigureSignatureScheme configures the provider with a signing
-// key against Cores before and after post-quantum signatures, under
-// each of their policies: `signature_scheme` (or
-// CICADA_SIGNATURE_SCHEME) picks how requests are signed, with no
-// fallback, and each refusal of the way a request is signed, or of the
-// way the key is registered, says what to change.
-func TestConfigureSignatureScheme(t *testing.T) {
+// TestConfigurePostQuantum configures the provider with a signing key
+// against a Core under each of its `post_quantum_signatures` policies:
+// the provider signs with both keys, which enrolls the key, and each
+// refusal of the way the key is registered, or of a request whose
+// X-Api-Pq-Public-Key header got lost on the way, says what to change.
+// Core's answers to a request signed with the Ed25519 key alone, which
+// the provider never makes, are checked with one made by hand
+// (sendEd25519Alone).
+func TestConfigurePostQuantum(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "")
 	p := New("test")()
 	var sres provider.SchemaResponse
 	p.Schema(ctx, provider.SchemaRequest{}, &sres)
 
 	core := &signedCore{}
 	srv := httptest.NewUnstartedServer(core)
-	core.host = srv.Listener.Addr().String()
+	listen := srv.Listener.Addr().String()
+	core.host = listen
 	srv.Start()
 	defer srv.Close()
 	registration, err := client.HybridPublicKeyOf(testSigningKey)
@@ -688,29 +690,31 @@ func TestConfigureSignatureScheme(t *testing.T) {
 		t.Fatal(err)
 	}
 	// reset makes it a Core which has seen nothing of the key.
-	reset := func(policy string, old bool) {
+	reset := func(policy string) {
 		core.mu.Lock()
-		core.sigs = coreSignatures{policy: policy, old: old}
+		core.sigs = coreSignatures{policy: policy}
 		core.mu.Unlock()
 	}
-	configure := func(scheme string) provider.ConfigureResponse {
-		config := map[string]tftypes.Value{"address": tfString(srv.URL), "signing_key": tfString(testSigningKey)}
-		if scheme != "" {
-			config["signature_scheme"] = tfString(scheme)
-		}
+	configure := func(address string) provider.ConfigureResponse {
+		config := map[string]tftypes.Value{"address": tfString(address), "signing_key": tfString(testSigningKey)}
 		raw := rawObject(t, sres.Schema.Type().TerraformType(ctx), config)
 		var res provider.ConfigureResponse
 		p.Configure(ctx, provider.ConfigureRequest{Config: tfsdk.Config{Schema: sres.Schema, Raw: raw}}, &res)
 		return res
 	}
-	configured := func(name string, res provider.ConfigureResponse, hybrid, classical int) {
+	// taken checks how many requests Core took so far, by how they were
+	// signed.
+	taken := func(name string, hybrid, classical int) {
 		t.Helper()
-		if res.Diagnostics.HasError() || res.ResourceData == nil {
-			t.Fatalf("%s: %v", name, res.Diagnostics)
-		}
 		if h, c := core.sigs.taken(); h != hybrid || c != classical {
 			t.Errorf("%s: taken %d signed with both keys and %d with the Ed25519 key alone, want %d and %d",
 				name, h, c, hybrid, classical)
+		}
+	}
+	configured := func(name string, res provider.ConfigureResponse) {
+		t.Helper()
+		if res.Diagnostics.HasError() || res.ResourceData == nil {
+			t.Fatalf("%s: %v", name, res.Diagnostics)
 		}
 	}
 	says := func(name string, res provider.ConfigureResponse, texts []string, not ...string) {
@@ -729,129 +733,87 @@ func TestConfigureSignatureScheme(t *testing.T) {
 			}
 		}
 	}
+	// answers checks Core's answer to a request signed with the Ed25519
+	// key alone.
+	answers := func(name, want string) {
+		t.Helper()
+		if answer := sendEd25519Alone(t, srv.URL); !strings.HasPrefix(answer, want) {
+			t.Errorf("%s: Core answered %s, want %s", name, answer, want)
+		}
+	}
 
-	// A Core from before post-quantum signatures refuses the default,
-	// and the refusal names the option; there is no fallback.
-	reset("", true)
-	says("a hybrid signature to an old Core", configure(""), []string{
-		"status 401", "X-API-SIGNATURE is not a signature (64 bytes, base64)", "before post-quantum signatures",
-		"Upgrade Core", "`signature_scheme = \"ed25519\"`", "CICADA_SIGNATURE_SCHEME=ed25519",
-	}, "profile page", "which comes with X-API-PQ-PUBLIC-KEY", testSigningKey)
-	configured("ed25519 to an old Core", configure("ed25519"), 0, 1)
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "ed25519")
-	configured("CICADA_SIGNATURE_SCHEME=ed25519 to an old Core", configure(""), 0, 2)
-	// The provider block wins over the environment.
-	says("hybrid in the block over ed25519 in the environment", configure("hybrid"),
-		[]string{"Upgrade Core", "X-API-SIGNATURE is not a signature (64 bytes, base64)"})
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "mldsa")
-	says("an invalid CICADA_SIGNATURE_SCHEME", configure(""),
-		[]string{"Invalid CICADA_SIGNATURE_SCHEME", "`hybrid` (the default) or `ed25519`"})
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "")
-
-	// Core upgraded (policy `enrolled`): a key which is not enrolled is
-	// still taken signed with the Ed25519 key alone, until it signs with
-	// both, which enrolls it.
-	reset("", false)
-	configured("ed25519, not enrolled", configure("ed25519"), 0, 1)
+	// Core's default policy (`enrolled`): a key which is not enrolled is
+	// taken signed with the Ed25519 key alone, and stays so until it
+	// signs with both, as the provider does.
+	reset("")
+	answers("Ed25519 alone, not enrolled", "200 ")
+	taken("Ed25519 alone, not enrolled", 0, 1)
 	if got := core.sigs.enrolledAs(testPublicKey); got != "" {
 		t.Errorf("enrolled by an Ed25519 signature as %q", got)
 	}
-	configured("hybrid", configure(""), 1, 1)
+	configured("not enrolled", configure(srv.URL))
+	taken("not enrolled", 1, 1)
 	if got := core.sigs.enrolledAs(testPublicKey); got != registration.PostQuantum {
 		t.Errorf("enrolled as %q, want %q", got, registration.PostQuantum)
 	}
-	// Enrolled, the key's Ed25519 signature alone is refused: the
-	// refusal says to drop the option.
-	says("ed25519, enrolled", configure("ed25519"), []string{
-		"status 401", "A post-quantum signature is required", "the key is enrolled",
-		"Remove `signature_scheme`", "CICADA_SIGNATURE_SCHEME",
-	}, "profile page", "Upgrade Core", testSigningKey)
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "ed25519")
-	says("CICADA_SIGNATURE_SCHEME=ed25519, enrolled", configure(""),
-		[]string{"A post-quantum signature is required", "Remove `signature_scheme`"})
-	t.Setenv("CICADA_SIGNATURE_SCHEME", "")
-	configured("hybrid, enrolled", configure("hybrid"), 2, 1)
-
+	// Enrolled, the key is taken as before, and its Ed25519 signature
+	// alone no more.
+	configured("enrolled", configure(srv.URL))
+	taken("enrolled", 2, 1)
+	answers("Ed25519 alone, enrolled", "401 "+`{"error":"`+corePQRequired)
 	// Under `optional`, an enrolled key's Ed25519 signature is taken.
-	core.sigs.set("optional", false)
-	configured("ed25519, enrolled, optional", configure("ed25519"), 2, 2)
+	core.sigs.set("optional")
+	answers("Ed25519 alone, enrolled, optional", "200 ")
+	configured("enrolled, optional", configure(srv.URL))
+	taken("optional", 3, 2)
 
 	// Under `required`, a key registered without its fingerprint is
-	// refused either way: it is registered again, as its registration
-	// string, which the refusal gives.
-	reset("required", false)
-	says("hybrid, not enrolled, required", configure(""), []string{
+	// refused however it signs: it is registered again, as its
+	// registration string, which the refusal gives.
+	reset("required")
+	says("not enrolled, required", configure(srv.URL), []string{
 		"status 401", "This key is registered without its post-quantum key", "registration string `" +
-			registration.String() + "`", "`post_quantum_signatures = \"required\"`",
-	}, "Upgrade Core", "Remove `signature_scheme`", testSigningKey)
-	says("ed25519, not enrolled, required", configure("ed25519"), []string{
-		"A post-quantum signature is required", "Remove `signature_scheme`",
-	}, testSigningKey)
+			registration.String() + "`", "`post_quantum_signatures = \"required\"`", "profile page",
+	}, "Core answers a signed request with 401 when", testSigningKey)
+	answers("Ed25519 alone, not enrolled, required", "401 "+`{"error":"`+corePQRequiredOfAll)
+	taken("required", 0, 0)
+	// Registered with its fingerprint, it is taken.
+	core.sigs.enrolled = map[string]string{testPublicKey: registration.PostQuantum}
+	configured("enrolled, required", configure(srv.URL))
+	taken("enrolled, required", 1, 0)
 
 	// A key registered with the fingerprint of another ML-DSA-65 key is
 	// refused, under any policy: the refusal gives the registration
 	// string of this private key.
-	reset("", false)
-	core.sigs.enrolled = map[string]string{testPublicKey: strings.Repeat("A", 43) + "="}
-	core.sigs.seen = map[string]bool{}
-	says("another post-quantum key", configure(""), []string{
-		"status 401", "Signed with another post-quantum key", "registration string is `" + registration.String() + "`",
-	}, "Upgrade Core", "Remove `signature_scheme`", testSigningKey)
-}
-
-// TestResolveSignatureScheme resolves `signature_scheme` against the
-// environment: the provider block, else CICADA_SIGNATURE_SCHEME, else
-// hybrid; an empty value counts as unset, an unknown one is refused.
-func TestResolveSignatureScheme(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		config types.String
-		env    string
-		want   client.SignatureScheme
-		error  string
-	}{
-		{"unset", types.StringNull(), "", client.SignatureHybrid, ""},
-		{"empty", types.StringValue(""), "", client.SignatureHybrid, ""},
-		{"block ed25519", types.StringValue("ed25519"), "", client.SignatureEd25519, ""},
-		{"block hybrid", types.StringValue("hybrid"), "ed25519", client.SignatureHybrid, ""},
-		{"env ed25519", types.StringNull(), "ed25519", client.SignatureEd25519, ""},
-		{"env hybrid, spaced", types.StringValue(""), " hybrid ", client.SignatureHybrid, ""},
-		{"env invalid", types.StringNull(), "Ed25519", "", "Invalid CICADA_SIGNATURE_SCHEME"},
-		{"unknown", types.StringUnknown(), "ed25519", "", "unknown value for signature_scheme"},
-	} {
-		var diags diag.Diagnostics
-		got := resolveSignatureScheme(c.config, func(name string) string {
-			if name != "CICADA_SIGNATURE_SCHEME" {
-				t.Errorf("%s: read %s", c.name, name)
-			}
-			return c.env
-		}, &diags)
-		switch {
-		case c.error != "" && !errorsContain(diags, c.error):
-			t.Errorf("%s: %v, want an error saying %q", c.name, diags, c.error)
-		case c.error == "" && (diags.HasError() || got != c.want):
-			t.Errorf("%s: %q %v, want %q", c.name, got, diags, c.want)
-		}
+	for _, policy := range []string{"", "optional", "required"} {
+		reset(policy)
+		core.sigs.enrolled = map[string]string{testPublicKey: strings.Repeat("A", 43) + "="}
+		core.sigs.seen = map[string]bool{}
+		says("another post-quantum key, policy "+policy, configure(srv.URL), []string{
+			"status 401", "Signed with another post-quantum key", "registration string is `" + registration.String() + "`",
+			"profile page",
+		}, "Core answers a signed request with 401 when", testSigningKey)
 	}
 
-	// A configured value other than the two is refused at validation.
-	p := New("test")()
-	var sres provider.SchemaResponse
-	p.Schema(context.Background(), provider.SchemaRequest{}, &sres)
-	attr, ok := sres.Schema.Attributes["signature_scheme"].(interface{ StringValidators() []validator.String })
-	if !ok {
-		t.Fatal("no string signature_scheme attribute")
-	}
-	for value, valid := range map[string]bool{"hybrid": true, "ed25519": true, "Ed25519": false, "mldsa": false} {
-		var res validator.StringResponse
-		for _, v := range attr.StringValidators() {
-			v.ValidateString(context.Background(), validator.StringRequest{
-				Path: path.Root("signature_scheme"), ConfigValue: types.StringValue(value),
-			}, &res)
-		}
-		if res.Diagnostics.HasError() == valid {
-			t.Errorf("signature_scheme %q: %v", value, res.Diagnostics)
-		}
+	// A proxy in front of Core drops the X-Api-Pq-Public-Key header:
+	// Core says which header the signature comes with, and the refusal
+	// says to let it through, not to look at the key.
+	reset("")
+	dropping := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-Api-Pq-Public-Key")
+		core.ServeHTTP(w, r)
+	}))
+	defer dropping.Close()
+	core.mu.Lock()
+	core.host = dropping.Listener.Addr().String()
+	core.mu.Unlock()
+	says("the post-quantum public key dropped", configure(dropping.URL), []string{
+		"status 401", "X-API-SIGNATURE is not a signature (64 bytes, base64)", "which comes with X-API-PQ-PUBLIC-KEY",
+		"X-Api-Pq-Public-Key header did not reach Cicada Core", "Let the header through",
+	}, "profile page", "registration string", testSigningKey)
+	taken("the post-quantum public key dropped", 0, 0)
+	if got := core.sigs.enrolledAs(testPublicKey); got != "" {
+		t.Errorf("enrolled by a refused request as %q", got)
 	}
 }
 

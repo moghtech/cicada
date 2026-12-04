@@ -160,10 +160,8 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
 					"private key: `public_key` and it make the key's registration string " +
 					"(`<public key>.<fingerprint>`). Core enrolls the keys it generates or derives from a given " +
-					"private key at creation, and then takes onboarding requests only signed with both keys, as a " +
-					"Periphery with post-quantum signatures signs them. Null for a key which is not enrolled (one " +
-					"created before Core took post-quantum signatures, until its first request signed with both " +
-					"keys) and for a key bound to a trusted issuer rule.",
+					"private key at creation, and then takes onboarding requests only signed with both keys, as " +
+					"Periphery signs them. Null for a key bound to a trusted issuer rule.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},

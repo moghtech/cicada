@@ -112,9 +112,7 @@ func (r *recoveryKeyResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"post_quantum": schema.StringAttribute{
 				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
 					"private key. Core enrolls the recovery keys it generates at creation, and then takes the " +
-					"recovery request only signed with both keys, as a Periphery with post-quantum signatures " +
-					"signs it. Null for a key which is not enrolled (one created before Core took post-quantum " +
-					"signatures).",
+					"recovery request only signed with both keys, as Periphery signs it.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},

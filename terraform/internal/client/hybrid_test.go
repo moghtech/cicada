@@ -125,9 +125,9 @@ func TestHybridSignatureVector(t *testing.T) {
 	if got := string(coreHybridMessage(vectorPublic, vectorFingerprint, host, "POST", path, sent, nonce, body)); got != wantMessage {
 		t.Fatalf("the fake Core's message = %q, want %q", got, wantMessage)
 	}
-	// The request as the classical message has it, below the two keys
-	// and another first line.
-	classical := strings.Split(signedMessage(host, "POST", path, ts, nonce, body), "\n")
+	// The request as the message of an Ed25519 signature alone has it,
+	// below the two keys and another first line.
+	classical := strings.Split(string(coreMessage(host, "POST", path, sent, nonce, body)), "\n")
 	hybrid := strings.Split(wantMessage, "\n")
 	if len(hybrid) != 9 || strings.Join(hybrid[3:], "\n") != strings.Join(classical[1:], "\n") || hybrid[0] == classical[0] {
 		t.Errorf("message lines %q", hybrid)
@@ -232,6 +232,20 @@ func TestHybridSignedMessage(t *testing.T) {
 	if strings.Count(got, "\n") != 8 || strings.HasSuffix(got, "\n") {
 		t.Errorf("message = %q, want 9 lines", got)
 	}
+	// A body is hashed as the bytes sent.
+	want = "MOGH2-ED25519-MLDSA65\n" + vectorPublic + "\n" + vectorFingerprint + "\nexample.com\nPOST\n/read\n1234\n" +
+		nonce + "\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+	if got := hybridSignedMessage(vectorPublic, vectorFingerprint, "example.com", "POST", "/read", 1234, nonce, []byte("{}")); got != want {
+		t.Errorf("message = %q, want %q", got, want)
+	}
+	// Every field is signed as it is given: methods are case sensitive,
+	// and the host has one form (signingHost's).
+	if got := hybridSignedMessage(vectorPublic, vectorFingerprint, "example.com", "post", "/read", 1234, nonce, []byte("{}")); got == want || !strings.Contains(got, "\npost\n") {
+		t.Errorf("message = %q, want the method as it is given", got)
+	}
+	if got := hybridSignedMessage(vectorPublic, vectorFingerprint, "Example.com", "POST", "/read", 1234, nonce, []byte("{}")); got == want || !strings.Contains(got, "\nExample.com\n") {
+		t.Errorf("message = %q, want the host as it is given", got)
+	}
 }
 
 // TestParseHybridPublicKey checks the registration string is read as
@@ -310,23 +324,17 @@ func mustSigner(t *testing.T) *signer {
 	return s
 }
 
-// TestHybridRequests checks the requests of a client signing with both
-// keys (the default) against a Core which verifies both halves: the
-// six headers, each in its one form (the ML-DSA-65 public key in 2632
-// characters, the signature in 4500), and Core enrolling the key on
-// its first such request. From then on Core refuses the key's requests
-// signed with the Ed25519 key alone, which a client set to sign that
-// way is told to stop doing. A key which never signed with both still
-// signs with the Ed25519 key alone (five headers).
+// TestHybridRequests checks the requests of a client with a signing
+// key against a Core which verifies both halves: every request is
+// signed with both keys, in the six headers, each in its one form (the
+// ML-DSA-65 public key in 2632 characters, the signature in 4500), and
+// Core enrolls the key on its first request.
 func TestHybridRequests(t *testing.T) {
 	core, srv, listen := newFakeSigningCore(t)
 	ctx := context.Background()
 	c, err := New(Config{Address: srv.URL, SigningKey: vectorPrivate})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if c.SignatureScheme() != SignatureHybrid {
-		t.Fatalf("scheme %q, want hybrid by default", c.SignatureScheme())
 	}
 	var v Version
 	for range 2 {
@@ -355,85 +363,29 @@ func TestHybridRequests(t *testing.T) {
 		t.Fatalf("enrolled as %q, want %q", got, vectorFingerprint)
 	}
 
-	// Enrolled, the key signing with the Ed25519 key alone is refused:
-	// the error says the key is enrolled and the option has to go.
-	classical, err := New(Config{Address: srv.URL, SigningKey: vectorPrivate, SignatureScheme: SignatureEd25519})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = classical.Read(ctx, "GetVersion", nil, &v)
-	var apiErr *Error
-	if !IsPostQuantumSignatureRequired(err) || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
-		t.Fatalf("an enrolled key, Ed25519 alone: %v", err)
-	}
-	for _, says := range []string{"signed with the Ed25519 key alone", "enrolled for post-quantum signatures",
-		"Remove `signature_scheme`", "CICADA_SIGNATURE_SCHEME", "A post-quantum signature is required"} {
-		if !strings.Contains(err.Error(), says) {
-			t.Errorf("the error does not say %q: %v", says, err)
-		}
-	}
-	if received, accepted := core.requests(); len(received) != 1 || len(accepted) != 0 {
-		t.Errorf("received %d, accepted %d, want the one refused", len(received), len(accepted))
-	}
-
-	// A key which never signed with both keys signs with the Ed25519 key
-	// alone, five headers, and stays unenrolled.
-	other, err := New(Config{Address: srv.URL, SigningKey: opensslPrivatePem, SignatureScheme: SignatureEd25519})
+	// Another key signs with both keys too, and is enrolled with its own
+	// fingerprint.
+	other, err := New(Config{Address: srv.URL, SigningKey: opensslPrivatePem})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := other.Read(ctx, "GetVersion", nil, &v); err != nil || v.Version != opensslPublic {
-		t.Fatalf("Ed25519 alone: %v", err)
+		t.Fatalf("another key: %v", err)
 	}
 	_, accepted = core.requests()
-	if len(accepted) != 1 || accepted[0].pqPublicKey != "" || len(accepted[0].signature) != 88 || accepted[0].fingerprint != "" ||
-		accepted[0].signedHeaders != "X-Api-Host,X-Api-Nonce,X-Api-Public-Key,X-Api-Signature,X-Api-Timestamp,X-Api-Type" {
-		t.Errorf("Ed25519 alone: %+v", accepted)
-	}
-	if got := core.enrolledAs(opensslPublic); got != "" {
-		t.Errorf("enrolled by an Ed25519 signature: %q", got)
+	if got := core.enrolledAs(opensslPublic); len(accepted) != 1 || got == "" || got == vectorFingerprint || got != accepted[0].fingerprint {
+		t.Errorf("another key: enrolled as %q, accepted %+v", got, accepted)
 	}
 }
 
-// TestCoreBeforePostQuantum checks a Core from before post-quantum
-// signatures, which reads the hybrid signature as a malformed Ed25519
-// one: the request is refused once (not sent again some other way),
-// and the error points at `signature_scheme`, with which the same key
-// gets through. A hybrid signature whose X-Api-Pq-Public-Key a proxy
-// dropped on the way to a Core which does take them is told apart.
-func TestCoreBeforePostQuantum(t *testing.T) {
+// TestPostQuantumHeaderDropped checks a request whose
+// X-Api-Pq-Public-Key a proxy dropped on the way to Core: Core reads
+// the signature as an Ed25519 one of the wrong length and names the
+// header it comes with, the request is refused once (not sent again),
+// and the error says to let the header through.
+func TestPostQuantumHeaderDropped(t *testing.T) {
 	core, srv, _ := newFakeSigningCore(t)
-	core.old = true
 	ctx := context.Background()
-	c, err := New(Config{Address: srv.URL, SigningKey: vectorPrivate})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v Version
-	err = c.Read(ctx, "GetVersion", nil, &v)
-	if !IsHybridSignatureRefused(err) || IsPostQuantumSignatureRequired(err) {
-		t.Fatalf("a Core before post-quantum signatures: %v", err)
-	}
-	for _, says := range []string{"from before post-quantum signatures", "`signature_scheme = \"ed25519\"`",
-		"CICADA_SIGNATURE_SCHEME=ed25519", "Upgrade Core", "X-API-SIGNATURE is not a signature (64 bytes, base64)"} {
-		if !strings.Contains(err.Error(), says) {
-			t.Errorf("the error does not say %q: %v", says, err)
-		}
-	}
-	if received, accepted := core.requests(); len(received) != 1 || len(accepted) != 0 {
-		t.Errorf("received %d, accepted %d, want the one refused", len(received), len(accepted))
-	}
-	classical, err := New(Config{Address: srv.URL, SigningKey: vectorPrivate, SignatureScheme: SignatureEd25519})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := classical.Read(ctx, "GetVersion", nil, &v); err != nil || v.Version != vectorPublic {
-		t.Fatalf("Ed25519 alone: %v", err)
-	}
-
-	// A proxy dropping the header, in front of a Core which takes
-	// hybrid signatures.
-	core.old = false
 	dropping := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("X-Api-Pq-Public-Key")
 		r.Host = srv.Listener.Addr().String()
@@ -445,33 +397,43 @@ func TestCoreBeforePostQuantum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var v Version
 	err = behind.Read(ctx, "GetVersion", nil, &v)
-	if err == nil || IsHybridSignatureRefused(err) || !strings.Contains(err.Error(), "X-Api-Pq-Public-Key header did not reach") ||
-		strings.Contains(err.Error(), "signature_scheme") {
-		t.Errorf("the header dropped: %v", err)
+	var apiErr *Error
+	if !IsPostQuantumHeaderLost(err) || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+		t.Fatalf("the header dropped: %v", err)
+	}
+	for _, says := range []string{"X-Api-Pq-Public-Key header did not reach Cicada Core", "(a proxy) drops it",
+		"Let the header through", "X-API-SIGNATURE is not a signature (64 bytes, base64)", "which comes with X-API-PQ-PUBLIC-KEY"} {
+		if !strings.Contains(err.Error(), says) {
+			t.Errorf("the error does not say %q: %v", says, err)
+		}
+	}
+	if received, accepted := core.requests(); len(received) != 1 || len(accepted) != 0 {
+		t.Errorf("received %d, accepted %d, want the one refused", len(received), len(accepted))
+	}
+	if got := core.enrolledAs(vectorPublic); got != "" {
+		t.Errorf("enrolled by a refused request: %q", got)
 	}
 }
 
-// TestSchemeRefusals checks which refusals the client explains, by the
-// scheme it signs with: a hybrid signature refused by a Core from
-// before them (or without the header it comes with), and the Ed25519
-// signature alone refused for an enrolled key. Any other error, and
-// these for the other scheme or another credential, pass unchanged.
-func TestSchemeRefusals(t *testing.T) {
+// TestHeaderLostRefusal checks which refusal the client explains: a
+// signed request refused because its X-Api-Pq-Public-Key header did not
+// arrive. Any other error, and that one for another credential, pass
+// unchanged.
+func TestHeaderLostRefusal(t *testing.T) {
 	unauthorized := func(message string) error {
 		return &Error{Status: http.StatusUnauthorized, Error_: message}
 	}
 	const (
-		old      = "X-API-SIGNATURE is not a signature (64 bytes, base64)"
-		lost     = old + ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
-		required = "A post-quantum signature is required: this key is registered with its post-quantum key (or signed with it before), a request signed with the Ed25519 key alone is no longer taken. Sign with a client which makes both signatures"
-		other    = "Invalid client credentials"
+		malformed = "X-API-SIGNATURE is not a signature (64 bytes, base64)"
+		lost      = malformed + ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
+		other     = "Invalid client credentials"
 	)
 	clients := map[string]*Client{}
 	for name, cfg := range map[string]Config{
-		"hybrid":  {Address: "https://x", SigningKey: vectorPrivate},
-		"ed25519": {Address: "https://x", SigningKey: vectorPrivate, SignatureScheme: SignatureEd25519},
-		"api key": {Address: "https://x", ApiKey: "k", ApiSecret: "s"},
+		"signing key": {Address: "https://x", SigningKey: vectorPrivate},
+		"api key":     {Address: "https://x", ApiKey: "k", ApiSecret: "s"},
 	} {
 		c, err := New(cfg)
 		if err != nil {
@@ -479,24 +441,21 @@ func TestSchemeRefusals(t *testing.T) {
 		}
 		clients[name] = c
 	}
+	const explained = "did not reach Cicada Core"
 	for _, c := range []struct {
 		client string
 		err    error
 		says   string // "" for the error unchanged
 	}{
-		{"hybrid", unauthorized(old), "from before post-quantum signatures"},
-		{"hybrid", fmt.Errorf("x: %w", unauthorized(old)), "from before post-quantum signatures"},
-		{"hybrid", unauthorized(lost), "did not reach Cicada Core"},
-		{"hybrid", unauthorized(required), ""},
-		{"hybrid", unauthorized(other), ""},
-		{"hybrid", &Error{Status: http.StatusBadRequest, Error_: old}, ""},
-		{"ed25519", unauthorized(required), "Remove `signature_scheme`"},
-		{"ed25519", unauthorized(old), ""},
-		{"ed25519", unauthorized(other), ""},
-		{"api key", unauthorized(old), ""},
-		{"api key", unauthorized(required), ""},
+		{"signing key", unauthorized(lost), explained},
+		{"signing key", fmt.Errorf("x: %w", unauthorized(lost)), explained},
+		{"signing key", unauthorized(malformed), ""},
+		{"signing key", unauthorized(other), ""},
+		{"signing key", &Error{Status: http.StatusBadRequest, Error_: lost}, ""},
+		{"api key", unauthorized(lost), ""},
+		{"api key", unauthorized(other), ""},
 	} {
-		got := clients[c.client].schemeRefusal(c.err)
+		got := clients[c.client].headerLost(c.err)
 		switch {
 		case c.says == "" && got != c.err:
 			t.Errorf("%s, %v: changed to %v", c.client, c.err, got)
@@ -508,28 +467,8 @@ func TestSchemeRefusals(t *testing.T) {
 			t.Errorf("%s, %v: no longer an *Error", c.client, c.err)
 		}
 	}
-	if !IsHybridSignatureRefused(unauthorized(old)) || IsHybridSignatureRefused(unauthorized(lost)) ||
-		!IsPostQuantumSignatureRequired(unauthorized(required)) || IsPostQuantumSignatureRequired(unauthorized(other)) ||
-		IsHybridSignatureRefused(&Error{Status: http.StatusForbidden, Error_: old}) {
-		t.Error("the refusals are told apart wrongly")
-	}
-}
-
-// TestSignatureSchemeConfig checks the schemes a client takes: hybrid
-// (also for none), ed25519, nothing else.
-func TestSignatureSchemeConfig(t *testing.T) {
-	for scheme, want := range map[SignatureScheme]SignatureScheme{
-		"": SignatureHybrid, "hybrid": SignatureHybrid, "ed25519": SignatureEd25519,
-		"Hybrid": "", "ED25519": "", "mldsa": "", " hybrid": "",
-	} {
-		c, err := New(Config{Address: "https://x", SigningKey: vectorPrivate, SignatureScheme: scheme})
-		switch {
-		case want == "" && err == nil:
-			t.Errorf("%q: taken", scheme)
-		case want == "" && !strings.Contains(err.Error(), "signature_scheme must be"):
-			t.Errorf("%q: %v", scheme, err)
-		case want != "" && (err != nil || c.SignatureScheme() != want):
-			t.Errorf("%q: %v, want %q", scheme, err, want)
-		}
+	if !IsPostQuantumHeaderLost(unauthorized(lost)) || IsPostQuantumHeaderLost(unauthorized(malformed)) ||
+		IsPostQuantumHeaderLost(unauthorized(other)) || IsPostQuantumHeaderLost(&Error{Status: http.StatusForbidden, Error_: lost}) {
+		t.Error("the refusal is told apart wrongly")
 	}
 }
