@@ -235,7 +235,7 @@ pub fn http_address(address: &str) -> String {
 /// Core enrolls a key with the ML-DSA-65 key of its first request
 /// signed with both (unless it was registered with its fingerprint,
 /// [hybrid_public_key]): from then on it takes the key's requests
-/// signed with both alone (`post_quantum_signatures`).
+/// signed with both alone (`signed_request_post_quantum_signatures`).
 pub fn signed_request_headers(
   keys: &EncodedKeyPair,
   host: &str,

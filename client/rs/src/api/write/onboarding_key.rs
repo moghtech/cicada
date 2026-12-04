@@ -149,7 +149,7 @@ crate::redact::debug_redacting!(CreateOnboardingKeyResponse {
   request_body(content = UpdateOnboardingKey),
   responses(
     (status = 200, description = "The updated onboarding key", body = UpdateOnboardingKeyResponse),
-    (status = 400, description = "An invalid public key, post-quantum fingerprint, whitelist entry or rule, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), or a field a key pair does not take", body = mogh_error::Serror),
+    (status = 400, description = "An invalid public key, post-quantum fingerprint, whitelist entry or rule, a key without its fingerprint where Core takes enrolled keys only (signed_request_post_quantum_signatures = required), or a field a key pair does not take", body = mogh_error::Serror),
     (status = 403, description = "Needs onboarding_key:update on the key, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
     (status = 409, description = "The public key is in use by another credential, or is the key's own given with another post-quantum fingerprint than the one it is enrolled with", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

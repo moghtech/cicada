@@ -13,10 +13,10 @@
 //! test has a [World] of its own by number.
 //!
 //! Its credentials are enrolled with their post-quantum key as Core's
-//! are (`post_quantum_signatures = "enrolled"`): registered with
-//! their fingerprint (`<public key>.<fingerprint>`), or by their first
-//! request signed with both keys, and refused from then on the
-//! requests not signed with that key.
+//! are (`signed_request_post_quantum_signatures = "enrolled"`):
+//! registered with their fingerprint (`<public key>.<fingerprint>`),
+//! or by their first request signed with both keys, and refused from
+//! then on the requests not signed with that key.
 
 use std::{
   collections::{HashMap, VecDeque},

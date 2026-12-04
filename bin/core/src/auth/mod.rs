@@ -1836,8 +1836,8 @@ impl AuthImpl for CicadaAuthImpl {
     core_config().signed_request_timestamp_tolerance_ms
   }
 
-  /// `post_quantum_signatures` (default `enrolled`): for every
-  /// credential which signs requests, users' signing keys
+  /// `signed_request_post_quantum_signatures` (default `enrolled`):
+  /// for every credential which signs requests, users' signing keys
   /// ([signing_key::find_verify_signing_key], and the auth server's
   /// own create: whether a generated key is stored enrolled) as well
   /// as device, onboarding and recovery keys

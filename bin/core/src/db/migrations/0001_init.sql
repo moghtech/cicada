@@ -1048,12 +1048,12 @@ CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 -- ML-DSA-65 public key: the base64 of its SHA-256. A credential
 -- with a fingerprint is enrolled. Cicada then refuses a request of
 -- the credential that the ML-DSA-65 key of the fingerprint does not
--- sign too (post_quantum_signatures sets if a request with the
--- Ed25519 signature alone is accepted). NULL is a credential that
--- is not enrolled. The first request that such a credential signs
--- with both keys enrolls it. That UPDATE only sets a NULL
--- fingerprint and never replaces one. A fingerprint is removed
--- only with its key: remove the key, and add it again.
+-- sign too (signed_request_post_quantum_signatures sets if a
+-- request with the Ed25519 signature alone is accepted). NULL is a
+-- credential that is not enrolled. The first request that such a
+-- credential signs with both keys enrolls it. That UPDATE only sets
+-- a NULL fingerprint and never replaces one. A fingerprint is
+-- removed only with its key: remove the key, and add it again.
 --
 -- The conditions of api_keys are applicable here too. A name is
 -- unique for one user. A key has an enabled flag, an expiry time,

@@ -314,9 +314,9 @@ func signedRequestHint(c *client.Client, err error) string {
 		return ""
 	case client.IsPostQuantumKeyNotRegistered(err):
 		return "\n\nCore takes only signing keys registered with the fingerprint of their post-quantum key " +
-			"(`post_quantum_signatures = \"required\"`), and the one with the public key `" + c.SigningPublicKey() +
-			"` is registered without it. Delete it on the user's profile page and create it again with its " +
-			"registration string `" + c.SigningHybridPublicKey() + "` as the public key."
+			"(`signed_request_post_quantum_signatures = \"required\"`), and the one with the public key `" +
+			c.SigningPublicKey() + "` is registered without it. Delete it on the user's profile page and create " +
+			"it again with its registration string `" + c.SigningHybridPublicKey() + "` as the public key."
 	case client.IsSignedWithAnotherPostQuantumKey(err):
 		return "\n\nThe signing key with the public key `" + c.SigningPublicKey() + "` is registered with the " +
 			"fingerprint of another post-quantum key than the one derived from `signing_key`, whose registration " +

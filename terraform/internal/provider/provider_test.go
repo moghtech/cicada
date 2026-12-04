@@ -666,13 +666,13 @@ func TestConfigureSigningKey(t *testing.T) {
 }
 
 // TestConfigurePostQuantum configures the provider with a signing key
-// against a Core under each of its `post_quantum_signatures` policies:
-// the provider signs with both keys, which enrolls the key, and each
-// refusal of the way the key is registered, or of a request whose
-// X-Api-Pq-Public-Key header got lost on the way, says what to change.
-// Core's answers to a request signed with the Ed25519 key alone, which
-// the provider never makes, are checked with one made by hand
-// (sendEd25519Alone).
+// against a Core under each of its
+// `signed_request_post_quantum_signatures` policies: the provider signs
+// with both keys, which enrolls the key, and each refusal of the way
+// the key is registered, or of a request whose X-Api-Pq-Public-Key
+// header got lost on the way, says what to change. Core's answers to a
+// request signed with the Ed25519 key alone, which the provider never
+// makes, are checked with one made by hand (sendEd25519Alone).
 func TestConfigurePostQuantum(t *testing.T) {
 	ctx := context.Background()
 	p := New("test")()
@@ -773,7 +773,7 @@ func TestConfigurePostQuantum(t *testing.T) {
 	reset("required")
 	says("not enrolled, required", configure(srv.URL), []string{
 		"status 401", "This key is registered without its post-quantum key", "registration string `" +
-			registration.String() + "`", "`post_quantum_signatures = \"required\"`", "profile page",
+			registration.String() + "`", "`signed_request_post_quantum_signatures = \"required\"`", "profile page",
 	}, "Core answers a signed request with 401 when", testSigningKey)
 	answers("Ed25519 alone, not enrolled, required", "401 "+`{"error":"`+corePQRequiredOfAll)
 	taken("required", 0, 0)

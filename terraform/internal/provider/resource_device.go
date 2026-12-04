@@ -283,7 +283,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"when it is registered as `<public key>.<fingerprint>` (in `public_keys`, by a Periphery " +
 					"rotating its key pair, or a recovery key), or by its first request " +
 					"signed with both keys. Core then takes the key's requests only signed with both keys " +
-					"(`post_quantum_signatures`, `enrolled` by default), never with another ML-DSA-65 key. Empty " +
+					"(`signed_request_post_quantum_signatures`, `enrolled` by default), never with another ML-DSA-65 key. Empty " +
 					"when none is, and when the provider's key lacks `device:read` on the device.",
 				ElementType: types.StringType,
 				Computed:    true,

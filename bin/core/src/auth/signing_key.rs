@@ -49,13 +49,13 @@ pub fn stored(key: &SigningKeyRecord) -> StoredSigningKey {
 /// (see [post_quantum]): refused (401, uncounted) where the request
 /// isn't signed with the ML-DSA-65 key the signing key is enrolled
 /// with, or not with one where Core takes only enrolled keys
-/// ([post_quantum::check], by Core's `post_quantum_signatures`). Then
-/// the key's state: 401 (uncounted) for one which is disabled or
-/// expired, by [verify_signing_key] too. Shared by the request apis
-/// and the auth management api's request authentication, which
-/// enroll a key which is not ([PostQuantumCheck::enroll]) once the
-/// request passed their checks too (the whitelists, the user
-/// enabled).
+/// ([post_quantum::check], by Core's
+/// `signed_request_post_quantum_signatures`). Then the key's state:
+/// 401 (uncounted) for one which is disabled or expired, by
+/// [verify_signing_key] too. Shared by the request apis and the auth
+/// management api's request authentication, which enroll a key which
+/// is not ([PostQuantumCheck::enroll]) once the request passed their
+/// checks too (the whitelists, the user enabled).
 pub async fn find_verify_signing_key(
   signed_by: &SignedBy,
 ) -> mogh_error::Result<(SigningKeyRecord, PostQuantumCheck)> {

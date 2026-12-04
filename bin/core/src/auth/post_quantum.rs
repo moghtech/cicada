@@ -7,26 +7,26 @@
 //! by its first request signed with both keys.
 //!
 //! [check] compares what the request proved with what is kept, by
-//! Core's `post_quantum_signatures` ([policy]; `middleware::check_post_quantum_pin`
-//! of the auth server, the table every kind goes by), right after the
-//! credential is found by its public key: before anything else is
-//! said of it, so a request whose signature doesn't count (an Ed25519
-//! signature alone for an enrolled key) learns what one with no key
-//! at all would of its state. A credential which is not enrolled is
-//! enrolled by [PostQuantumCheck::enroll], once the request passed
-//! every other check of the credential and of its owner too: one
-//! refused (outside a whitelist, disabled, expired) enrolls nothing,
-//! so a whitelist keeps whoever holds a leaked Ed25519 key from
-//! enrolling a post-quantum key of their own ahead of the
-//! credential's holder. Nor does the request of a disabled user
-//! which a route answers all the same (`/user`). Of two first
-//! requests arriving together one enrolls the credential, and the
-//! other is taken only if it proved the same key
-//! ([check_enrollment]). The auth server's replay check comes after
-//! this (`accept_signed_request`): a replay proves the key which the
-//! request it repeats enrolled, and one signed again with another
-//! post-quantum key takes the Ed25519 private key, which signs a
-//! request of its own as well.
+//! Core's `signed_request_post_quantum_signatures` ([policy];
+//! `middleware::check_post_quantum_pin` of the auth server, the table
+//! every kind goes by), right after the credential is found by its
+//! public key: before anything else is said of it, so a request whose
+//! signature doesn't count (an Ed25519 signature alone for an
+//! enrolled key) learns what one with no key at all would of its
+//! state. A credential which is not enrolled is enrolled by
+//! [PostQuantumCheck::enroll], once the request passed every other
+//! check of the credential and of its owner too: one refused (outside
+//! a whitelist, disabled, expired) enrolls nothing, so a whitelist
+//! keeps whoever holds a leaked Ed25519 key from enrolling a
+//! post-quantum key of their own ahead of the credential's holder.
+//! Nor does the request of a disabled user which a route answers all
+//! the same (`/user`). Of two first requests arriving together one
+//! enrolls the credential, and the other is taken only if it proved
+//! the same key ([check_enrollment]). The auth server's replay check
+//! comes after this (`accept_signed_request`): a replay proves the
+//! key which the request it repeats enrolled, and one signed again
+//! with another post-quantum key takes the Ed25519 private key, which
+//! signs a request of its own as well.
 
 use axum::http::StatusCode;
 use cicada_client::entities::ClientType;
@@ -38,15 +38,15 @@ use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 
 use crate::{config::core_config, db::query};
 
-/// Core's `post_quantum_signatures` (default `enrolled`), which
-/// every check reads. A test sets another one for what it runs
-/// ([TEST_POLICY]).
+/// Core's `signed_request_post_quantum_signatures` (default
+/// `enrolled`), which every check reads. A test sets another one for
+/// what it runs ([TEST_POLICY]).
 pub fn policy() -> PostQuantumSignatures {
   #[cfg(test)]
   if let Ok(policy) = TEST_POLICY.try_with(|policy| *policy) {
     return policy;
   }
-  core_config().post_quantum_signatures
+  core_config().signed_request_post_quantum_signatures
 }
 
 #[cfg(test)]
@@ -64,8 +64,8 @@ pub const FINGERPRINT_REQUIRED: &str =
 
 /// Refuses (400) a key a write leaves without a fingerprint
 /// (`post_quantum`) where Core only takes enrolled keys
-/// (`post_quantum_signatures = "required"`): it could never sign a
-/// request Core takes. As the auth server refuses such a
+/// (`signed_request_post_quantum_signatures = "required"`): it could
+/// never sign a request Core takes. As the auth server refuses such a
 /// `CreateSigningKey`.
 pub fn require_fingerprint(
   post_quantum: Option<&str>,
@@ -172,11 +172,12 @@ pub fn check_enrollment(
 
 /// Compares the ML-DSA-65 key `signed_by` proved with the fingerprint
 /// kept for the credential of `kind` it authenticates as (`pinned`),
-/// by Core's `post_quantum_signatures`: 401 (uncounted, the Ed25519
-/// signature verified) where the request isn't signed with the key
-/// the credential is enrolled with, or (`required`) with one at all,
-/// or the credential is not enrolled. See the auth server's
-/// `check_post_quantum_pin` for the table and the texts.
+/// by Core's `signed_request_post_quantum_signatures`: 401
+/// (uncounted, the Ed25519 signature verified) where the request
+/// isn't signed with the key the credential is enrolled with, or
+/// (`required`) with one at all, or the credential is not enrolled.
+/// See the auth server's `check_post_quantum_pin` for the table and
+/// the texts.
 pub fn check(
   kind: ClientType,
   pinned: Option<&str>,

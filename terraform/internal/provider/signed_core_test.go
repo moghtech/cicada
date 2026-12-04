@@ -36,8 +36,8 @@ import (
 // (check_post_quantum_pin). Its refusals are Core's.
 type coreSignatures struct {
 	mu sync.Mutex
-	// policy is Core's `post_quantum_signatures`: optional, enrolled
-	// (the default, also for "") or required.
+	// policy is Core's `signed_request_post_quantum_signatures`: optional,
+	// enrolled (the default, also for "") or required.
 	policy string
 	// enrolled is the fingerprint kept for each enrolled public key.
 	enrolled map[string]string

@@ -22,8 +22,8 @@ pub struct OnboardingKeyRecord {
   /// key set as `<public key>.<fingerprint>`; else from its first
   /// request signed with both keys. Core then takes onboarding
   /// requests signed with both keys alone
-  /// (`post_quantum_signatures`). Null for a key which is not
-  /// enrolled, and for a key bound to a trusted issuer rule.
+  /// (`signed_request_post_quantum_signatures`). Null for a key which
+  /// is not enrolled, and for a key bound to a trusted issuer rule.
   #[serde(default)]
   pub post_quantum: Option<String>,
   /// For a key bound to a trusted issuer rule: the id of the

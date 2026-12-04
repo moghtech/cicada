@@ -216,11 +216,11 @@ often with a `431`).
 
 Core enrolls a signing key for post-quantum signatures on its first request signed with both keys:
 it keeps the fingerprint of the ML-DSA-65 key (the base64 sha256 of its spki der), and from then on
-(Core's `post_quantum_signatures`, `enrolled` by default) takes the key's requests only signed with
-both keys, never with another ML-DSA-65 key. A key can also be enrolled from the start, registered as
-its registration string `<public key>.<fingerprint>` (105 characters) in place of the public key alone,
-which a Core with `post_quantum_signatures = "required"` asks of every key. With OpenSSL 3.5 or
-later, the registration string of a key you generated:
+(Core's `signed_request_post_quantum_signatures`, `enrolled` by default) takes the key's requests only
+signed with both keys, never with another ML-DSA-65 key. A key can also be enrolled from the start,
+registered as its registration string `<public key>.<fingerprint>` (105 characters) in place of the
+public key alone, which a Core with `signed_request_post_quantum_signatures = "required"` asks of every
+key. With OpenSSL 3.5 or later, the registration string of a key you generated:
 
 ```sh
 key=cicada.key

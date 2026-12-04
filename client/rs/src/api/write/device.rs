@@ -22,7 +22,7 @@ use crate::{
   request_body(content = CreateDevice),
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
-    (status = 400, description = "An invalid name, public key, post-quantum fingerprint or cidr whitelist, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), an onboarding device without a public key, or one outside its own whitelist", body = mogh_error::Serror),
+    (status = 400, description = "An invalid name, public key, post-quantum fingerprint or cidr whitelist, a key without its fingerprint where Core takes enrolled keys only (signed_request_post_quantum_signatures = required), an onboarding device without a public key, or one outside its own whitelist", body = mogh_error::Serror),
     (status = 403, description = "Needs device:create on the device's groups, or an onboarding key; public keys from a workload user, or from a session without a recent login", body = mogh_error::Serror),
     (status = 409, description = "The name or a public key is taken (a device onboarding again finds out it exists this way)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -114,7 +114,7 @@ pub type CreateDeviceResponse = DeviceRecord;
   request_body(content = UpdateDevice),
   responses(
     (status = 200, description = "The updated device", body = UpdateDeviceResponse),
-    (status = 400, description = "Empty or invalid public keys or post-quantum fingerprints, a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required), or an invalid whitelist entry", body = mogh_error::Serror),
+    (status = 400, description = "Empty or invalid public keys or post-quantum fingerprints, a key without its fingerprint where Core takes enrolled keys only (signed_request_post_quantum_signatures = required), or an invalid whitelist entry", body = mogh_error::Serror),
     (status = 403, description = "Needs device:update on the device (new public_keys: device:credential, and the device's groups granting nothing the caller lacks; on a review device new public_keys and a new delete_after_disconnect_secs are an admin's)", body = mogh_error::Serror),
     (status = 409, description = "A public key is registered to another device, or a key of the device is given with another post-quantum fingerprint than the one it is enrolled with", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -206,7 +206,7 @@ pub type UpdateDeviceResponse = DeviceRecord;
   request_body(content = AddDevicePublicKey),
   responses(
     (status = 200, description = "The updated device", body = AddDevicePublicKeyResponse),
-    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required)", body = mogh_error::Serror),
+    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (signed_request_post_quantum_signatures = required)", body = mogh_error::Serror),
     (status = 403, description = "Not a device client", body = mogh_error::Serror),
     (status = 409, description = "The key is registered to another device, or to this one with another post-quantum fingerprint", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

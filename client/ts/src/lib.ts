@@ -72,10 +72,10 @@ export type ClientType = "User" | "Device" | "OnboardingKey" | "RecoveryKey";
  * this client signed so as the first line of the `trace`) for a key
  * which is enrolled: registered with the fingerprint of its
  * post-quantum key, or by its first request signed with both keys
- * (Core's `post_quantum_signatures`). Their requests follow no
- * redirect and carry no cookies. A key which doesn't parse rejects
- * every request (`status: 1`, the reason as the `trace`, never the
- * key).
+ * (Core's `signed_request_post_quantum_signatures`). Their requests
+ * follow no redirect and carry no cookies. A key which doesn't parse
+ * rejects every request (`status: 1`, the reason as the `trace`,
+ * never the key).
  */
 export type InitOptions =
   | { type: "jwt"; params: { jwt: string } }

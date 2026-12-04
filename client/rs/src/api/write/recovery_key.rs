@@ -156,7 +156,7 @@ pub type BatchDeleteRecoveryKeysResponse = Vec<RecoveryKeyRecord>;
   request_body(content = RecoverDevice),
   responses(
     (status = 200, description = "The recovered device", body = RecoverDeviceResponse),
-    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (post_quantum_signatures = required) (the recovery key is kept)", body = mogh_error::Serror),
+    (status = 400, description = "Not an Ed25519 public key, a malformed post-quantum fingerprint, or a key without its fingerprint where Core takes enrolled keys only (signed_request_post_quantum_signatures = required) (the recovery key is kept)", body = mogh_error::Serror),
     (status = 401, description = "Unknown, consumed or expired recovery key", body = mogh_error::Serror),
     (status = 403, description = "Not a recovery key client, or the device is disabled", body = mogh_error::Serror),
     (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),

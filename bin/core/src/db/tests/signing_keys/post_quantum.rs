@@ -1,10 +1,11 @@
 //! Post-quantum signatures for every credential which signs requests
-//! (`post_quantum_signatures`, `auth::post_quantum`): users' signing
-//! keys over Core's own router, with real signatures; device,
-//! onboarding and recovery keys through `get_client_from_auth` with
-//! the keys a verified signature proved (the auth server hands
-//! nothing else); and a device onboarding, rotating its key and
-//! recovering with the real Rust client against this Core over http.
+//! (`signed_request_post_quantum_signatures`, `auth::post_quantum`):
+//! users' signing keys over Core's own router, with real signatures;
+//! device, onboarding and recovery keys through
+//! `get_client_from_auth` with the keys a verified signature proved
+//! (the auth server hands nothing else); and a device onboarding,
+//! rotating its key and recovering with the real Rust client against
+//! this Core over http.
 //!
 //! For each kind: a key registered with its fingerprint (or made by
 //! Core) is enrolled from the start, one registered without it is
@@ -103,7 +104,8 @@ fn forged(keys: &EncodedKeyPair, other: &EncodedKeyPair) -> SignedBy {
   SignedBy::new(public(keys), Some(fingerprint(other)))
 }
 
-/// Runs `run` under the `post_quantum_signatures` of `policy`.
+/// Runs `run` under the `signed_request_post_quantum_signatures` of
+/// `policy`.
 async fn under<T>(
   policy: PostQuantumSignatures,
   run: impl Future<Output = T>,

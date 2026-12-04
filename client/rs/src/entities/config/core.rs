@@ -391,7 +391,7 @@ pub struct CoreConfig {
   /// than the enrolled one is refused.
   /// Default: `enrolled`.
   #[serde(default)]
-  pub post_quantum_signatures: PostQuantumSignatures,
+  pub signed_request_post_quantum_signatures: PostQuantumSignatures,
 
   // =================
   // = Rate Limiting =
@@ -902,7 +902,7 @@ impl Default for CoreConfig {
         default_reauthentication_window_seconds(),
       signed_request_timestamp_tolerance_ms:
         default_signed_request_timestamp_tolerance_ms(),
-      post_quantum_signatures: Default::default(),
+      signed_request_post_quantum_signatures: Default::default(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
@@ -986,7 +986,8 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
-      post_quantum_signatures: config.post_quantum_signatures,
+      signed_request_post_quantum_signatures: config
+        .signed_request_post_quantum_signatures,
       logging: super::logger::sanitized(&config.logging),
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config

@@ -31,11 +31,11 @@ pub struct SigningKeyRecord {
   /// `public_key` (the base64 of the sha256 of its spki der), when
   /// the key is enrolled: Core then takes the key's requests signed
   /// with both keys alone (the Core config's
-  /// `post_quantum_signatures`, `enrolled` by default) and refuses
-  /// one signed with another ML-DSA-65 key whatever that says. Null
-  /// for a key which is not enrolled: its first request signed with
-  /// both keys enrolls it. Set at creation when the public key is
-  /// given as `<public key>.<fingerprint>`.
+  /// `signed_request_post_quantum_signatures`, `enrolled` by default)
+  /// and refuses one signed with another ML-DSA-65 key whatever that
+  /// says. Null for a key which is not enrolled: its first request
+  /// signed with both keys enrolls it. Set at creation when the
+  /// public key is given as `<public key>.<fingerprint>`.
   #[serde(default)]
   pub post_quantum: Option<String>,
   /// Whether the signing key is enabled.

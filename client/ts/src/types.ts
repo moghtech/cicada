@@ -18,12 +18,13 @@ export interface DevicePublicKey {
 	 * `public_key`, when the key is enrolled: registered as
 	 * `<public key>.<fingerprint>`, or by its first request signed
 	 * with both keys. Core then takes the key's requests signed with
-	 * both keys alone (`post_quantum_signatures`), never one signed
-	 * with another ML-DSA-65 key. Null for a key which is not
-	 * enrolled. A write naming the key without its fingerprint keeps
-	 * it; to change it, remove the key and add it again. Where Core
-	 * takes enrolled keys only (`post_quantum_signatures =
-	 * "required"`), a write leaving a key without one is refused (400).
+	 * both keys alone (`signed_request_post_quantum_signatures`),
+	 * never one signed with another ML-DSA-65 key. Null for a key
+	 * which is not enrolled. A write naming the key without its
+	 * fingerprint keeps it; to change it, remove the key and add it
+	 * again. Where Core takes enrolled keys only
+	 * (`signed_request_post_quantum_signatures = "required"`), a write
+	 * leaving a key without one is refused (400).
 	 */
 	post_quantum?: string;
 	/** When the key was added to the device, as ISO8601 timestamp. */
@@ -1235,8 +1236,8 @@ export interface OnboardingKeyRecord {
 	 * key set as `<public key>.<fingerprint>`; else from its first
 	 * request signed with both keys. Core then takes onboarding
 	 * requests signed with both keys alone
-	 * (`post_quantum_signatures`). Null for a key which is not
-	 * enrolled, and for a key bound to a trusted issuer rule.
+	 * (`signed_request_post_quantum_signatures`). Null for a key which
+	 * is not enrolled, and for a key bound to a trusted issuer rule.
 	 */
 	post_quantum?: string;
 	/**
@@ -2035,11 +2036,11 @@ export interface SigningKeyRecord {
 	 * `public_key` (the base64 of the sha256 of its spki der), when
 	 * the key is enrolled: Core then takes the key's requests signed
 	 * with both keys alone (the Core config's
-	 * `post_quantum_signatures`, `enrolled` by default) and refuses
-	 * one signed with another ML-DSA-65 key whatever that says. Null
-	 * for a key which is not enrolled: its first request signed with
-	 * both keys enrolls it. Set at creation when the public key is
-	 * given as `<public key>.<fingerprint>`.
+	 * `signed_request_post_quantum_signatures`, `enrolled` by default)
+	 * and refuses one signed with another ML-DSA-65 key whatever that
+	 * says. Null for a key which is not enrolled: its first request
+	 * signed with both keys enrolls it. Set at creation when the
+	 * public key is given as `<public key>.<fingerprint>`.
 	 */
 	post_quantum?: string;
 	/**
