@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"testing"
@@ -117,13 +116,7 @@ func (f *fakeEnvironmentCore) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 func newEnvironmentResourceTest(t *testing.T, fake *fakeEnvironmentCore) *environmentResource {
 	t.Helper()
 	fake.t = t
-	srv := httptest.NewServer(fake)
-	t.Cleanup(srv.Close)
-	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &environmentResource{baseResource{client: c}}
+	return &environmentResource{baseResource{client: newSignedClient(t, fake)}}
 }
 
 // bodyKeys lists a request body's keys, sorted, for exact "only

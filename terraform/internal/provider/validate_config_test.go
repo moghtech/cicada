@@ -23,6 +23,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
 // A signing key pair (Ed25519, `openssl genpkey -algorithm ed25519`) as
@@ -654,11 +656,34 @@ func TestDevicePublicKeys(t *testing.T) {
 	if urlSafe == testPublicKey {
 		t.Fatal("the test key has no character of the standard alphabet alone")
 	}
+	// The registration string of the test key, `<public key>.<fingerprint>`.
+	hybrid, err := client.HybridPublicKeyOf(testSigningKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration, fingerprint := hybrid.String(), hybrid.PostQuantum
+	const notAFingerprint = "not the fingerprint of a post-quantum key"
 	for name, c := range map[string]struct {
 		key  string
 		says string // empty: accepted
 	}{
-		"ed25519 public key":     {testPublicKey, ""},
+		"ed25519 public key":   {testPublicKey, ""},
+		"registration string":  {registration, ""},
+		"another fingerprint":  {testPublicKey + ".LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=", ""},
+		"an empty fingerprint": {testPublicKey + ".", notAFingerprint},
+		"a dot alone":          {".", notAFingerprint},
+		"fingerprint unpadded": {raw(registration), notAFingerprint},
+		"fingerprint of 31 bytes": {testPublicKey + "." + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 31)),
+			notAFingerprint},
+		"fingerprint in hex":                               {testPublicKey + "." + strings.Repeat("0a", 32), notAFingerprint},
+		"fingerprint url safe":                             {testPublicKey + ".LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye-H65uG-LM=", notAFingerprint},
+		"the fingerprint first":                            {fingerprint + "." + testPublicKey, notAFingerprint},
+		"two fingerprints":                                 {registration + "." + fingerprint, "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"space before the dot":                             {testPublicKey + " ." + fingerprint, "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"pem with a fingerprint":                           {testPublicKeyPem + "." + fingerprint, "given as PEM: set the base64 line"},
+		"x25519 with a fingerprint":                        {testX25519PublicKey + "." + fingerprint, "It is an X25519 key"},
+		"private key with a fingerprint":                   {testSigningKey + "." + fingerprint, "It is a private key"},
+		"registration string with a line break at the end": {registration + "\n", "leading or trailing whitespace"},
 		"pem":                    {testPublicKeyPem[:len(testPublicKeyPem)-1], "given as PEM: set the base64 line"},
 		"pem without its breaks": {strings.ReplaceAll(testPublicKeyPem, "\n", ""), "given as PEM: set the base64 line"},
 		"x25519 public key":      {testX25519PublicKey, "It is an X25519 key: a device key is an Ed25519 key"},
@@ -722,18 +747,24 @@ func TestDevicePublicKeys(t *testing.T) {
 		keys   tftypes.Value
 		errors int
 	}{
-		"one key":             {tfStringSet(testPublicKey), 0},
-		"two keys":            {tfStringSet(testPublicKey, "MCowBQYDK2VwAyEAguc/Q4Sb3wR0JOhnLUH/b2HzO4FcCJ4Q5Ewv2meJyN4="), 0},
-		"an unknown key":      {withUnknown, 0},
-		"unknown keys":        {unknownKeys, 0},
-		"a pem":               {tfStringSet(testPublicKeyPem[:len(testPublicKeyPem)-1]), 1},
-		"a padded key":        {tfStringSet(testPublicKey + "\n"), 1},
-		"an x25519 key":       {tfStringSet(testPublicKey, testX25519PublicKey), 1},
-		"a private key":       {tfStringSet(testSigningKey), 1},
-		"a key and a comment": {tfStringSet(testPublicKey + " device"), 1},
-		"two bad keys":        {tfStringSet(testX25519PublicKey, "n0t-a-k3y"), 2},
-		"an empty entry":      {tfStringSet(""), 1},
-		"no key":              {tfStringSet(), 1},
+		"one key":               {tfStringSet(testPublicKey), 0},
+		"a registration string": {tfStringSet(registration), 0},
+		"two registration strings": {tfStringSet(registration,
+			"MCowBQYDK2VwAyEAguc/Q4Sb3wR0JOhnLUH/b2HzO4FcCJ4Q5Ewv2meJyN4=."+fingerprint), 0},
+		"a key and its registration string": {tfStringSet(testPublicKey, registration), 1},
+		"a key with two fingerprints":       {tfStringSet(registration, testPublicKey+".LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM="), 1},
+		"a bad fingerprint":                 {tfStringSet(testPublicKey + ".AAAA"), 1},
+		"two keys":                          {tfStringSet(testPublicKey, "MCowBQYDK2VwAyEAguc/Q4Sb3wR0JOhnLUH/b2HzO4FcCJ4Q5Ewv2meJyN4="), 0},
+		"an unknown key":                    {withUnknown, 0},
+		"unknown keys":                      {unknownKeys, 0},
+		"a pem":                             {tfStringSet(testPublicKeyPem[:len(testPublicKeyPem)-1]), 1},
+		"a padded key":                      {tfStringSet(testPublicKey + "\n"), 1},
+		"an x25519 key":                     {tfStringSet(testPublicKey, testX25519PublicKey), 1},
+		"a private key":                     {tfStringSet(testSigningKey), 1},
+		"a key and a comment":               {tfStringSet(testPublicKey + " device"), 1},
+		"two bad keys":                      {tfStringSet(testX25519PublicKey, "n0t-a-k3y"), 2},
+		"an empty entry":                    {tfStringSet(""), 1},
+		"no key":                            {tfStringSet(), 1},
 	} {
 		config, err := tfprotov6.NewDynamicValue(typ, rawObject(t, typ, map[string]tftypes.Value{"name": tfString("device"), "public_keys": c.keys}))
 		if err != nil {

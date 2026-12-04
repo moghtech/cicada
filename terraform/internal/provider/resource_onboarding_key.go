@@ -38,10 +38,13 @@ func newOnboardingKeyResource() resource.Resource { return &onboardingKeyResourc
 type onboardingKeyResource struct{ baseResource }
 
 type onboardingKeyModel struct {
-	Id                  types.String `tfsdk:"id"`
-	Name                types.String `tfsdk:"name"`
-	PrivateKey          types.String `tfsdk:"private_key"`
-	PublicKey           types.String `tfsdk:"public_key"`
+	Id         types.String `tfsdk:"id"`
+	Name       types.String `tfsdk:"name"`
+	PrivateKey types.String `tfsdk:"private_key"`
+	PublicKey  types.String `tfsdk:"public_key"`
+	// PostQuantum is the fingerprint of the key's ML-DSA-65 key once it
+	// is enrolled for post-quantum signatures, null until then.
+	PostQuantum         types.String `tfsdk:"post_quantum"`
 	Enabled             types.Bool   `tfsdk:"enabled"`
 	Expires             types.Int64  `tfsdk:"expires"`
 	ExpiresAt           types.String `tfsdk:"expires_at"`
@@ -65,6 +68,7 @@ func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKe
 	m.Id = types.StringValue(k.Id)
 	m.Name = types.StringValue(k.Name)
 	m.PublicKey = types.StringValue(k.PublicKey)
+	m.PostQuantum = stringPtrValue(k.PostQuantum)
 	m.Enabled = types.BoolValue(k.Enabled)
 	m.ExpiresAt = stringPtrValue(k.ExpiresAt)
 	m.Expires = expiresValue(k.ExpiresAt, m.Expires, diags)
@@ -149,6 +153,17 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"public_key": schema.StringAttribute{
 				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which onboarding " +
 					"requests are verified with. Empty for a key bound to a trusted issuer rule (`issuer_id`).",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"post_quantum": schema.StringAttribute{
+				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
+					"private key: `public_key` and it make the key's registration string " +
+					"(`<public key>.<fingerprint>`). Core enrolls the keys it generates or derives from a given " +
+					"private key at creation, and then takes onboarding requests only signed with both keys, as a " +
+					"Periphery with post-quantum signatures signs them. Null for a key which is not enrolled (one " +
+					"created before Core took post-quantum signatures, until its first request signed with both " +
+					"keys) and for a key bound to a trusted issuer rule.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -421,8 +436,15 @@ func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateR
 		res.Diagnostics.AddError("Failed to update onboarding key", err.Error())
 		return
 	}
+	plannedPostQuantum := plan.PostQuantum
 	plan.fromApi(ctx, &key, &res.Diagnostics)
 	plan.PrivateKey = state.PrivateKey
+	if !plannedPostQuantum.IsUnknown() {
+		// Planned from state (null for a key which was not enrolled),
+		// so the applied state must hold it: an enrollment by a request
+		// that landed meanwhile shows up at the next refresh.
+		plan.PostQuantum = plannedPostQuantum
+	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 

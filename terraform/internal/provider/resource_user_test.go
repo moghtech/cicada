@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"testing"
@@ -72,7 +71,7 @@ func TestUserUpdateElevation(t *testing.T) {
 		CreatedAt:     "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-02T00:00:00Z",
 	}
 	var body map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := newSignedClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/write/UpdateUser" {
 			t.Errorf("unexpected request path %s", r.URL.Path)
 		}
@@ -91,12 +90,6 @@ func TestUserUpdateElevation(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(stored)
 	}))
-	defer srv.Close()
-
-	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	r := &userResource{baseResource{client: c}}
 
 	update := func(t *testing.T, prior, planned userModel) userModel {
@@ -166,7 +159,7 @@ func TestUserCreateElevation(t *testing.T) {
 	s := userSchema(ctx, t)
 
 	var body map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := newSignedClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body = nil
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		admin, _ := body["admin"].(bool)
@@ -176,12 +169,6 @@ func TestUserCreateElevation(t *testing.T) {
 			CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
 		})
 	}))
-	defer srv.Close()
-
-	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	r := &userResource{baseResource{client: c}}
 
 	for _, admin := range []bool{true, false} {

@@ -33,8 +33,11 @@ type recoveryKeyModel struct {
 	Device     types.String `tfsdk:"device"`
 	PrivateKey types.String `tfsdk:"private_key"`
 	PublicKey  types.String `tfsdk:"public_key"`
-	Expires    types.Int64  `tfsdk:"expires"`
-	ExpiresAt  types.String `tfsdk:"expires_at"`
+	// PostQuantum is the fingerprint of the key's ML-DSA-65 key once it
+	// is enrolled for post-quantum signatures, null until then.
+	PostQuantum types.String `tfsdk:"post_quantum"`
+	Expires     types.Int64  `tfsdk:"expires"`
+	ExpiresAt   types.String `tfsdk:"expires_at"`
 	// ConsumedAt is when the key gave its device a key pair, null
 	// while it is unused: the device's Periphery uses it, not Terraform.
 	ConsumedAt types.String `tfsdk:"consumed_at"`
@@ -47,6 +50,7 @@ func (m *recoveryKeyModel) fromApi(k *client.RecoveryKey, diags *diag.Diagnostic
 	m.Id = types.StringValue(k.Id)
 	m.Device = types.StringValue(k.Device)
 	m.PublicKey = types.StringValue(k.PublicKey)
+	m.PostQuantum = stringPtrValue(k.PostQuantum)
 	m.ExpiresAt = stringPtrValue(k.ExpiresAt)
 	m.Expires = expiresValue(k.ExpiresAt, m.Expires, diags)
 	m.ConsumedAt = stringPtrValue(k.ConsumedAt)
@@ -102,6 +106,15 @@ func (r *recoveryKeyResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"public_key": schema.StringAttribute{
 				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which the recovery " +
 					"request is verified with.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"post_quantum": schema.StringAttribute{
+				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
+					"private key. Core enrolls the recovery keys it generates at creation, and then takes the " +
+					"recovery request only signed with both keys, as a Periphery with post-quantum signatures " +
+					"signs it. Null for a key which is not enrolled (one created before Core took post-quantum " +
+					"signatures).",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},

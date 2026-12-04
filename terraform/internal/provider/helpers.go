@@ -580,16 +580,19 @@ func validateCicadaAuth(credentialId, jwtPath types.String, input secretInput, d
 // devicePublicKey checks an element of a device's `public_keys`: an
 // Ed25519 public key in the form Core stores it in and reports it
 // back, the base64 of its SPKI der (60 characters starting
-// `MCowBQYDK2VwAyEA`). Core takes PEM as well, trims the key and
-// stores this form, which would leave the applied set out of step with
-// the planned one, and answers anything else with 400. An element gets
-// one refusal, which never repeats the value: it may be a private key,
-// given by mistake.
+// `MCowBQYDK2VwAyEA`), optionally followed by the fingerprint of its
+// ML-DSA-65 key (`<public key>.<fingerprint>`, the fingerprint the
+// strict base64 of 32 bytes: 44 characters). Core takes PEM as well,
+// trims the key and stores this form, which would leave the applied
+// set out of step with the planned one, and answers anything else with
+// 400. An element gets one refusal, which never repeats the value: it
+// may be a private key, given by mistake.
 type devicePublicKey struct{}
 
 // devicePublicKeyForm is the form a device public key is given in.
 const devicePublicKeyForm = "must be an Ed25519 public key as the base64 of its SPKI der (60 characters " +
-	"starting `" + ed25519SpkiPrefix + "`)"
+	"starting `" + ed25519SpkiPrefix + "`), optionally followed by the fingerprint of its post-quantum key " +
+	"(`<public key>.<fingerprint>`, 105 characters)"
 
 func (devicePublicKey) Description(context.Context) string {
 	return devicePublicKeyForm + ". Whether its bytes are a key (a point of the curve) is checked by Core, " +
@@ -611,11 +614,17 @@ func (v devicePublicKey) ValidateString(ctx context.Context, req validator.Strin
 	refuse := func(detail string) {
 		res.Diagnostics.AddAttributeError(req.Path, "Invalid device public key", detail)
 	}
-	der, err := base64.StdEncoding.Strict().DecodeString(key)
-	switch private := client.CheckSigningKey(trimmed); {
-	case private == nil || errors.Is(private, client.ErrX25519Key):
+	publicKey, fingerprint := splitDeviceKey(key)
+	hybrid := publicKey != key
+	der, err := base64.StdEncoding.Strict().DecodeString(publicKey)
+	private := func(key string) bool {
+		err := client.CheckSigningKey(strings.TrimSpace(key))
+		return err == nil || errors.Is(err, client.ErrX25519Key)
+	}
+	switch {
+	case private(trimmed) || (hybrid && private(publicKey)):
 		refuse("It is a private key: `public_keys` takes the public key, as `openssl pkey -in device.key " +
-			"-pubout` prints it.")
+			"-pubout` prints it, or its registration string `<public key>.<fingerprint>`.")
 	case strings.HasPrefix(trimmed, "-----BEGIN"):
 		refuse("The key is given as PEM: set the base64 line between its BEGIN and END lines alone. Core " +
 			"stores the key in that form, so the PEM would read as changed after the apply.")
@@ -624,9 +633,50 @@ func (v devicePublicKey) ValidateString(ctx context.Context, req validator.Strin
 	case key != trimmed:
 		refuse("The key has leading or trailing whitespace (a line break, when it is read with `file()`), " +
 			"which Core trims: the stored key would read as changed after the apply. Wrap it in `trimspace()`.")
-	case err != nil || len(key) != 60 || len(der) != 44 || !strings.HasPrefix(key, ed25519SpkiPrefix):
+	case hybrid && client.CheckFingerprint(fingerprint) != nil:
+		refuse("The part after the last `.` is not the fingerprint of a post-quantum key: a registration " +
+			"string is `<public key>.<fingerprint>`, the fingerprint the base64 of 32 bytes (44 characters " +
+			"ending in `=`).")
+	case err != nil || len(publicKey) != 60 || len(der) != 44 || !strings.HasPrefix(publicKey, ed25519SpkiPrefix):
 		refuse("A device public key " + devicePublicKeyForm + ", eg. the line `openssl pkey -in device.key " +
 			"-pubout` prints between BEGIN and END.")
+	}
+}
+
+// distinctDeviceKeys refuses a device's `public_keys` naming the same
+// Ed25519 key twice: with and without the fingerprint of its
+// post-quantum key, or with two. Core stores the key once (refusing
+// two fingerprints with 400), which a set naming it twice would read
+// as changed after every apply.
+type distinctDeviceKeys struct{}
+
+func (distinctDeviceKeys) Description(context.Context) string {
+	return "each public key given once, with or without its fingerprint"
+}
+
+func (v distinctDeviceKeys) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (distinctDeviceKeys) ValidateSet(_ context.Context, req validator.SetRequest, res *validator.SetResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := map[string]bool{}
+	for _, element := range req.ConfigValue.Elements() {
+		s, ok := element.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		publicKey, _ := splitDeviceKey(s.ValueString())
+		if seen[publicKey] {
+			res.Diagnostics.AddAttributeError(req.Path, "Device public key given twice",
+				"Two of the configured keys are the same public key, with and without the fingerprint of its "+
+					"post-quantum key or with two: give each key once, as `<public key>.<fingerprint>` or "+
+					"`<public key>`.")
+			return
+		}
+		seen[publicKey] = true
 	}
 }
 
@@ -1314,6 +1364,17 @@ func stringSetValue(ctx context.Context, items []string, diags *diag.Diagnostics
 		items = []string{}
 	}
 	v, d := types.SetValueFrom(ctx, types.StringType, items)
+	diags.Append(d...)
+	return v
+}
+
+// stringMapValue converts a map of strings to a framework map (never
+// null).
+func stringMapValue(ctx context.Context, items map[string]string, diags *diag.Diagnostics) types.Map {
+	if items == nil {
+		items = map[string]string{}
+	}
+	v, d := types.MapValueFrom(ctx, types.StringType, items)
 	diags.Append(d...)
 	return v
 }

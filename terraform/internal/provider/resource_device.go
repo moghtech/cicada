@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -40,12 +41,15 @@ type deviceModel struct {
 	// configuration when the configuration changes. The keys the
 	// device holds are CurrentPublicKeys, which a key rotation and a
 	// recovery key change on their own.
-	PublicKeys        types.Set   `tfsdk:"public_keys"`
-	CurrentPublicKeys types.Set   `tfsdk:"current_public_keys"`
-	Enabled           types.Bool  `tfsdk:"enabled"`
-	Groups            types.Set   `tfsdk:"groups"`
-	CidrWhitelist     types.Set   `tfsdk:"cidr_whitelist"`
-	KeyMaxAgeSecs     types.Int64 `tfsdk:"key_max_age_secs"`
+	PublicKeys        types.Set `tfsdk:"public_keys"`
+	CurrentPublicKeys types.Set `tfsdk:"current_public_keys"`
+	// CurrentPostQuantum maps each of CurrentPublicKeys enrolled for
+	// post-quantum signatures to the fingerprint of its ML-DSA-65 key.
+	CurrentPostQuantum types.Map   `tfsdk:"current_post_quantum"`
+	Enabled            types.Bool  `tfsdk:"enabled"`
+	Groups             types.Set   `tfsdk:"groups"`
+	CidrWhitelist      types.Set   `tfsdk:"cidr_whitelist"`
+	KeyMaxAgeSecs      types.Int64 `tfsdk:"key_max_age_secs"`
 	// DeleteAfterDisconnectSecs is how long the device may be gone
 	// before Core deletes it; 0 keeps it.
 	DeleteAfterDisconnectSecs types.Int64  `tfsdk:"delete_after_disconnect_secs"`
@@ -60,6 +64,7 @@ func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag
 	m.Id = types.StringValue(d.Id)
 	m.Name = types.StringValue(d.Name)
 	m.CurrentPublicKeys = stringSetValue(ctx, d.PublicKeyStrings(), diags)
+	m.CurrentPostQuantum = stringMapValue(ctx, d.PostQuantumFingerprints(), diags)
 	m.Enabled = types.BoolValue(d.Enabled)
 	m.Groups = stringSetValue(ctx, d.Groups, diags)
 	m.CidrWhitelist = stringSetValue(ctx, d.CidrWhitelist, diags)
@@ -72,17 +77,98 @@ func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag
 // sendsDeviceKeys reports whether an update sets the device's keys to
 // the planned `public_keys`: the configuration changed them (state
 // holds the ones configured before, null for none), to keys other than
-// the ones the device holds. UpdateDevice replaces the whole key list,
-// and a Periphery rotating its key pair changes that list in Core
-// while the configuration stays as it is. Sent with an unrelated
-// change, the configured keys would drop the rotated key (locking the
-// device out) and restore the retired one, so only a change of the
-// configuration sends them. Keys the device already holds need no
-// request: `device:credential` stays out of it, and a rotation landing
-// between the refresh and the apply is kept.
+// the ones the device holds (deviceHoldsKeys). UpdateDevice replaces
+// the whole key list, and a Periphery rotating its key pair changes
+// that list in Core while the configuration stays as it is. Sent with
+// an unrelated change, the configured keys would drop the rotated key
+// (locking the device out) and restore the retired one, so only a
+// change of the configuration sends them. Keys the device already
+// holds need no request: `device:credential` stays out of it, and a
+// rotation landing between the refresh and the apply is kept.
 func sendsDeviceKeys(planned types.Set, state *deviceModel) bool {
 	return !planned.IsNull() && !planned.IsUnknown() &&
-		!planned.Equal(state.PublicKeys) && !planned.Equal(state.CurrentPublicKeys)
+		!planned.Equal(state.PublicKeys) && !deviceHoldsKeys(planned, state)
+}
+
+// deviceHoldsKeys reports whether the device holds the configured keys
+// already: their Ed25519 keys are the ones it holds
+// (`current_public_keys`), and each configured with the fingerprint of
+// its ML-DSA-65 key (`<public key>.<fingerprint>`) is enrolled with
+// that one (`current_post_quantum`). A key configured without one
+// matches whether it is enrolled or not: Core keeps a stored
+// fingerprint through a write naming the key alone.
+func deviceHoldsKeys(planned types.Set, state *deviceModel) bool {
+	held := heldDeviceKeys(state)
+	configured := map[string]bool{}
+	for _, key := range planned.Elements() {
+		s, ok := key.(types.String)
+		if !ok || s.IsUnknown() {
+			return false
+		}
+		publicKey, fingerprint := splitDeviceKey(s.ValueString())
+		if !held[publicKey] || (fingerprint != "" && enrolledFingerprint(state, publicKey) != fingerprint) {
+			return false
+		}
+		configured[publicKey] = true
+	}
+	return len(configured) == len(held)
+}
+
+// deviceKeyChanges sorts what setting the planned keys does to the
+// keys the device holds: whether it replaces any (a key added or
+// removed: the Ed25519 keys differ), which keys it enrolls (a key the
+// device holds, not enrolled, configured with a fingerprint), and
+// which ones Core refuses (409): a key the device holds, enrolled with
+// another fingerprint than the configured one.
+func deviceKeyChanges(planned types.Set, state *deviceModel) (replaces, enrolls, conflicts bool) {
+	held := heldDeviceKeys(state)
+	configured := map[string]bool{}
+	for _, key := range planned.Elements() {
+		s, _ := key.(types.String)
+		publicKey, fingerprint := splitDeviceKey(s.ValueString())
+		configured[publicKey] = true
+		enrolled := enrolledFingerprint(state, publicKey)
+		switch {
+		case !held[publicKey]:
+			replaces = true
+		case fingerprint != "" && enrolled == "":
+			enrolls = true
+		case fingerprint != "" && enrolled != fingerprint:
+			conflicts = true
+		}
+	}
+	return replaces || len(configured) != len(held), enrolls, conflicts
+}
+
+// heldDeviceKeys are the keys the device holds (`current_public_keys`).
+func heldDeviceKeys(state *deviceModel) map[string]bool {
+	held := map[string]bool{}
+	for _, key := range state.CurrentPublicKeys.Elements() {
+		if s, ok := key.(types.String); ok {
+			held[s.ValueString()] = true
+		}
+	}
+	return held
+}
+
+// enrolledFingerprint is the fingerprint the device's key is enrolled
+// with (`current_post_quantum`), "" while it is not.
+func enrolledFingerprint(state *deviceModel, publicKey string) string {
+	if fingerprint, ok := state.CurrentPostQuantum.Elements()[publicKey].(types.String); ok {
+		return fingerprint.ValueString()
+	}
+	return ""
+}
+
+// splitDeviceKey splits a configured device key into its Ed25519
+// public key and the fingerprint of its ML-DSA-65 key, "" when it is
+// given without one: `<public key>.<fingerprint>` is split at the last
+// `.`, as Core splits it (base64 has no `.`).
+func splitDeviceKey(key string) (publicKey, fingerprint string) {
+	if i := strings.LastIndex(key, "."); i >= 0 {
+		return key[:i], key[i+1:]
+	}
+	return key, ""
 }
 
 // knownDeviceKeys reports whether the planned `public_keys` are settled
@@ -149,10 +235,19 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"key pair its Periphery generates. When set, at least one, each an Ed25519 public key as the base64 of " +
 					"its SPKI der: 60 characters starting `MCowBQYDK2VwAyEA`, the line `openssl pkey -in device.key " +
 					"-pubout` prints between BEGIN and END (checked at plan time; the PEM itself is refused, as Core " +
-					"stores this form). Never reuse an onboarding key's public key: every holder of its private key " +
-					"(which each onboarding Periphery is handed) would authenticate as this device. " +
+					"stores this form). Each may be followed by the fingerprint of the post-quantum (ML-DSA-65) key " +
+					"derived from its private key, as its registration string `<public key>.<fingerprint>` (105 " +
+					"characters, see the provider's README for how to get it): the key is then enrolled from the " +
+					"start, and Core takes its requests only signed with both keys, as a Periphery with post-quantum " +
+					"signatures signs them (`current_post_quantum`). A key given without its fingerprint is enrolled " +
+					"by its first request signed with both keys. Never reuse an onboarding key's public key: every " +
+					"holder of its private key (which each onboarding Periphery is handed) would authenticate as this " +
+					"device. " +
 					"The keys are sent when the device is created, and again only when the configuration changes them: " +
-					"they then replace the keys the device holds (the plan warns), unless it holds exactly them already. " +
+					"they then replace the keys the device holds (the plan warns), unless it holds exactly them already " +
+					"(each configured fingerprint the one its key is enrolled with: a key configured without one " +
+					"keeps its enrollment). Core refuses (409) a fingerprint other than the one a key is enrolled " +
+					"with: to change it, the key leaves the device and is added again. " +
 					"A recovery key, and a Periphery rotating its own key pair (`key_rotation_interval`, and every " +
 					"device with a nonzero `key_max_age_secs`), change the keys in Cicada, which is no change of the " +
 					"configuration: no apply sets those keys back, and `current_public_keys` reports them. Removing " +
@@ -169,6 +264,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators: []validator.Set{
 					setvalidator.SizeAtLeast(1),
 					setvalidator.ValueStringsAre(devicePublicKey{}),
+					distinctDeviceKeys{},
 				},
 			},
 			"current_public_keys": schema.SetAttribute{
@@ -178,6 +274,17 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"which no recovery key was used for yet, and when the provider's key lacks `device:read` on the " +
 					"device: the provider then cannot tell that the device holds the configured keys already, and " +
 					"sends every change of `public_keys`.",
+				ElementType: types.StringType,
+				Computed:    true,
+			},
+			"current_post_quantum": schema.MapAttribute{
+				MarkdownDescription: "The device's keys enrolled for post-quantum signatures: each of " +
+					"`current_public_keys` which is, mapped to the fingerprint of its ML-DSA-65 key. A key is enrolled " +
+					"when it is registered as `<public key>.<fingerprint>` (in `public_keys`, by a Periphery with " +
+					"post-quantum signatures rotating its key pair, or a recovery key), or by its first request " +
+					"signed with both keys. Core then takes the key's requests only signed with both keys " +
+					"(`post_quantum_signatures`, `enrolled` by default), never with another ML-DSA-65 key. Empty " +
+					"when none is, and when the provider's key lacks `device:read` on the device.",
 				ElementType: types.StringType,
 				Computed:    true,
 			},
@@ -241,10 +348,14 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 // (sendsDeviceKeys) warns: the keys the device holds are replaced,
 // which locks out a Periphery holding another one. Configured keys not
 // known yet (knownDeviceKeys) may be set once they are, which the plan
-// warns of as well. Any other update leaves the keys alone, so
-// `current_public_keys`, which the framework plans unknown on every
-// update, is planned from state, and so is `updated_at` when the
-// update sends nothing (deviceSettingsChanged).
+// warns of as well. Keys the device holds which the apply only
+// enrolls for post-quantum signatures (configured with fingerprints)
+// are warned of too: a Periphery signing with the Ed25519 key alone is
+// refused from then on. Any other update leaves the keys alone, so
+// `current_public_keys` and `current_post_quantum`, which the
+// framework plans unknown on every update, are planned from state, and
+// so is `updated_at` when the update sends nothing
+// (deviceSettingsChanged).
 func (r *deviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
@@ -264,14 +375,34 @@ func (r *deviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		return
 	}
 	if sendsDeviceKeys(plan.PublicKeys, &state) {
-		res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public keys replaced",
-			"This apply sets the public keys of device "+state.Name.ValueString()+" to the configured ones, in place "+
-				"of the keys it holds (`current_public_keys`)."+lockedOut)
+		const ed25519Alone = " A Periphery from before post-quantum signatures, which signs with the Ed25519 key " +
+			"alone, can then no longer authenticate as the device with it."
+		replaces, enrolls, conflicts := deviceKeyChanges(plan.PublicKeys, &state)
+		if replaces {
+			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public keys replaced",
+				"This apply sets the public keys of device "+state.Name.ValueString()+" to the configured ones, in place "+
+					"of the keys it holds (`current_public_keys`)."+lockedOut)
+		} else if enrolls {
+			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public keys enrolled",
+				"This apply registers the configured fingerprints of the post-quantum keys of device "+
+					state.Name.ValueString()+"'s public keys, which it holds already: Core then takes the requests "+
+					"of each such key only signed with both keys (`current_post_quantum`)."+ed25519Alone)
+		}
+		if conflicts {
+			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public key enrolled with another post-quantum key",
+				"A configured key of device "+state.Name.ValueString()+" is enrolled with another fingerprint than "+
+					"the configured one (`current_post_quantum`), which Core refuses (409). Check the registration "+
+					"string was made for the key's private key; to change the fingerprint, the key leaves the "+
+					"device and is added again.")
+		}
 		return
 	}
 	// A null state value is left unknown: the update's answer fills it.
 	if plan.CurrentPublicKeys.IsUnknown() && !state.CurrentPublicKeys.IsNull() {
 		res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root("current_public_keys"), state.CurrentPublicKeys)...)
+	}
+	if plan.CurrentPostQuantum.IsUnknown() && !state.CurrentPostQuantum.IsNull() {
+		res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root("current_post_quantum"), state.CurrentPostQuantum)...)
 	}
 	if plan.UpdatedAt.IsUnknown() && !deviceSettingsChanged(&plan, &state) {
 		res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root("updated_at"), state.UpdatedAt)...)
@@ -359,12 +490,16 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 		res.Diagnostics.AddError("Failed to update device", err.Error())
 		return
 	}
-	planned := plan.CurrentPublicKeys
+	planned, plannedPostQuantum := plan.CurrentPublicKeys, plan.CurrentPostQuantum
 	plan.fromApi(ctx, &device, &res.Diagnostics)
 	if !planned.IsUnknown() {
 		// Planned from state, so the applied state must hold it; a
-		// rotation that landed meanwhile shows up at the next refresh.
+		// rotation (or an enrollment) that landed meanwhile shows up at
+		// the next refresh.
 		plan.CurrentPublicKeys = planned
+	}
+	if !plannedPostQuantum.IsUnknown() {
+		plan.CurrentPostQuantum = plannedPostQuantum
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }

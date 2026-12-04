@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -222,7 +221,7 @@ func TestEnvFileMissed(t *testing.T) {
 func TestEnvFileReadIsLocalOnly(t *testing.T) {
 	ctx := context.Background()
 	var body map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := newSignedClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/read/GetEnvironmentEnvFile" {
 			t.Errorf("unexpected request path %s", r.URL.Path)
 		}
@@ -238,12 +237,6 @@ func TestEnvFileReadIsLocalOnly(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(client.EnvFile{EnvFile: "# own secret\nA=1\n"})
 	}))
-	defer srv.Close()
-
-	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	r := &environmentEnvFileResource{baseResource{client: c}}
 	entries, err := r.read(ctx, "env_1")
 	if err != nil {

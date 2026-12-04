@@ -18,7 +18,9 @@ import (
 
 // recoveryKeyCore is a fake Core holding the recovery keys of the
 // device `dev_1`: CreateRecoveryKey mints one (the private key in its
-// answer alone, the expiry kept to the second, as Core does),
+// answer alone, the expiry kept to the second, enrolled for
+// post-quantum signatures with the fingerprint Core derives, as Core
+// does),
 // ListRecoveryKeys lists them, DeleteRecoveryKey removes one.
 type recoveryKeyCore struct {
 	keys []client.RecoveryKey
@@ -49,7 +51,8 @@ func (c *recoveryKeyCore) handlers() map[string]fakeHandler {
 			n := len(c.keys) + 1
 			key := client.RecoveryKey{
 				Id: fmt.Sprintf("reckey_%d", n), Device: params["device"].(string),
-				PublicKey: fmt.Sprintf("recovery-public-%d", n), CreatedAt: testTime, UpdatedAt: testTime,
+				PublicKey: fmt.Sprintf("recovery-public-%d", n), PostQuantum: ptr(fmt.Sprintf("recovery-fingerprint-%d", n)),
+				CreatedAt: testTime, UpdatedAt: testTime,
 			}
 			if ms, _ := params["expires"].(float64); ms > 0 {
 				key.ExpiresAt = ptr(time.Unix(int64(ms)/1000, 0).UTC().Format(time.RFC3339))
@@ -112,7 +115,8 @@ func TestRecoveryKeyLifecycle(t *testing.T) {
 		t.Errorf("created with %v", core.created)
 	}
 	if applied.Id.ValueString() != "reckey_1" || applied.PrivateKey.ValueString() != "R_secret1_R" ||
-		applied.PublicKey.ValueString() != "recovery-public-1" || applied.Expires.ValueInt64() != expires ||
+		applied.PublicKey.ValueString() != "recovery-public-1" || applied.PostQuantum.ValueString() != "recovery-fingerprint-1" ||
+		applied.Expires.ValueInt64() != expires ||
 		applied.ExpiresAt.ValueString() != "2027-01-01T00:00:00Z" || !applied.ConsumedAt.IsNull() {
 		t.Errorf("created: %+v", applied)
 	}

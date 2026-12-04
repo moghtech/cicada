@@ -32,7 +32,10 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 		"/read/GetDevice": respond(map[string]any{
 			"id": "dev_1", "name": "app", "enabled": true, "groups": []string{}, "cidr_whitelist": []string{},
 			"key_max_age_secs": 3600, "connected": true, "created_at": testTime, "updated_at": testTime,
-			"public_keys": []map[string]any{{"public_key": "key", "created_at": testTime, "expires_at": "2026-01-01T01:00:00Z"}},
+			"public_keys": []map[string]any{
+				{"public_key": "key", "post_quantum": "fp", "created_at": testTime, "expires_at": "2026-01-01T01:00:00Z"},
+				{"public_key": "other", "post_quantum": nil, "created_at": testTime, "expires_at": nil},
+			},
 			"mounts": []map[string]any{
 				{"filesystem": "fs_1", "environments": []string{"app/prod"}, "kind": "Tmpfs", "mountpoint": "/mnt/app", "rw": true},
 				{"filesystem": nil, "environments": []string{"app"}, "kind": "EnvFile", "mountpoint": "/run/app.env", "rw": false},
@@ -93,8 +96,9 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 	}
 	var keys []devicePublicKeyModel
 	attributeAt(t, state, "public_key_details", &keys)
-	if len(keys) != 1 || keys[0].PublicKey.ValueString() != "key" || keys[0].CreatedAt.ValueString() != testTime ||
-		keys[0].ExpiresAt.ValueString() != "2026-01-01T01:00:00Z" {
+	if len(keys) != 2 || keys[0].PublicKey.ValueString() != "key" || keys[0].CreatedAt.ValueString() != testTime ||
+		keys[0].ExpiresAt.ValueString() != "2026-01-01T01:00:00Z" || keys[0].PostQuantum.ValueString() != "fp" ||
+		keys[1].PublicKey.ValueString() != "other" || !keys[1].PostQuantum.IsNull() || !keys[1].ExpiresAt.IsNull() {
 		t.Errorf("public_key_details %+v", keys)
 	}
 

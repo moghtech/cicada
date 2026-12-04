@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"sort"
 	"strings"
@@ -41,12 +40,18 @@ type fakeHandler func(params map[string]any) (int, any)
 // fakeCore is an httptest Core: each `/read/X`, `/write/X` or
 // `/auth/manage/X` request is answered by the handler registered for
 // its path and recorded in order. A request without a handler fails
-// the test.
+// the test. It serves behind Core's signature checks (signedOnly): the
+// client signs every request with testSigningKey, with both keys, as
+// the provider does by default, and each is verified as Core verifies
+// it.
 type fakeCore struct {
 	t        *testing.T
 	mu       sync.Mutex
 	handlers map[string]fakeHandler
 	requests []fakeRequest
+	// signed checks the signatures, and keeps the signing key's
+	// enrollment.
+	signed *signedOnly
 }
 
 // newFakeCore serves handlers for the test's lifetime and returns a
@@ -54,12 +59,8 @@ type fakeCore struct {
 func newFakeCore(t *testing.T, handlers map[string]fakeHandler) (*fakeCore, *client.Client) {
 	t.Helper()
 	f := &fakeCore{t: t, handlers: handlers}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, signed, c := newSignedServer(t, f)
+	f.signed = signed
 	return f, c
 }
 
@@ -761,8 +762,7 @@ func configuredServer(t *testing.T, handlers map[string]fakeHandler) tfprotov6.P
 	t.Helper()
 	ctx := context.Background()
 	handlers["/read/GetVersion"] = respond(client.Version{Version: "test"})
-	srv := httptest.NewServer(&fakeCore{t: t, handlers: handlers})
-	t.Cleanup(srv.Close)
+	srv, _, _ := newSignedServer(t, &fakeCore{t: t, handlers: handlers})
 
 	server := providerserver.NewProtocol6(New("test")())()
 	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
@@ -771,7 +771,7 @@ func configuredServer(t *testing.T, handlers map[string]fakeHandler) tfprotov6.P
 	}
 	providerType := schemas.Provider.ValueType()
 	config, err := tfprotov6.NewDynamicValue(providerType, rawObject(t, providerType, map[string]tftypes.Value{
-		"address": tfString(srv.URL), "api_key": tfString("key"), "api_secret": tfString("secret"),
+		"address": tfString(srv.URL), "signing_key": tfString(testSigningKey),
 	}))
 	if err != nil {
 		t.Fatal(err)

@@ -616,11 +616,13 @@ type deviceDataSourceModel struct {
 }
 
 // devicePublicKeyModel is one of a device's public keys with its
-// lifetime.
+// lifetime, and the fingerprint of its ML-DSA-65 key once it is
+// enrolled for post-quantum signatures (null until then).
 type devicePublicKeyModel struct {
-	PublicKey types.String `tfsdk:"public_key"`
-	CreatedAt types.String `tfsdk:"created_at"`
-	ExpiresAt types.String `tfsdk:"expires_at"`
+	PublicKey   types.String `tfsdk:"public_key"`
+	PostQuantum types.String `tfsdk:"post_quantum"`
+	CreatedAt   types.String `tfsdk:"created_at"`
+	ExpiresAt   types.String `tfsdk:"expires_at"`
 }
 
 // deviceMountModel is one mount a connected device declared.
@@ -653,11 +655,15 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"agent":                        computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
 			"last_seen_at":                 computedString("When the device was last seen (ISO 8601): while it holds a websocket, its last inbound frame (flushed periodically, and at connect / disconnect); without one, its latest signed http request (throttled). Null if it was never seen."),
 			"public_key_details": schema.ListNestedAttribute{
-				MarkdownDescription: "The device public keys with their lifetimes: `public_key`, `created_at` (when it was " +
-					"added) and `expires_at` (when it stops authenticating, null when the device's keys never expire).",
+				MarkdownDescription: "The device public keys with their lifetimes: `public_key`, `post_quantum` (the " +
+					"fingerprint of its post-quantum key once it is enrolled), `created_at` (when it was added) and " +
+					"`expires_at` (when it stops authenticating, null when the device's keys never expire).",
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"public_key": computedString("The public key (Ed25519, base64 SPKI)."),
+					"post_quantum": computedString("The fingerprint of the key's post-quantum (ML-DSA-65) key once the key is " +
+						"enrolled (registered as `<public key>.<fingerprint>`, or by its first request signed with both " +
+						"keys), or null. Core then takes its requests only signed with both keys."),
 					"created_at": computedString("When the key was added (ISO 8601)."),
 					"expires_at": computedString("When the key stops authenticating (ISO 8601), or null."),
 				}},
@@ -706,9 +712,10 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.PublicKeyDetails = make([]devicePublicKeyModel, 0, len(device.PublicKeys))
 	for _, key := range device.PublicKeys {
 		m.PublicKeyDetails = append(m.PublicKeyDetails, devicePublicKeyModel{
-			PublicKey: types.StringValue(key.PublicKey),
-			CreatedAt: types.StringValue(key.CreatedAt),
-			ExpiresAt: types.StringPointerValue(key.ExpiresAt),
+			PublicKey:   types.StringValue(key.PublicKey),
+			PostQuantum: types.StringPointerValue(key.PostQuantum),
+			CreatedAt:   types.StringValue(key.CreatedAt),
+			ExpiresAt:   types.StringPointerValue(key.ExpiresAt),
 		})
 	}
 	m.Mounts = make([]deviceMountModel, 0, len(device.Mounts))
@@ -1068,6 +1075,7 @@ type onboardingKeyDataSourceModel struct {
 	Id                              types.String `tfsdk:"id"`
 	Name                            types.String `tfsdk:"name"`
 	PublicKey                       types.String `tfsdk:"public_key"`
+	PostQuantum                     types.String `tfsdk:"post_quantum"`
 	IssuerId                        types.String `tfsdk:"issuer_id"`
 	RuleId                          types.String `tfsdk:"rule_id"`
 	Enabled                         types.Bool   `tfsdk:"enabled"`
@@ -1091,6 +1099,7 @@ func (d *onboardingKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id":                                  schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
 			"name":                                computedString("The onboarding key name."),
 			"public_key":                          computedString("The public key; empty for a key bound to a trusted issuer rule."),
+			"post_quantum":                        computedString("The fingerprint of the key's post-quantum (ML-DSA-65) key once it is enrolled (Core enrolls the keys it makes at creation), with `public_key` the key's registration string `<public key>.<fingerprint>`; null for a key which is not, and for a key bound to a trusted issuer rule."),
 			"issuer_id":                           computedString("The trusted issuer a key bound to a rule is presented through (platform tokens); empty for a key pair."),
 			"rule_id":                             computedString("The rule of `issuer_id` the token has to match; empty for a key pair."),
 			"enabled":                             computedBool("Whether the key can onboard devices."),
@@ -1119,6 +1128,7 @@ func (d *onboardingKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Id = types.StringValue(key.Id)
 	m.Name = types.StringValue(key.Name)
 	m.PublicKey = types.StringValue(key.PublicKey)
+	m.PostQuantum = stringPtrValue(key.PostQuantum)
 	m.IssuerId = types.StringValue(key.IssuerId)
 	m.RuleId = types.StringValue(key.RuleId)
 	m.Enabled = types.BoolValue(key.Enabled)
