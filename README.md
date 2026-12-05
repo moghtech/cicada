@@ -12,7 +12,7 @@ Secure configuration distribution.
 
 At its simplest, you store secrets in an environment and your application loads them. Nothing else is required.
 
-An application can load from Cicada directly, as [Komodo](https://mogh.tech/komodo) does, with no agent on the host. To add this to your own application, see the [application loader](https://github.com/moghtech/cicada/blob/main/lib/loader/README.md). For applications that don't, the Periphery agent runs as a sidecar service in your application stack, and mounts the configuration as regular files on tmpfs. After the application loads from them, it can shutdown (and clear the files) until needed for the next deploy, or continue syncing to trigger application restarts on configuration changes.
+An application can load from Cicada directly, as [Komodo](https://docs.mogh.tech/komodo) does, with no agent on the host. To add this to your own application, see the [application loader](https://github.com/moghtech/cicada/blob/main/lib/loader/README.md). For applications that don't, the Periphery agent runs as a sidecar service in your application stack, and mounts the configuration as regular files on tmpfs. After the application loads from them, it can shutdown (and clear the files) until needed for the next deploy, or continue syncing to trigger application restarts on configuration changes.
 
 For an application that needs a structured config file, you can store the contents in a Cicada filesystem. These files can reference secrets by name, and Cicada fills them in on delivery to devices. Secrets and files can either be stored locally in Cicada, or pulled from a remote application (Vault / OpenBao, OpenStack Barbican, git, another Cicada).
 
