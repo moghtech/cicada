@@ -43,9 +43,9 @@ pub(super) async fn secret_mapping_update_suite() {
     vault_mock.put(location, serde_json::json!({ "A": "1" }));
   }
   let cicada_mock = MockCore::start().await;
+  let credential_files = TestDir::new("smu");
   let credential_file = |name: &str, contents: &str| {
-    let path = std::env::temp_dir()
-      .join(format!("cicada-smu-{}-{name}", uuid::Uuid::new_v4()));
+    let path = credential_files.join(name);
     std::fs::write(&path, contents).unwrap();
     path.to_string_lossy().to_string()
   };

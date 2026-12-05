@@ -1124,6 +1124,7 @@ pub(super) async fn archived_read_suite() {
     sql::new_id,
   };
 
+  ensure_base_policy().await;
   let key = seeded_memory_key("aread-key", 96).await;
   let admin = user_client("aread-admin", true, Vec::new()).await;
   let fixtures = Fixtures {

@@ -879,6 +879,13 @@ pub(super) async fn schema_checks_suite() {
     );
   }
   tx.rollback().await.unwrap();
+  checkpoint_retention_checks([
+    ("environments", env_uuid),
+    ("filesystems", fs_uuid),
+    ("nodes", file_uuid),
+    ("secrets", secret_uuid),
+  ])
+  .await;
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
@@ -897,7 +904,6 @@ pub(super) async fn schema_checks_suite() {
 
   cicada_checks().await;
   config_column_checks().await;
-  checkpoint_retention_checks().await;
   archived_key_guard_coverage().await;
   bump_trigger_coverage().await;
   log_target_kinds_and_node_perms().await;
@@ -1234,7 +1240,10 @@ async fn config_column_checks() {
 /// a config field): a nullable INTEGER on the four tables that hold
 /// it, from 0 (every checkpoint kept) to
 /// [MAX_CHECKPOINT_RETENTION](cicada_client::entities::checkpoint::MAX_CHECKPOINT_RETENTION).
-async fn checkpoint_retention_checks() {
+/// The range tests of this function update one row of each table,
+/// from `rows`. The suite gives the rows that it made, because a
+/// table can be empty when the suite is the only selected suite.
+async fn checkpoint_retention_checks(rows: [(&str, uuid::Uuid); 4]) {
   use cicada_client::entities::checkpoint::MAX_CHECKPOINT_RETENTION;
   const TABLES: [&str; 4] =
     ["environments", "filesystems", "nodes", "secrets"];
@@ -1260,15 +1269,16 @@ async fn checkpoint_retention_checks() {
     ))
   );
   // The bounds of each table's range check, as Core validates them.
-  for table in TABLES {
+  for (table, id) in rows {
     let refused = |value: i64| {
       let table = table.to_string();
       async move {
         let e = query_dyn(format!(
           "UPDATE {table} SET checkpoint_retention = $1 \
-          WHERE id = (SELECT id FROM {table} LIMIT 1)"
+          WHERE id = $2"
         ))
         .bind(value)
+        .bind(id)
         .execute(crate::db::pool())
         .await;
         match e {
@@ -1293,13 +1303,13 @@ async fn checkpoint_retention_checks() {
   }
   // The bounds themselves are accepted (rolled back).
   let mut tx = crate::db::pool().begin().await.unwrap();
-  for table in TABLES {
+  for (table, id) in rows {
     for value in [0, i64::from(MAX_CHECKPOINT_RETENTION)] {
       let updated = query_dyn(format!(
-        "UPDATE {table} SET checkpoint_retention = $1 \
-        WHERE id = (SELECT id FROM {table} LIMIT 1)"
+        "UPDATE {table} SET checkpoint_retention = $1 WHERE id = $2"
       ))
       .bind(value)
+      .bind(id)
       .execute(&mut *tx)
       .await
       .unwrap();

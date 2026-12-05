@@ -25,7 +25,10 @@ use mogh_pki::{EncodedKeyPair, PkiKind};
 use mogh_resolver::Resolve as _;
 use tower::ServiceExt as _;
 
-use crate::{auth::CicadaAuthImpl, db::query::log::LogFilters};
+use crate::{
+  auth::{CicadaAuthImpl, post_quantum::ENROLL_METHOD},
+  db::query::log::LogFilters,
+};
 
 mod post_quantum;
 pub(super) use post_quantum::post_quantum_suite;
@@ -312,13 +315,16 @@ async fn keys_of(
 }
 
 /// The audit rows targeting `target`, once at least `count` landed
-/// (recording runs on a spawned task).
+/// (recording runs on a spawned task). The rows do not include the
+/// record of an enrollment ([ENROLL_METHOD]). The first request
+/// with the two signatures of a key that is not enrolled writes
+/// this record, and the post-quantum suite examines it.
 async fn wait_target_logs(
   target: uuid::Uuid,
   count: usize,
 ) -> Vec<cicada_client::entities::log::LogRecord> {
   for _ in 0..250 {
-    let logs = query::log::list_logs(
+    let mut logs = query::log::list_logs(
       LogFilters {
         targets: vec![target],
         ..Default::default()
@@ -329,6 +335,10 @@ async fn wait_target_logs(
     )
     .await
     .unwrap();
+    // With it, the count can be reached before the record that the
+    // caller expects lands (a key enrolled by one of its requests
+    // has one more row).
+    logs.retain(|log| log.method != ENROLL_METHOD);
     if logs.len() >= count {
       return logs;
     }
@@ -1370,14 +1380,15 @@ async fn unusable_public_keys(user: &crate::db::records::UserRecord) {
   .await
   .unwrap();
   // Recovery keys from before: one unused, one used up, one expired.
+  // The column takes none without a fingerprint.
   for (consumed, expired) in
     [(false, false), (true, false), (false, true)]
   {
     sqlx::query(
       "INSERT INTO recovery_keys
-        (id, device_id, public_key, expires_at, consumed_at,
-          created_at, updated_at)
-      VALUES ($1, $2, $3,
+        (id, device_id, public_key, post_quantum, expires_at,
+          consumed_at, created_at, updated_at)
+      VALUES ($1, $2, $3, 'legacy-fingerprint',
         CASE WHEN $5 THEN now() - interval '1 hour' END,
         CASE WHEN $4 THEN now() END, now(), now())",
     )

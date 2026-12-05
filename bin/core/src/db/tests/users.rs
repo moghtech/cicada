@@ -878,6 +878,30 @@ pub(super) async fn users_suite() {
 pub(super) async fn groups_suite() {
   // alice (admins) exists from users_suite; the dev-access
   // policy (devs) was deleted in policies_suite.
+  // When this suite runs alone, alice is not in the database. Then
+  // the suite creates a user of that name in the admins group, and
+  // deletes it at the end. This user is not an admin, because the
+  // delete of the last admin fails.
+  let created_alice =
+    match query::user::find_user_with_username(String::from("alice"))
+      .await
+      .unwrap()
+    {
+      Some(_) => None,
+      None => Some(
+        query::user::create_user(CreateUser {
+          username: String::from("alice"),
+          password: None,
+          avatar: None,
+          enabled: true,
+          groups: Some(vec![String::from("admins")]),
+          admin: Some(false),
+          cidr_whitelist: None,
+        })
+        .await
+        .unwrap(),
+      ),
+    };
   let groups = query::group::list_groups(&[], Page::ALL, true)
     .await
     .unwrap();
@@ -942,6 +966,9 @@ pub(super) async fn groups_suite() {
   // Archived above: the second delete purges.
   query::filesystem::delete_filesystem(fs.id).await.unwrap();
   purge_env(&env).await;
+  if let Some(alice) = created_alice {
+    query::user::delete_user(alice.id).await.unwrap();
+  }
 }
 
 /// GetUsername names the caller's own user without any capability,

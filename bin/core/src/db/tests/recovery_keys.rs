@@ -373,12 +373,11 @@ pub(super) async fn recovery_keys_suite() {
   // generated with it too, whose fingerprint it is stored with.
   let resolve_recovery =
     |key: &cicada_client::entities::recovery_key::RecoveryKeyRecord| {
-      assert!(key.post_quantum.is_some());
       get_client_from_auth(
         RequestAuthentication::PublicKey(
           mogh_auth_server::SignedBy::new(
             key.public_key.clone(),
-            key.post_quantum.clone(),
+            Some(key.post_quantum.clone()),
           ),
         ),
         TEST_IP,

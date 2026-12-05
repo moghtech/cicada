@@ -1387,6 +1387,7 @@ pub(super) async fn filesystem_write_flag_suite() {
 
   use crate::auth::middleware::Client;
 
+  ensure_base_policy().await;
   let admin = user_client("wflag-admin", true, Vec::new()).await;
   let member = user_client(
     "wflag-member",

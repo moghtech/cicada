@@ -153,6 +153,7 @@ mod key_rotation;
 mod key_status;
 mod labels;
 mod listing;
+pub(crate) mod logged;
 mod login_providers;
 mod logs;
 mod nodes;
@@ -178,6 +179,7 @@ mod signing_keys;
 mod split_keys;
 mod subtrees;
 mod supporter;
+mod test_dir;
 mod tokens;
 mod users;
 pub(crate) mod vault_mock;
@@ -244,6 +246,7 @@ use signing_keys::*;
 use split_keys::*;
 use subtrees::*;
 use supporter::*;
+use test_dir::TestDir;
 use tokens::*;
 use users::*;
 use workload_identity::*;
@@ -626,6 +629,9 @@ macro_rules! suite {
 /// the end listing every failed suite with its panic message.
 /// [runner::SELECTION_VAR] runs the named suites only (and the
 /// input suites, whose results others take), for local iteration.
+/// Each suite is also correct when it is the only selected suite. A
+/// suite that uses rows of an earlier suite makes these rows when
+/// they are not in the database (for example [ensure_base_policy]).
 ///
 /// The order is a contract, not a convenience — suites share one
 /// database and several depend on what earlier ones left behind:
@@ -704,6 +710,11 @@ async fn full_db_suite(pool: PgPool) {
   // The built-in role rows, as Core writes them at startup: the
   // suites' policies grant built-in roles by name.
   crate::db::query::role::sync_builtin_roles().await.unwrap();
+  // The repository caches of the git providers (a folder of this
+  // process in the temp dir, see `git::cache_root`) go at the end,
+  // also after a suite that failed.
+  let _repo_caches =
+    TestDir::removing(crate::filesystem_providers::git::cache_root());
 
   // Stack: this one future is only ~18 KiB, but in unoptimized
   // builds every level of the poll chain keeps all of its
@@ -949,7 +960,7 @@ async fn ensure_listers() {
     entities::{capability::Capability, policy::SCOPE_ALL},
   };
   let all = || Some(vec![String::from(SCOPE_ALL)]);
-  match query::policy::create_policy(CreatePolicy {
+  create_policy_once(CreatePolicy {
     name: String::from(LISTERS),
     enabled: true,
     groups: Some(vec![String::from(LISTERS)]),
@@ -964,14 +975,43 @@ async fn ensure_listers() {
     providers: all(),
     managed_groups: None,
   })
-  .await
-  {
+  .await;
+}
+
+/// Makes the base policy ([crate::base_policy]) if no policy has its
+/// name. Each suite that uses the grants of the `base` role starts
+/// with this function. Then the suite is also correct when it is the
+/// only suite that the test selects ([runner::SELECTION_VAR]). In the
+/// full test, `base_policy_suite` makes the policy before these
+/// suites, and this function does not change it.
+pub(crate) async fn ensure_base_policy() {
+  use crate::base_policy::BASE_POLICY_NAME;
+  create_policy_once(CreatePolicy {
+    name: String::from(BASE_POLICY_NAME),
+    enabled: true,
+    groups: Some(vec![String::from(SCOPE_ALL)]),
+    roles: Some(vec![String::from(BASE_POLICY_NAME)]),
+    capabilities: None,
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  })
+  .await;
+}
+
+/// Makes the policy of `body`. If a policy with the same name is in
+/// the database, this function does not change the database.
+async fn create_policy_once(body: CreatePolicy) {
+  let name = body.name.clone();
+  match query::policy::create_policy(body).await {
     Ok(_) => {}
     // The query layer leaves the unique violation as it is (the api
     // maps it to 409).
     Err(e)
       if format!("{:#}", e.error).contains("policies_name_key") => {}
-    Err(e) => panic!("listers policy: {:#}", e.error),
+    Err(e) => panic!("{name} policy: {:#}", e.error),
   }
 }
 

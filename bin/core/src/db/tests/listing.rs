@@ -1324,6 +1324,23 @@ pub(super) async fn sorting_suite() {
     },
   )
   .await;
+  // The writes of this suite go through the query layer, which
+  // records no log. When the suite runs alone, the logs table is
+  // empty for this reason. The suite adds three log rows (two with
+  // the same method) for this check, and deletes them after it.
+  let log_rows: Vec<uuid::Uuid> = sqlx::query_scalar(
+    "INSERT INTO logs (id, operation, method, actor_type, actor_id, \
+      actor_name, ip, created_at, updated_at) \
+    SELECT gen_random_uuid(), 'Read', 'SortingSuite' || (i % 2), \
+      'User', gen_random_uuid(), 'sorting', '10.9.8.7', \
+      now() - i * interval '1 second', \
+      now() - i * interval '1 second' \
+    FROM generate_series(1, 3) AS i \
+    RETURNING id",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
   check(
     "logs",
     &[LogSortBy::CreatedAt, LogSortBy::Method],
@@ -1340,6 +1357,11 @@ pub(super) async fn sorting_suite() {
     },
   )
   .await;
+  sqlx::query("DELETE FROM logs WHERE id = ANY($1)")
+    .bind(log_rows)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
   check(
     "providers",
     &[

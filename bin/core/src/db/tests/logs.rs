@@ -3145,6 +3145,23 @@ pub(super) async fn logs_id_filter_suite() {
     ),
   ] {
     let mut tx = crate::db::pool().begin().await.unwrap();
+    // The plan depends on the size of the logs table. With only the
+    // 60 rows of this suite (when it runs alone), the walk by
+    // created_at costs less than the lookups. These 5000 older rows
+    // give the table the size of a real trail, and the rollback
+    // removes them. In a test, 500 rows were sufficient.
+    sqlx::query(
+      "INSERT INTO logs (id, operation, method, actor_type, actor_id, \
+        actor_name, ip, created_at, updated_at) \
+      SELECT gen_random_uuid(), 'Read', 'IdFilterTrail', 'User', \
+        gen_random_uuid(), 'id-filter-trail', '10.9.8.7', \
+        now() - i * interval '1 second', \
+        now() - i * interval '1 second' \
+      FROM generate_series(1, 5000) AS i",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query("ANALYZE logs").execute(&mut *tx).await.unwrap();
     sqlx::query("SET LOCAL enable_seqscan = off")
       .execute(&mut *tx)

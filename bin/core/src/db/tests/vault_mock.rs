@@ -23,6 +23,7 @@ use axum::{
   response::{IntoResponse as _, Response},
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
 /// One KV secret: its current version and that version's data
 /// (None while deleted or destroyed).
@@ -40,12 +41,23 @@ struct MockState {
   /// data, as a concurrent client's write landing right after the
   /// read.
   races: Mutex<HashMap<String, Map<String, Value>>>,
+  /// The requests that the mock holds, by their path and query.
+  held: Mutex<HashMap<String, Arc<Held>>>,
   /// Every write: the location and the request body.
   writes: Mutex<Vec<(String, Value)>>,
   /// Every KV data read: the location.
   reads: Mutex<Vec<String>>,
   /// The `X-Vault-Namespace` every request must carry, when set.
   namespace: Mutex<Option<String>>,
+}
+
+/// A request that the mock holds ([MockVault::hold]).
+#[derive(Default)]
+pub(crate) struct Held {
+  /// The mock has the response to the request.
+  pub arrived: Notify,
+  /// The mock can send the response.
+  pub release: Notify,
 }
 
 /// The mock, served on a loopback port until the test runtime
@@ -100,6 +112,16 @@ impl MockVault {
     );
   }
 
+  /// Holds the next request of `url`, a path with its query. The mock
+  /// makes the response immediately, and sends it after
+  /// [Held::release].
+  pub fn hold(&self, url: &str) -> Arc<Held> {
+    let held = Arc::<Held>::default();
+    let mut all = self.state.held.lock().unwrap();
+    all.insert(url.to_string(), held.clone());
+    held
+  }
+
   /// The current version's data at `location`.
   pub fn get(&self, location: &str) -> Option<Value> {
     self
@@ -135,6 +157,20 @@ fn not_found() -> Response {
 }
 
 async fn handle(
+  State(state): State<Arc<MockState>>,
+  request: Request,
+) -> Response {
+  let url = request.uri().to_string();
+  let held = state.held.lock().unwrap().remove(&url);
+  let response = respond(State(state), request).await;
+  if let Some(held) = held {
+    held.arrived.notify_one();
+    held.release.notified().await;
+  }
+  response
+}
+
+async fn respond(
   State(state): State<Arc<MockState>>,
   request: Request,
 ) -> Response {

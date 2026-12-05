@@ -102,6 +102,7 @@ fn implied(names: &[&str]) -> Shown {
 /// principal's read reaching it, and ExplainAccess the target in
 /// sight.
 pub(super) async fn access_inspection_suite() {
+  ensure_base_policy().await;
   let implied_users = implied_group_access().users;
   let env = environment("ai-env").await;
   let ops_env = environment("ai-ops").await;

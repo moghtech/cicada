@@ -145,6 +145,7 @@ pub(super) async fn auth_client_suite() {
 
   use crate::auth::middleware::{Client, get_client_from_auth};
 
+  ensure_base_policy().await;
   let resolve = |kind: &'static str, public_key: String| async move {
     let mut headers = HeaderMap::new();
     headers.insert("x-api-type", HeaderValue::from_static(kind));
@@ -793,6 +794,7 @@ pub(super) async fn metadata_read_suite() {
 
   use crate::auth::middleware::Client;
 
+  ensure_base_policy().await;
   let admin = user_client("meta-admin", true, Vec::new()).await;
   let user = listing_user_client(
     "meta-user",

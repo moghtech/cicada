@@ -48,10 +48,9 @@ pub(super) async fn provider_cache_suite() {
   new_vault.put("kv/pcache/B", json!({ "value": "new-b" }));
   // A second version: the remote states of the two differ.
   new_vault.put("kv/pcache/A", json!({ "value": "new" }));
-  let token_path = std::env::temp_dir()
-    .join(format!("cicada-pcache-{}", new_id()))
-    .to_string_lossy()
-    .to_string();
+  let token_dir = TestDir::new("pcache");
+  let token_path =
+    token_dir.join("token").to_string_lossy().to_string();
   std::fs::write(&token_path, "pcache-token").unwrap();
   let env = environment("pcache-env").await;
   let provider = sp::create_provider(sp::CreateProviderQuery {
@@ -266,10 +265,9 @@ pub(super) async fn provider_cache_suite() {
 /// read for it.
 pub(super) async fn keyed_fingerprint_suite() {
   let vault = MockVault::start().await;
-  let token_path = std::env::temp_dir()
-    .join(format!("cicada-keyfp-{}", new_id()))
-    .to_string_lossy()
-    .to_string();
+  let token_dir = TestDir::new("keyfp");
+  let token_path =
+    token_dir.join("token").to_string_lossy().to_string();
   std::fs::write(&token_path, "keyfp-token").unwrap();
   let provider = sp::create_provider(sp::CreateProviderQuery {
     id: new_id(),

@@ -25,11 +25,8 @@ fn s(value: &str) -> Option<String> {
   Some(String::from(value))
 }
 
-/// A file on the Core host holding `contents`.
-fn host_file(name: &str, contents: &str) -> String {
-  let dir = std::env::temp_dir()
-    .join(format!("cicada-pi-{}", crate::db::sql::new_id()));
-  std::fs::create_dir_all(&dir).unwrap();
+/// A file on the Core host holding `contents`. The file is in `dir`.
+fn host_file(dir: &TestDir, name: &str, contents: &str) -> String {
   let path = dir.join(name);
   std::fs::write(&path, contents).unwrap();
   path.to_string_lossy().to_string()
@@ -228,9 +225,12 @@ pub(super) async fn provider_identity_suite() {
   let admin = write_args(admin_client("pi-admin").await);
   let key = seeded_memory_key("pi-key", 191).await.id;
   let mock = MockCore::start().await;
-  let jwt_file = host_file("token", "eyJ.pi.token\n");
-  let other_jwt_file = host_file("other-token", "eyJ.pi.other\n");
-  let vault_token_file = host_file("vault-token", "hvs.file\n");
+  let host_files = TestDir::new("pi");
+  let jwt_file = host_file(&host_files, "token", "eyJ.pi.token\n");
+  let other_jwt_file =
+    host_file(&host_files, "other-token", "eyJ.pi.other\n");
+  let vault_token_file =
+    host_file(&host_files, "vault-token", "hvs.file\n");
   // The Vault logins a create probes: the JWT login, then the
   // token lookup.
   let vault_login = || {

@@ -664,10 +664,8 @@ pub(super) async fn vault_settings_suite() {
   let vault = super::vault_mock::MockVault::start().await;
   vault.require_namespace("admin/team-a");
   vault.put("teams/a/app", json!({ "A": "1" }));
-  let token = std::env::temp_dir().join(format!(
-    "cicada-test-{}-vault-settings-token",
-    crate::db::sql::new_id()
-  ));
+  let token_dir = TestDir::new("vault-settings");
+  let token = token_dir.join("token");
   std::fs::write(&token, "test-token").unwrap();
   let token = token.to_string_lossy().to_string();
   let no_custody =
@@ -1101,10 +1099,8 @@ pub(super) async fn nested_path_state_suite() {
   let vault = super::vault_mock::MockVault::start().await;
   vault.put("secret/nps/A", json!({ "value": "a" }));
   vault.put("secret/nps/db/password", json!({ "value": "p1" }));
-  let token = std::env::temp_dir().join(format!(
-    "cicada-test-{}-nps-token",
-    crate::db::sql::new_id()
-  ));
+  let token_dir = TestDir::new("nps");
+  let token = token_dir.join("token");
   std::fs::write(&token, "test-token").unwrap();
   let provider = query::provider::create_provider(
     query::provider::CreateProviderQuery {

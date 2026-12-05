@@ -152,7 +152,9 @@ pub(super) async fn ephemeral_devices_suite() {
     query::recovery_key::CreateRecoveryKeyQuery {
       device_id: id_uuid(&keyless.id).unwrap(),
       public_key: test_public_key("ephemeral-keyless-recovery"),
-      post_quantum: None,
+      post_quantum: String::from(
+        "ephemeral-keyless-recovery-fingerprint",
+      ),
       expires_at: None,
     },
   )

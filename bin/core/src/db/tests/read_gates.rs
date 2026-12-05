@@ -368,6 +368,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
 /// refused, so the classification is the resolvers' real gate in
 /// both directions.
 pub(super) async fn read_gate_suite() {
+  ensure_base_policy().await;
   let policy = query::policy::create_policy(CreatePolicy {
     name: String::from("read-gate-all-policy"),
     enabled: true,

@@ -14,6 +14,7 @@ pub(super) async fn batch_restore_suite() {
   };
   use mogh_resolver::Resolve as _;
 
+  ensure_base_policy().await;
   let admin_args = write_args(
     user_client("batch-restore-admin", true, Vec::new()).await,
   );
@@ -2446,6 +2447,7 @@ pub(super) async fn archive_visibility_suite() {
     sql::new_id,
   };
 
+  ensure_base_policy().await;
   let admin =
     read_args(user_client("av-admin", true, Vec::new()).await);
   let outsider =

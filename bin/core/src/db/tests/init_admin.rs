@@ -303,6 +303,7 @@ pub(super) async fn init_admin_suite() {
   let (verified, _) =
     crate::auth::signing_key::find_verify_signing_key(
       &mogh_auth_server::SignedBy::ed25519(pair.public.as_str()),
+      TEST_IP,
     )
     .await
     .unwrap();

@@ -201,6 +201,7 @@ pub(super) async fn delegation_suite() {
 
   use crate::permission::Access;
 
+  ensure_base_policy().await;
   let list_devices = || ListDevices {
     terms: Vec::new(),
     groups: Vec::new(),

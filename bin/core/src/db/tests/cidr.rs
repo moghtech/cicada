@@ -324,12 +324,13 @@ pub(super) async fn cidr_whitelist_suite() {
   assert!(said.contains("CIDR whitelist"), "{said}");
   // A recovery key acts as its device: refused outside the device's
   // whitelist in the same text, so the device's client tells it from
-  // a disabled device.
+  // a disabled device. Signed with both keys, as each recovery key
+  // is stored with its fingerprint.
   let recovery = query::recovery_key::create_recovery_key(
     query::recovery_key::CreateRecoveryKeyQuery {
       device_id: crate::db::sql::id_uuid(&device.id).unwrap(),
       public_key: test_public_key("cidr-device-recovery-pk"),
-      post_quantum: None,
+      post_quantum: String::from("cidr-device-recovery-fingerprint"),
       expires_at: None,
     },
   )
@@ -341,8 +342,9 @@ pub(super) async fn cidr_whitelist_suite() {
   let resolve_recovery = |ip| {
     get_client_from_auth(
       RequestAuthentication::PublicKey(
-        mogh_auth_server::SignedBy::ed25519(
+        mogh_auth_server::SignedBy::new(
           recovery.public_key.clone(),
+          Some(recovery.post_quantum.clone()),
         ),
       ),
       ip,

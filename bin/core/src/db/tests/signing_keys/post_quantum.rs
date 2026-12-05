@@ -38,30 +38,37 @@ use cicada_client::{
       DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED,
       DEVICE_KEY_EXPIRED, DeviceId, DeviceRecord,
     },
-    onboarding_key::OnboardingKeyId,
+    log::LogRecord,
+    onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   },
 };
 use mogh_auth_client::config::PostQuantumSignatures::{
   self, Optional, Required,
 };
 use mogh_auth_server::{
-  RequestAuthentication, SignedBy,
+  AuthImpl as _, RequestAuthentication, SignedBy,
   middleware::POST_QUANTUM_KEY_NOT_REGISTERED,
 };
 
 use crate::{
   auth::{
+    SIGNING_KEY_PATH_NOT_IN_USE,
     middleware::{Authenticated, Client, get_client_from_auth},
-    post_quantum::{self, FINGERPRINT_REQUIRED, TEST_POLICY},
+    post_quantum::{
+      self, ENROLL_METHOD, Enrolled, FINGERPRINT_REQUIRED,
+      TEST_POLICY,
+    },
   },
-  db::query::device::{
-    INVALID_FINGERPRINT, POST_QUANTUM_KEY_CONFLICT,
+  db::{
+    query::device::{INVALID_FINGERPRINT, POST_QUANTUM_KEY_CONFLICT},
+    tests::logged::Logged,
   },
 };
 
 /// What the refusal of a request signed with another post-quantum
 /// key than the credential's says.
-const ANOTHER_KEY: &str = "Signed with another post-quantum key";
+const ANOTHER_KEY: &str =
+  cicada_client::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY;
 
 fn pair() -> EncodedKeyPair {
   EncodedKeyPair::generate(PkiKind::Signature).unwrap()
@@ -197,9 +204,7 @@ async fn stored_onboarding_key(
   .post_quantum
 }
 
-async fn stored_recovery_key(
-  keys: &EncodedKeyPair,
-) -> Option<String> {
+async fn stored_recovery_key(keys: &EncodedKeyPair) -> String {
   query::recovery_key::find_recovery_key_with_public_key(public(keys))
     .await
     .unwrap()
@@ -332,56 +337,32 @@ async fn stored(
   .unwrap()
 }
 
-/// The enrolling statement of `kind`: the fingerprint the credential
-/// with `keys`' public key has after it.
+/// Enrolls the credential of `kind` that has the public key of
+/// `keys`. Gets its fingerprint, and TRUE if the enrollment set it.
 async fn pin(
   kind: ClientType,
   keys: &EncodedKeyPair,
   fingerprint: &str,
-) -> Option<String> {
-  let public_key = public(keys);
-  match kind {
-    ClientType::User => {
-      query::signing_key::pin_signing_key_post_quantum(
-        &public_key,
-        fingerprint,
-      )
-      .await
-    }
-    ClientType::Device => {
-      query::device::pin_device_public_key_post_quantum(
-        &public_key,
-        fingerprint,
-      )
-      .await
-    }
-    ClientType::OnboardingKey => {
-      query::onboarding_key::pin_onboarding_key_post_quantum(
-        &public_key,
-        fingerprint,
-      )
-      .await
-    }
-    ClientType::RecoveryKey => {
-      query::recovery_key::pin_recovery_key_post_quantum(
-        &public_key,
-        fingerprint,
-      )
-      .await
-    }
-    ClientType::System => unreachable!("no credential"),
-  }
+) -> Option<(String, bool)> {
+  query::signing_key::enroll_post_quantum(
+    kind,
+    &public(keys),
+    fingerprint,
+  )
+  .await
   .unwrap()
+  .map(|enrollment| (enrollment.post_quantum, enrollment.new))
 }
 
-/// A credential of every kind which is not enrolled: a user's
-/// signing key, a key of a device, an onboarding key and a recovery
-/// key of that device, each with keys of its own.
+/// A credential of each kind that a request can enroll: a signing
+/// key of a user, a key of a device, and an onboarding key. Each one
+/// is not enrolled, and has its keys. A recovery key is not one of
+/// them, because Core makes each recovery key with its fingerprint.
 struct Unenrolled {
   user: crate::db::records::UserRecord,
   device: DeviceId,
   onboarding: OnboardingKeyId,
-  keys: [(ClientType, EncodedKeyPair); 4],
+  keys: [(ClientType, EncodedKeyPair); 3],
 }
 
 impl Unenrolled {
@@ -392,11 +373,10 @@ impl Unenrolled {
       ClientType::User,
       ClientType::Device,
       ClientType::OnboardingKey,
-      ClientType::RecoveryKey,
     ]
     .map(|kind| (kind, pair()));
-    let [signing, device_key, onboarding, recovery] =
-      [0, 1, 2, 3].map(|kind| public(&keys[kind].1));
+    let [signing, device_key, onboarding] =
+      [0, 1, 2].map(|kind| public(&keys[kind].1));
     let user = create_user(&format!("pq-{label}-user"), false).await;
     query::signing_key::create_signing_key(
       query::signing_key::CreateSigningKeyQuery {
@@ -436,21 +416,33 @@ impl Unenrolled {
     .await
     .unwrap()
     .id;
-    query::recovery_key::create_recovery_key(
-      query::recovery_key::CreateRecoveryKeyQuery {
-        device_id: crate::db::sql::id_uuid(&device).unwrap(),
-        public_key: recovery,
-        post_quantum: None,
-        expires_at: None,
-      },
-    )
-    .await
-    .unwrap();
     Unenrolled {
       user,
       device,
       onboarding,
       keys,
+    }
+  }
+
+  /// The stored credentials, as their enrollment names them.
+  async fn records(&self) -> Records {
+    let [(_, signing), _, (_, onboarding)] = &self.keys;
+    Records {
+      signing_key: query::signing_key::find_signing_key(
+        signing.public.as_str(),
+      )
+      .await
+      .unwrap()
+      .expect("the signing key"),
+      username: self.user.username.clone(),
+      device: device_of(&self.device).await,
+      onboarding_key:
+        query::onboarding_key::find_onboarding_key_with_public_key(
+          public(onboarding),
+        )
+        .await
+        .unwrap()
+        .expect("the onboarding key"),
     }
   }
 
@@ -466,6 +458,145 @@ impl Unenrolled {
   }
 }
 
+/// What the audit record of an enrollment names: the actor (kind,
+/// id, name), and the target (kind, id, name).
+type Named = (
+  (ClientType, String, String),
+  (LogTargetKind, String, String),
+);
+
+/// The credentials of an [Unenrolled], as stored.
+struct Records {
+  signing_key: SigningKeyRecord,
+  username: String,
+  device: DeviceRecord,
+  onboarding_key: OnboardingKeyRecord,
+}
+
+impl Records {
+  /// The credential of `kind`, for its enrollment.
+  fn enrolled(&self, kind: ClientType) -> Enrolled<'_> {
+    match kind {
+      ClientType::User => {
+        Enrolled::SigningKey(&self.signing_key, &self.username)
+      }
+      ClientType::Device => Enrolled::Device(&self.device),
+      ClientType::OnboardingKey => {
+        Enrolled::OnboardingKey(&self.onboarding_key)
+      }
+      ClientType::RecoveryKey | ClientType::System => {
+        unreachable!("no request enrolls it")
+      }
+    }
+  }
+
+  /// What the audit record of the enrollment of the credential of
+  /// `kind` names.
+  fn named(&self, kind: ClientType) -> Named {
+    match kind {
+      ClientType::User => (
+        (
+          ClientType::User,
+          self.signing_key.user.0.clone(),
+          self.username.clone(),
+        ),
+        (
+          LogTargetKind::SigningKey,
+          self.signing_key.id.0.clone(),
+          self.signing_key.name.clone(),
+        ),
+      ),
+      ClientType::Device => {
+        let device =
+          (self.device.id.0.clone(), self.device.name.clone());
+        (
+          (ClientType::Device, device.0.clone(), device.1.clone()),
+          (LogTargetKind::Device, device.0, device.1),
+        )
+      }
+      ClientType::OnboardingKey => {
+        let key = (
+          self.onboarding_key.id.0.clone(),
+          self.onboarding_key.name.clone(),
+        );
+        (
+          (ClientType::OnboardingKey, key.0.clone(), key.1.clone()),
+          (LogTargetKind::OnboardingKey, key.0, key.1),
+        )
+      }
+      ClientType::RecoveryKey | ClientType::System => {
+        unreachable!("no request enrolls it")
+      }
+    }
+  }
+}
+
+/// The audit records of the enrollments of the credential with the
+/// id `target`, when `count` of them are written (a spawned task
+/// writes each one).
+async fn enrollment_records(
+  target: &str,
+  count: usize,
+) -> Vec<LogRecord> {
+  let target = uuid::Uuid::from_u128(
+    cicada_client::entities::typeid::decode_any(target).unwrap(),
+  );
+  for _ in 0..250 {
+    let records = query::log::list_logs(
+      LogFilters {
+        methods: vec![String::from(ENROLL_METHOD)],
+        targets: vec![target],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    if records.len() >= count {
+      return records;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  panic!("timed out waiting for {count} enrollment record(s)");
+}
+
+/// The audit records of the enrollments of the credential with the
+/// id `target`, after the tasks that write them had the time to.
+async fn settled_enrollment_records(target: &str) -> Vec<LogRecord> {
+  tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+  enrollment_records(target, 0).await
+}
+
+/// Asserts that `records` is the one record of an enrollment that
+/// `named` gives ([Records::named]), from `ip`.
+#[track_caller]
+fn assert_enrollment_record(
+  records: &[LogRecord],
+  named: &Named,
+  ip: IpAddr,
+) {
+  let ((actor_kind, actor_id, actor_name), (kind, id, name)) = named;
+  assert_eq!(records.len(), 1, "{records:?}");
+  let record = &records[0];
+  assert_eq!(record.operation, LogOperation::Update, "{record:?}");
+  assert_eq!(record.method, ENROLL_METHOD, "{record:?}");
+  assert_eq!(
+    (&record.actor.kind, &record.actor.id, &record.actor.name),
+    (actor_kind, actor_id, actor_name),
+    "{record:?}"
+  );
+  let target = record.target.as_ref().expect("a target");
+  assert_eq!(
+    (&target.kind, target.id.as_ref(), target.name.as_ref()),
+    (kind, Some(id), Some(name)),
+    "{record:?}"
+  );
+  assert_eq!(record.ip, ip.to_string(), "{record:?}");
+  assert_eq!(record.error, None, "{record:?}");
+}
+
 pub(in crate::db::tests) async fn post_quantum_suite() {
   signing_keys().await;
   device_keys().await;
@@ -474,7 +605,108 @@ pub(in crate::db::tests) async fn post_quantum_suite() {
   signing_key_state().await;
   refused_requests_enroll_nothing().await;
   concurrent_enrollments().await;
+  enrollment_audit_records().await;
+  default_signing_key_path().await;
+  startup_log().await;
   device_flow().await;
+}
+
+/// At startup, the log gets a line for the stored public keys that
+/// have no post-quantum key. It is a warning if Core rejects these
+/// keys, and an info line if their first request enrolls them. There
+/// is no line if Core accepts an Ed25519 signature without a
+/// post-quantum key.
+async fn startup_log() {
+  let logged = Logged::start();
+  let lines = async |policy| {
+    under(policy, post_quantum::log_keys_without_post_quantum())
+      .await;
+    logged.take()
+  };
+  // Other suites leave such keys behind.
+  let counts = async || -> Vec<(String, i64)> {
+    query::signing_key::public_keys_without_post_quantum()
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|(kind, count, _)| (kind, count))
+      .collect()
+  };
+  let before = counts().await;
+
+  let fixture = Unenrolled::create("startup").await;
+  let [(_, signing), (_, device), (_, onboarding)] = &fixture.keys;
+  // Their names come first in the lines.
+  for (sql, keys) in [
+    (
+      "UPDATE users SET username = '0-user' FROM signing_keys k
+       WHERE k.user_id = users.id AND k.public_key = $1",
+      signing,
+    ),
+    (
+      "UPDATE devices SET name = '0-device' FROM device_public_keys k
+       WHERE k.device_id = devices.id AND k.public_key = $1",
+      device,
+    ),
+    (
+      "UPDATE onboarding_keys SET name = '0-onboarding'
+       WHERE public_key = $1",
+      onboarding,
+    ),
+  ] {
+    set(sql, keys).await;
+  }
+  // One line for each kind, except recovery keys.
+  let expected = [
+    ("Device", "0-device"),
+    ("OnboardingKey", "0-onboarding"),
+    ("SigningKey", "0-user: pq-startup"),
+  ]
+  .map(|(kind, name)| {
+    let before = before
+      .iter()
+      .find(|(counted, _)| counted == kind)
+      .map_or(0, |(_, count)| *count);
+    (format!("{} stored {kind} public key(s)", before + 1), name)
+  });
+  for (policy, level, says) in [
+    (
+      PostQuantumSignatures::Enrolled,
+      "INFO",
+      "have no post-quantum key yet",
+    ),
+    (Required, "WARN", "can not authenticate"),
+  ] {
+    let lines = lines(policy).await;
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, (keys, name)) in lines.iter().zip(&expected) {
+      assert!(
+        line.starts_with(&format!("{level} {keys}"))
+          && line.contains(says)
+          && line.contains(&format!("| [\"{name}\"")),
+        "{keys} {name}: {line}"
+      );
+    }
+  }
+  assert_eq!(lines(Optional).await, Vec::<String>::new());
+
+  // Not the keys which can't authenticate for another reason, nor
+  // one which is enrolled.
+  set(
+    "UPDATE devices SET enabled = FALSE FROM device_public_keys k
+     WHERE k.device_id = devices.id AND k.public_key = $1",
+    device,
+  )
+  .await;
+  set(
+    "UPDATE onboarding_keys SET expires_at = now() WHERE public_key = $1",
+    onboarding,
+  )
+  .await;
+  pin(ClientType::User, signing, &fingerprint(signing)).await;
+  assert_eq!(counts().await, before);
+  drop(logged);
+  fixture.delete().await;
 }
 
 /// What a request api and the auth management api answer the
@@ -802,7 +1034,7 @@ async fn refused_requests_enroll_nothing() {
 
   // ==== a device's key ====
 
-  let (device_key, recovery, onboarding) = (pair(), pair(), pair());
+  let (device_key, onboarding) = (pair(), pair());
   let device = query::device::create_device(CreateDevice {
     key_max_age_secs: 3600,
     ..create_device("pq-refused-device", vec![public(&device_key)])
@@ -862,59 +1094,6 @@ async fn refused_requests_enroll_nothing() {
   assert_eq!(
     stored_device_key(id, &device_key).await,
     Some(fingerprint(&device_key))
-  );
-
-  // ==== a recovery key ====
-
-  query::recovery_key::create_recovery_key(
-    query::recovery_key::CreateRecoveryKeyQuery {
-      device_id: crate::db::sql::id_uuid(id).unwrap(),
-      public_key: public(&recovery),
-      post_quantum: None,
-      expires_at: None,
-    },
-  )
-  .await
-  .unwrap();
-  // Its device outside its whitelist.
-  whitelist(&elsewhere).await.unwrap();
-  failed(
-    authenticate("RecoveryKey", proved(&recovery)).await,
-    StatusCode::FORBIDDEN,
-    DEVICE_ADDRESS_NOT_ALLOWED,
-  );
-  assert_eq!(stored_recovery_key(&recovery).await, None);
-  whitelist(&[]).await.unwrap();
-  // Expired, then used up.
-  for (unusable, usable) in [
-    (
-      "UPDATE recovery_keys SET expires_at = now() - interval '1 minute'
-       WHERE public_key = $1",
-      "UPDATE recovery_keys SET expires_at = NULL
-       WHERE public_key = $1",
-    ),
-    (
-      "UPDATE recovery_keys SET consumed_at = now()
-       WHERE public_key = $1",
-      "UPDATE recovery_keys SET consumed_at = NULL
-       WHERE public_key = $1",
-    ),
-  ] {
-    set(unusable, &recovery).await;
-    failed(
-      authenticate("RecoveryKey", proved(&recovery)).await,
-      StatusCode::UNAUTHORIZED,
-      "Invalid client credentials",
-    );
-    assert_eq!(stored_recovery_key(&recovery).await, None);
-    set(usable, &recovery).await;
-  }
-  authenticate("RecoveryKey", proved(&recovery))
-    .await
-    .unwrap();
-  assert_eq!(
-    stored_recovery_key(&recovery).await,
-    Some(fingerprint(&recovery))
   );
   query::device::delete_device(id.0.clone()).await.unwrap();
 
@@ -983,7 +1162,7 @@ async fn refused_requests_enroll_nothing() {
 
 /// Two first requests of one credential signed with different
 /// post-quantum keys: one enrolls it, the other is refused, for
-/// every kind of credential.
+/// every kind of credential a request enrolls.
 async fn concurrent_enrollments() {
   let other = pair();
 
@@ -995,21 +1174,15 @@ async fn concurrent_enrollments() {
     let kind = *kind;
     assert_eq!(stored(kind, keys).await, None, "{kind}");
     // The first one enrolls, the second finds the first kept.
-    assert_eq!(
-      pin(kind, keys, &first).await.as_ref(),
-      Some(&first),
-      "{kind}"
-    );
-    assert_eq!(
-      pin(kind, keys, &second).await.as_ref(),
-      Some(&first),
-      "{kind}"
-    );
-    assert_eq!(
-      pin(kind, keys, &first).await.as_ref(),
-      Some(&first),
-      "{kind}"
-    );
+    for (fingerprint, new) in
+      [(&first, true), (&second, false), (&first, false)]
+    {
+      assert_eq!(
+        pin(kind, keys, fingerprint).await,
+        Some((first.clone(), new)),
+        "{kind}"
+      );
+    }
     assert_eq!(
       stored(kind, keys).await.as_ref(),
       Some(&first),
@@ -1023,30 +1196,69 @@ async fn concurrent_enrollments() {
   // ==== an enrollment after another request's ====
 
   let fixture = Unenrolled::create("stale").await;
+  let records = fixture.records().await;
+  let logged = Logged::start();
   for (kind, keys) in &fixture.keys {
     let kind = *kind;
+    let enrolled = || records.enrolled(kind);
+    let named = records.named(kind);
+    let (_, (_, target, _)) = &named;
     // Requests which all found the credential not enrolled: the
     // check passes each of them.
     let not_enrolled = |signed_by: SignedBy| {
-      post_quantum::check(kind, None, &signed_by).unwrap()
+      post_quantum::check(kind, "owner", None, &signed_by, TEST_IP)
+        .unwrap()
     };
     let own = not_enrolled(proved(keys));
     let theirs = not_enrolled(forged(keys, &other));
     let again = not_enrolled(proved(keys));
     let late = not_enrolled(proved(keys));
     assert_eq!(
-      own.enroll().await.unwrap(),
+      own.enroll(enrolled()).await.unwrap(),
       Some(fingerprint(keys)),
       "{kind}"
     );
+    // Logged, with the address it was enrolled from.
+    let lines = logged.take();
+    assert!(
+      lines.len() == 1
+        && lines[0].starts_with("INFO The ")
+        && lines[0].contains(&format!(
+          "enrolled with post-quantum key {} public_key=\"{}\" \
+          owner=\"owner\" ip={TEST_IP}",
+          fingerprint(keys),
+          public(keys)
+        )),
+      "{kind}: {lines:?}"
+    );
+    // And an audit record, of the credential and its owner.
+    assert_enrollment_record(
+      &enrollment_records(target, 1).await,
+      &named,
+      TEST_IP,
+    );
     // Enrolled with another key by now: refused, as from its next
-    // request on.
-    refused(theirs.enroll().await, ANOTHER_KEY);
-    // Signed with the key it is enrolled with: taken.
+    // request on, and logged like that.
+    refused(theirs.enroll(enrolled()).await, ANOTHER_KEY);
+    let lines = logged.take();
+    assert!(
+      lines.len() == 1
+        && lines[0].starts_with("WARN Request of an enrolled")
+        && lines[0].contains("with another post-quantum key"),
+      "{kind}: {lines:?}"
+    );
+    // Signed with the key it is enrolled with: taken, and not
+    // logged or recorded as another enrollment.
     assert_eq!(
-      again.enroll().await.unwrap(),
+      again.enroll(enrolled()).await.unwrap(),
       Some(fingerprint(keys)),
       "{kind}"
+    );
+    assert_eq!(logged.take(), Vec::<String>::new(), "{kind}");
+    assert_enrollment_record(
+      &settled_enrollment_records(target).await,
+      &named,
+      TEST_IP,
     );
     assert_eq!(
       stored(kind, keys).await,
@@ -1064,11 +1276,12 @@ async fn concurrent_enrollments() {
     .await
     .unwrap();
     failed(
-      late.enroll().await,
+      late.enroll(enrolled()).await,
       StatusCode::UNAUTHORIZED,
       "Invalid client credentials",
     );
   }
+  drop(logged);
   fixture.delete().await;
 
   // ==== two first requests arriving together ====
@@ -1076,6 +1289,7 @@ async fn concurrent_enrollments() {
   // The credential's row is held while both requests authenticate:
   // each finds it not enrolled, and waits at its enrollment.
   let fixture = Unenrolled::create("race").await;
+  let records = fixture.records().await;
   for (kind, keys) in &fixture.keys {
     let kind = *kind;
     let mut holder = crate::db::pool().begin().await.unwrap();
@@ -1115,6 +1329,15 @@ async fn concurrent_enrollments() {
       stored(kind, keys).await,
       Some(fingerprint(keys)),
       "{kind}"
+    );
+    // One audit record, of the request that enrolled it.
+    let named = records.named(kind);
+    let (_, (_, target, _)) = &named;
+    enrollment_records(target, 1).await;
+    assert_enrollment_record(
+      &settled_enrollment_records(target).await,
+      &named,
+      TEST_IP,
     );
   }
 
@@ -1186,6 +1409,147 @@ async fn concurrent_enrollments() {
   assert_eq!(
     stored_signing_key(&keys).await,
     Some(fingerprint(&keys))
+  );
+  fixture.delete().await;
+}
+
+/// The request that enrolls a credential writes an audit record,
+/// beside the log line: an `Update` of the credential
+/// ([ENROLL_METHOD]) by the owner of the credential, from the address
+/// of the request. A request after the enrollment writes no record.
+/// The same is true for a signing key that the auth management API
+/// enrolls.
+async fn enrollment_audit_records() {
+  let app = crate::api::app();
+  let fixture = Unenrolled::create("records").await;
+  let records = fixture.records().await;
+  for (kind, keys) in &fixture.keys {
+    let kind = *kind;
+    let named = records.named(kind);
+    let (_, (_, target, _)) = &named;
+    let none = settled_enrollment_records(target).await;
+    assert!(none.is_empty(), "{kind}: {none:?}");
+    // The first request enrolls the credential.
+    authenticate(api_type(kind), proved(keys)).await.unwrap();
+    assert_eq!(stored(kind, keys).await, Some(fingerprint(keys)));
+    assert_enrollment_record(
+      &enrollment_records(target, 1).await,
+      &named,
+      TEST_IP,
+    );
+    // The next one finds it enrolled.
+    authenticate(api_type(kind), proved(keys)).await.unwrap();
+    assert_enrollment_record(
+      &settled_enrollment_records(target).await,
+      &named,
+      TEST_IP,
+    );
+  }
+
+  // A signing key that the auth management api enrolls, from the
+  // address of its request.
+  let keys = pair();
+  let key = query::signing_key::create_signing_key(
+    query::signing_key::CreateSigningKeyQuery {
+      user: fixture.user.id.clone(),
+      name: String::from("pq-records-manage"),
+      public_key: public(&keys),
+      post_quantum: None,
+      enabled: true,
+      expires_at: None,
+      cidr_whitelist: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let ip = IpAddr::V4(Ipv4Addr::new(10, 77, 250, 1));
+  let manage = || {
+    send(
+      &app,
+      signed_request(
+        &Signed {
+          ip: Some(ip),
+          ..Signed::user(keys.private.as_str())
+        },
+        Method::POST,
+        "/auth/manage/GetUserId",
+        b"{}",
+      ),
+    )
+  };
+  let named = (
+    (
+      ClientType::User,
+      fixture.user.id.0.clone(),
+      fixture.user.username.clone(),
+    ),
+    (
+      LogTargetKind::SigningKey,
+      key.id.0.clone(),
+      key.name.clone(),
+    ),
+  );
+  // The first request enrolls the key, the next one finds it
+  // enrolled.
+  for first in [true, false] {
+    let (status, body) = manage().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let written = if first {
+      enrollment_records(&key.id.0, 1).await
+    } else {
+      settled_enrollment_records(&key.id.0).await
+    };
+    assert_enrollment_record(&written, &named, ip);
+  }
+  assert_eq!(
+    stored_signing_key(&keys).await,
+    Some(fingerprint(&keys))
+  );
+  fixture.delete().await;
+}
+
+/// Core authenticates signing keys, and enrolls them with one
+/// function, which writes the log line and the audit record
+/// ([enrollment_audit_records]). Core rejects the default signing
+/// key path of the auth server (500). The two functions of the path
+/// write an error to the log, and the key does not change. A
+/// subsequent request enrolls the key with the function of Core.
+async fn default_signing_key_path() {
+  let fixture = Unenrolled::create("default-path").await;
+  let records = fixture.records().await;
+  let [(_, keys), _, _] = &fixture.keys;
+  let target = &records.signing_key.id.0;
+  let logged = Logged::start();
+  failed(
+    CicadaAuthImpl.get_signing_key(proved(keys)).await,
+    StatusCode::INTERNAL_SERVER_ERROR,
+    SIGNING_KEY_PATH_NOT_IN_USE,
+  );
+  failed(
+    CicadaAuthImpl
+      .pin_signing_key_post_quantum(public(keys), fingerprint(keys))
+      .await,
+    StatusCode::INTERNAL_SERVER_ERROR,
+    SIGNING_KEY_PATH_NOT_IN_USE,
+  );
+  let lines = logged.take();
+  drop(logged);
+  assert_eq!(lines.len(), 2, "{lines:?}");
+  assert!(
+    lines.iter().all(|line| line.starts_with("ERROR ")),
+    "{lines:?}"
+  );
+  assert_eq!(stored_signing_key(keys).await, None);
+  assert!(settled_enrollment_records(target).await.is_empty());
+  // The request apis enroll the key, with its audit record.
+  authenticate(api_type(ClientType::User), proved(keys))
+    .await
+    .unwrap();
+  assert_eq!(stored_signing_key(keys).await, Some(fingerprint(keys)));
+  assert_enrollment_record(
+    &enrollment_records(target, 1).await,
+    &records.named(ClientType::User),
+    TEST_IP,
   );
   fixture.delete().await;
 }
@@ -1661,15 +2025,17 @@ async fn device_keys() {
     stored_device_key(id, &k1).await,
     Some(fingerprint(&k1))
   );
-  // Removed, then added again with another fingerprint: the way to
-  // change it.
-  query::device::update_device(update_device(id, vec![public(&k4)]))
-    .await
-    .unwrap();
+  // Another key in its place first, then the key again with another
+  // fingerprint: the way to change it, which the 409 names. Each is
+  // the only key of the device.
   let replaced = format!("{}.{}", public(&k1), fingerprint(&other));
-  query::device::add_device_public_key(id, &replaced)
-    .await
-    .unwrap();
+  for key in [hybrid(&k4), replaced] {
+    let device =
+      query::device::update_device(update_device(id, vec![key]))
+        .await
+        .unwrap();
+    assert_eq!(device.public_keys.len(), 1);
+  }
   assert_eq!(
     stored_device_key(id, &k1).await,
     Some(fingerprint(&other))
@@ -1852,11 +2218,8 @@ async fn recovery_keys() {
     &created.private_key,
   )
   .unwrap();
-  assert_eq!(created.created.post_quantum, Some(fingerprint(&keys)));
-  assert_eq!(
-    stored_recovery_key(&keys).await,
-    Some(fingerprint(&keys))
-  );
+  assert_eq!(created.created.post_quantum, fingerprint(&keys));
+  assert_eq!(stored_recovery_key(&keys).await, fingerprint(&keys));
   refused(
     authenticate("RecoveryKey", classical(&keys)).await,
     POST_QUANTUM_SIGNATURE_REQUIRED,
@@ -1912,45 +2275,28 @@ async fn recovery_keys() {
     "Invalid client credentials",
   );
 
-  // ==== one stored without a fingerprint ====
+  // ==== none without its fingerprint ====
 
-  let plain = pair();
-  query::recovery_key::create_recovery_key(
-    query::recovery_key::CreateRecoveryKeyQuery {
-      device_id: crate::db::sql::id_uuid(id).unwrap(),
-      public_key: public(&plain),
-      post_quantum: None,
-      expires_at: None,
-    },
+  // Core makes each recovery key with its fingerprint, and the table
+  // takes none without it: no request enrolls a recovery key.
+  let without = sqlx::query(
+    "INSERT INTO recovery_keys
+      (id, device_id, public_key, created_at, updated_at)
+    VALUES ($1, $2, $3, now(), now())",
   )
+  .bind(uuid::Uuid::now_v7())
+  .bind(crate::db::sql::id_uuid(id).unwrap())
+  .bind(public(&pair()))
+  .execute(crate::db::pool())
   .await
-  .unwrap();
-  // The device disabled: refused, nothing enrolled.
-  query::device::update_device(enable_device(id, false))
-    .await
-    .unwrap();
-  failed(
-    authenticate("RecoveryKey", proved(&plain)).await,
-    StatusCode::FORBIDDEN,
-    DEVICE_DISABLED,
-  );
-  assert_eq!(stored_recovery_key(&plain).await, None);
-  query::device::update_device(enable_device(id, true))
-    .await
-    .unwrap();
-  refused(
-    under(Required, authenticate("RecoveryKey", proved(&plain)))
-      .await,
-    POST_QUANTUM_KEY_NOT_REGISTERED,
-  );
-  authenticate("RecoveryKey", proved(&plain)).await.unwrap();
+  .unwrap_err();
   assert_eq!(
-    stored_recovery_key(&plain).await,
-    Some(fingerprint(&plain))
-  );
-  refused(
-    authenticate("RecoveryKey", classical(&plain)).await,
-    POST_QUANTUM_SIGNATURE_REQUIRED,
+    without
+      .as_database_error()
+      .and_then(|e| e.code())
+      .as_deref(),
+    Some("23502"),
+    "a not-null violation: {without}"
   );
   query::device::delete_device(id.0.clone()).await.unwrap();
 }
@@ -2108,7 +2454,6 @@ async fn device_flow() {
   .unwrap()
   .unwrap();
   assert!(used.consumed_at.is_some());
-  assert!(used.post_quantum.is_some());
 
   server.abort();
   query::device::delete_device(id.0.clone()).await.unwrap();
