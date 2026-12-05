@@ -155,8 +155,9 @@ pub struct UpdateDevice {
   /// fingerprint when given without one; given with one where the
   /// key has none, it is enrolled. A key given with another
   /// fingerprint than the one it is enrolled with is refused (409):
-  /// remove the key, then add it again. A key still in use by a live
-  /// websocket session that is dropped here kicks that session.
+  /// set another key in its place first, then this one again. A key
+  /// still in use by a live websocket session that is dropped here
+  /// kicks that session.
   /// Refused (400) when empty, when one is no Ed25519 public key, or
   /// its fingerprint is malformed. A key on another device is a
   /// conflict (409).

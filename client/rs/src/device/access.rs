@@ -25,12 +25,16 @@ use std::{
 
 use http::StatusCode;
 use mogh_error::anyhow::{self, anyhow};
+use mogh_pki::{EncodedKeyPair, Pkcs8PrivateKey, PkiKind};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use super::Device;
 use crate::{
-  CicadaClientState, SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST,
+  CicadaClientState, HYBRID_SIGNATURE_WITHOUT_KEY,
+  POST_QUANTUM_KEY_NOT_REGISTERED, POST_QUANTUM_SIGNATURE_REQUIRED,
+  SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST,
+  SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
   entities::device::{
     DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
   },
@@ -127,6 +131,72 @@ pub(crate) fn signed_at_another_time(e: &anyhow::Error) -> bool {
     && format!("{e:#}").contains(SIGNED_AT_ANOTHER_TIME)
 }
 
+/// Tells if Core rejected a request because it has no post-quantum key
+/// for the key that signed it, or a different one. An operator must
+/// save the key on Core again, with its fingerprint ([save_again]).
+pub(crate) fn post_quantum_key_refused(e: &anyhow::Error) -> bool {
+  unauthorized_saying(
+    e,
+    [
+      POST_QUANTUM_KEY_NOT_REGISTERED,
+      SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+    ],
+  )
+}
+
+/// Tells if Core did not get the post-quantum half of a signature. The
+/// device signs all its requests with the two keys. The cause is
+/// between the device and Core, for example a proxy that removes a
+/// header.
+fn post_quantum_half_lost(e: &anyhow::Error) -> bool {
+  unauthorized_saying(
+    e,
+    [
+      HYBRID_SIGNATURE_WITHOUT_KEY,
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+    ],
+  )
+}
+
+/// Tells if `e` is a `401` with one of `texts`.
+fn unauthorized_saying(e: &anyhow::Error, texts: [&str; 2]) -> bool {
+  e.downcast_ref::<StatusCode>() == Some(&StatusCode::UNAUTHORIZED)
+    && {
+      let said = format!("{e:#}");
+      texts.iter().any(|text| said.contains(text))
+    }
+}
+
+/// Adds to the answer `e` of Core the value with which an operator
+/// saves the key on Core again: its public key with its fingerprint.
+/// Only the side that has `private_key` can tell the fingerprint.
+/// `name` is the name of the key in the text.
+pub(crate) fn save_again(
+  e: anyhow::Error,
+  name: &str,
+  private_key: &Pkcs8PrivateKey,
+) -> anyhow::Error {
+  let key = EncodedKeyPair::from_private_key(
+    PkiKind::Signature,
+    private_key.as_str(),
+  )
+  .and_then(|keys| crate::hybrid_public_key(&keys));
+  let Ok(key) = key else {
+    return e;
+  };
+  // Core keeps the post-quantum key of a key for as long as it has
+  // the key.
+  let another =
+    format!("{e:#}").contains(SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY);
+  e.context(if another {
+    format!(
+      "Save another key in place of {name} on Core, then {name} again, as {key}"
+    )
+  } else {
+    format!("Save {name} on Core again, as {key}")
+  })
+}
+
 /// Whether Core refused the device itself, whatever the request
 /// asked for: it is disabled ([DEVICE_DISABLED]), or Core does not
 /// take it from its address ([DEVICE_ADDRESS_NOT_ALLOWED]). Every
@@ -178,6 +248,15 @@ pub(crate) enum Denied {
   /// and of Core differ by more than Core tolerates. No key helps;
   /// the clocks have to be synchronized.
   ClockSkew(anyhow::Error),
+  /// `401` for the post-quantum key of the device
+  /// ([post_quantum_key_refused]). An operator must save the key of
+  /// the device on Core again. The device uses no recovery key or
+  /// onboarding key for this.
+  PostQuantumKey(anyhow::Error),
+  /// `401` because Core did not get the post-quantum half of the
+  /// signature ([post_quantum_half_lost]). A different key does not
+  /// help. An operator must correct the proxy that removes it.
+  PostQuantumLost(anyhow::Error),
   /// 429: rate limited by ip, not necessarily bad credentials.
   RateLimited,
   /// Core could not be reached ([core_unreachable]).
@@ -209,6 +288,14 @@ impl std::fmt::Display for Denied {
       Denied::ClockSkew(e) => write!(
         f,
         "The clocks of this device and of Cicada Core differ by more than Core tolerates (its signed_request_timestamp_tolerance_ms): synchronize them (NTP) | {e:#}"
+      ),
+      Denied::PostQuantumKey(e) => write!(
+        f,
+        "Cicada Core does not take the post-quantum key of this device | {e:#}"
+      ),
+      Denied::PostQuantumLost(e) => write!(
+        f,
+        "The post-quantum half of this device's signatures does not reach Cicada Core: let the X-API-PQ-PUBLIC-KEY header through what is in front of it (a proxy) | {e:#}"
       ),
       Denied::RateLimited => f.write_str(
         "Cicada Core is rate limiting this client, retry later",
@@ -243,6 +330,10 @@ impl Denied {
       Denied::UnknownHost(e)
     } else if signed_at_another_time(&e) {
       Denied::ClockSkew(e)
+    } else if post_quantum_key_refused(&e) {
+      Denied::PostQuantumKey(e)
+    } else if post_quantum_half_lost(&e) {
+      Denied::PostQuantumLost(e)
     } else if key_expired(&e) {
       Denied::KeyExpired
     } else if address_not_allowed(&e) {
@@ -269,6 +360,10 @@ impl Denied {
       Some(Denied::UnknownHost(copy()))
     } else if signed_at_another_time(e) {
       Some(Denied::ClockSkew(copy()))
+    } else if post_quantum_key_refused(e) {
+      Some(Denied::PostQuantumKey(copy()))
+    } else if post_quantum_half_lost(e) {
+      Some(Denied::PostQuantumLost(copy()))
     } else if key_expired(e) {
       Some(Denied::KeyExpired)
     } else if address_not_allowed(e) {
@@ -300,7 +395,8 @@ impl Denied {
   /// rate limit that leads to. A request refused for its timestamp
   /// or its host is not counted, nor is the next one bound to be
   /// refused (a request held up on its way is refused for its
-  /// time).
+  /// time). Core also does not count a request that it rejects for
+  /// the post-quantum half of its signature.
   fn holds_requests(&self) -> bool {
     matches!(
       self,
@@ -325,6 +421,8 @@ impl Denied {
       Denied::RateLimited => Denied::RateLimited,
       Denied::UnknownHost(e) => Denied::UnknownHost(again(e)),
       Denied::ClockSkew(e) => Denied::ClockSkew(again(e)),
+      Denied::PostQuantumKey(e) => Denied::PostQuantumKey(again(e)),
+      Denied::PostQuantumLost(e) => Denied::PostQuantumLost(again(e)),
       Denied::Unreachable(e) => Denied::Unreachable(again(e)),
       Denied::Other(e) => Denied::Other(again(e)),
     }
@@ -498,8 +596,8 @@ impl Device {
   /// to others, as Periphery's refused marker does.
   ///
   /// Clocks that are different are told as a refusal after
-  /// [`CLOCKS_MAY_AGREE`]. The device waits only for a clock that
-  /// the host did not set at boot ([Self::clocks_stay_apart]).
+  /// `CLOCKS_MAY_AGREE`. The device waits only for a clock that the
+  /// host did not set at boot.
   pub fn refusal(&self) -> watch::Receiver<Option<Arc<str>>> {
     self.access.refusal.subscribe()
   }
@@ -955,7 +1053,9 @@ impl Device {
   /// ask before anything else. Core refusing what a request asks
   /// for (the device may not read it) says nothing of the device,
   /// and holds nothing back. Nor does a request refused for its
-  /// timestamp or host, which Core does not count.
+  /// timestamp or host, which Core does not count. The same applies
+  /// to a request that Core rejects for the post-quantum half of its
+  /// signature.
   ///
   /// Once Core refused the device, one request at a time finds out
   /// whether it still does, until Core takes one. The others wait
@@ -1164,7 +1264,9 @@ impl Device {
   /// take requests for the address the device uses, the clocks
   /// differ, the device is disabled, Core is rate limiting or can't
   /// be reached. No key of this device changes those, so neither a
-  /// recovery key nor a refusal is spent on them.
+  /// recovery key nor a refusal is spent on them. The same applies if
+  /// Core does not accept the post-quantum half of the signature. An
+  /// operator corrects that, and the error tells how.
   ///
   /// An attempt which failed stands for a while ([Stands]): who
   /// asks again before Core would answer anything else is told how
@@ -1178,6 +1280,19 @@ impl Device {
       Denied::Unknown => false,
       Denied::KeyExpired => true,
       denied => {
+        // Core can't say which fingerprint is the right one, only
+        // this device can (and the application loader logs its key
+        // nowhere else).
+        let denied = match denied {
+          Denied::PostQuantumKey(e) => {
+            Denied::PostQuantumKey(save_again(
+              e,
+              "this device's key",
+              &self.keys.load().private,
+            ))
+          }
+          denied => denied,
+        };
         // An answer of Core is the one the next request gets too:
         // it stands on, for a caller which doesn't wait by itself.
         // Unless it is about a key the device signed with before.
@@ -1228,7 +1343,8 @@ impl Device {
         self.keep_standing(epoch, ATTEMPT_STANDS);
       } else {
         // What says nothing of a key (the rate limit, the clocks,
-        // the address, a recovery which may have gone through with
+        // the address, a signature which lost its post-quantum half
+        // on the way, a recovery which may have gone through with
         // its own new key) leaves a new key what it is: one Core
         // can't know. From any other answer on, Core is asked about
         // the key like about any other (it may have been registered
@@ -1240,6 +1356,7 @@ impl Device {
               Denied::RateLimited
                 | Denied::ClockSkew(_)
                 | Denied::UnknownHost(_)
+                | Denied::PostQuantumLost(_)
             )
           );
         if !not_about_a_key {
@@ -1977,6 +2094,10 @@ mod tests {
         StatusCode::UNAUTHORIZED,
         SIGNED_AT_ANOTHER_TIME,
       )),
+      Denied::PostQuantumLost(refused(
+        StatusCode::UNAUTHORIZED,
+        HYBRID_SIGNATURE_WITHOUT_KEY,
+      )),
       Denied::Disabled,
       Denied::RateLimited,
       Denied::Other(refused(
@@ -2072,6 +2193,7 @@ mod tests {
         StatusCode::UNAUTHORIZED,
         &format!("{SIGNED_FOR_ANOTHER_HOST}: 'core'"),
       ),
+      refused(StatusCode::UNAUTHORIZED, HYBRID_SIGNATURE_WITHOUT_KEY),
       refused(StatusCode::FORBIDDEN, "Device is disabled"),
     ] {
       let shown = format!("{e:#}");
@@ -2212,11 +2334,41 @@ mod tests {
     let message = clock_skew.to_string();
     assert!(message.contains("NTP"), "{message}");
     assert!(message.contains("4000ms"), "{message}");
-    // Any other 401 answer is neither.
+    // Nor is a key which Core has without its post-quantum key, or
+    // with another one, and a post-quantum half which got lost.
+    for said in [
+      POST_QUANTUM_KEY_NOT_REGISTERED,
+      SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+    ] {
+      let denied =
+        Denied::classify(refused(StatusCode::UNAUTHORIZED, said))
+          .unwrap_err();
+      assert!(matches!(denied, Denied::PostQuantumKey(_)), "{said}");
+      assert!(denied.to_string().contains(said), "{denied}");
+      assert!(!denied.holds_requests() && !denied.may_pass());
+    }
+    for said in [
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+      HYBRID_SIGNATURE_WITHOUT_KEY,
+    ] {
+      let denied =
+        Denied::classify(refused(StatusCode::UNAUTHORIZED, said))
+          .unwrap_err();
+      assert!(matches!(denied, Denied::PostQuantumLost(_)), "{said}");
+      assert!(denied.to_string().contains(said), "{denied}");
+      assert!(!denied.holds_requests() && !denied.may_pass());
+    }
+    // Any other 401 answer is none of these.
     let plain = anyhow!("Invalid client credentials")
       .context(StatusCode::UNAUTHORIZED);
     assert!(!signed_for_another_host(&plain));
     assert!(!signed_at_another_time(&plain));
+    assert!(!post_quantum_key_refused(&plain));
+    assert!(!post_quantum_half_lost(&plain));
+    assert!(!post_quantum_key_refused(
+      &anyhow!(POST_QUANTUM_KEY_NOT_REGISTERED)
+        .context(StatusCode::FORBIDDEN)
+    ));
     assert!(!signed_for_another_host(
       &anyhow!(SIGNED_FOR_ANOTHER_HOST)
         .context(StatusCode::FORBIDDEN)

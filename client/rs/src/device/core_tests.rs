@@ -17,6 +17,10 @@
 //! registered with their fingerprint (`<public key>.<fingerprint>`),
 //! or by their first request signed with both keys, and refused from
 //! then on the requests not signed with that key.
+//!
+//! Core makes each recovery key with its fingerprint
+//! ([made_recovery_key]). Because of this, no request enrolls a
+//! recovery key.
 
 use std::{
   collections::{HashMap, VecDeque},
@@ -56,7 +60,9 @@ use super::{
   testing::{generate, sibling, temp_key_path},
 };
 use crate::{
-  API_TIMESTAMP_HEADER, API_TYPE_HEADER,
+  API_PQ_PUBLIC_KEY_HEADER, API_TIMESTAMP_HEADER, API_TYPE_HEADER,
+  HYBRID_SIGNATURE_WITHOUT_KEY, POST_QUANTUM_KEY_NOT_REGISTERED,
+  SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
   api::{
     read::{GetEnvironmentsFingerprint, GetVersion},
     ws::{
@@ -107,6 +113,37 @@ fn public_key(private_key: &str) -> String {
     .into_inner()
 }
 
+/// The public key of a raw key with its fingerprint.
+fn hybrid_public_key(private_key: &str) -> String {
+  crate::hybrid_public_key(
+    &EncodedKeyPair::from_private_key(
+      PkiKind::Signature,
+      private_key,
+    )
+    .unwrap(),
+  )
+  .unwrap()
+}
+
+/// A recovery key as Core keeps it: the public key, and the
+/// fingerprint of its ML-DSA-65 key. Core makes each recovery key
+/// with the two (`recovery_keys.post_quantum` is `NOT NULL`).
+struct RecoveryKey {
+  public_key: String,
+  post_quantum: String,
+}
+
+/// The recovery key of `private_key` as Core makes it
+/// (`CreateRecoveryKey`): with its fingerprint.
+fn made_recovery_key(private_key: &str) -> RecoveryKey {
+  let (public_key, post_quantum) =
+    registered(&hybrid_public_key(private_key));
+  RecoveryKey {
+    public_key,
+    post_quantum: post_quantum.unwrap(),
+  }
+}
+
 /// One Core, for one test.
 struct World {
   /// The origins Core is configured with (`extra_hosts`).
@@ -121,11 +158,17 @@ struct World {
 struct State {
   /// The public keys of the one device Core knows.
   device_keys: Vec<String>,
-  /// The fingerprints the credentials' public keys are enrolled
-  /// with, by public key.
+  /// The fingerprints the device keys and the onboarding key are
+  /// enrolled with, by public key.
   post_quantum: HashMap<String, String>,
-  /// The public key of the device's unused recovery key.
-  recovery_key: Option<String>,
+  /// Core accepts only keys that it has with their post-quantum key
+  /// (`signed_request_post_quantum_signatures = "required"`).
+  post_quantum_required: bool,
+  /// What is in front of Core removes the header with the
+  /// post-quantum key of a request.
+  drops_post_quantum_key: bool,
+  /// The recovery key of the device, until a recovery uses it.
+  recovery_key: Option<RecoveryKey>,
   /// The public key of an onboarding key.
   onboarding_key: Option<String>,
   /// The platform token an onboarding key bound to a trusted
@@ -167,7 +210,7 @@ struct State {
   hellos: Vec<String>,
 }
 
-const WORLDS: usize = 70;
+const WORLDS: usize = 76;
 
 static WORLD: LazyLock<Vec<World>> = LazyLock::new(|| {
   (0..WORLDS)
@@ -267,9 +310,10 @@ impl<const N: usize> AuthImpl for Core<N> {
         let mut state = state::<N>();
         let known = match client_type.as_str() {
           "Device" => state.device_keys.contains(&signer.public_key),
-          "RecoveryKey" => {
-            state.recovery_key.as_ref() == Some(&signer.public_key)
-          }
+          "RecoveryKey" => state
+            .recovery_key
+            .as_ref()
+            .is_some_and(|key| key.public_key == signer.public_key),
           "OnboardingKey" => {
             state.onboarding_key.as_ref() == Some(&signer.public_key)
           }
@@ -278,13 +322,23 @@ impl<const N: usize> AuthImpl for Core<N> {
         if !known {
           return Err(invalid());
         }
-        // The post-quantum key first, as Core checks it.
+        // The post-quantum key first, as Core checks it. A recovery
+        // key has the fingerprint Core made it with, so its request
+        // enrolls nothing (Core's `post_quantum::check_enrolled`).
+        let policy = match state.post_quantum_required {
+          true => PostQuantumSignatures::Required,
+          false => PostQuantumSignatures::Enrolled,
+        };
+        let pinned = match (client_type.as_str(), &state.recovery_key)
+        {
+          ("RecoveryKey", Some(key)) => {
+            Some(key.post_quantum.clone())
+          }
+          _ => state.post_quantum.get(&signer.public_key).cloned(),
+        };
         if let Some(fingerprint) = check_post_quantum_pin(
-          PostQuantumSignatures::Enrolled,
-          state
-            .post_quantum
-            .get(&signer.public_key)
-            .map(String::as_str),
+          policy,
+          pinned.as_deref(),
           signer.post_quantum.as_deref(),
         )? {
           state
@@ -311,7 +365,10 @@ impl<const N: usize> AuthImpl for Core<N> {
             Who::Device(signer)
           }
           "RecoveryKey"
-            if state.recovery_key.as_ref() == Some(&signer) =>
+            if state
+              .recovery_key
+              .as_ref()
+              .is_some_and(|key| key.public_key == signer) =>
           {
             Who::RecoveryKey
           }
@@ -562,6 +619,9 @@ async fn front<const N: usize>(req: Request, next: Next) -> Response {
       .and_then(|value| value["type"].as_str().map(String::from))
       .unwrap_or_default()
   };
+  if state::<N>().drops_post_quantum_key {
+    parts.headers.remove(API_PQ_PUBLIC_KEY_HEADER);
+  }
   let (clock_offset_ms, refuse_upgrade, scripted) = {
     let mut state = state::<N>();
     let scripted = state.script.pop_front().flatten();
@@ -865,7 +925,7 @@ fn a_recovery_key_is_presented_within_cores_rate_limit() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-core-knows")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) =
     device("core-recover", &address, Some(RECOVERY_KEY), None);
@@ -887,14 +947,16 @@ fn a_recovery_key_is_presented_within_cores_rate_limit() {
     let state = state::<N>();
     assert_eq!(state.device_keys, [live_key(&device)]);
     assert!(state.recovery_key.is_none());
-    // Registered with its fingerprint: enrolled from the start. The
-    // recovery key was enrolled by its request, signed with both.
+    // Registered with its fingerprint: enrolled from the start.
     assert_eq!(
       state.post_quantum.get(&live_key(&device)),
       Some(&live_fingerprint(&device))
     );
+    // Core made the recovery key with its fingerprint, and took the
+    // recovery because it was signed with both keys. The request
+    // enrolled nothing.
     assert!(
-      state.post_quantum.contains_key(&public_key(RECOVERY_KEY))
+      !state.post_quantum.contains_key(&public_key(RECOVERY_KEY))
     );
   }
   assert!(!sibling(&key, ".next").exists());
@@ -968,7 +1030,7 @@ fn a_core_without_the_devices_address_is_asked_for_nothing_else() {
   let address = serve::<N>(Some(&["https://cicada.example.com"]));
   {
     let mut state = state::<N>();
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     state.onboarding_key = Some(public_key(ONBOARDING_KEY));
   }
   let (device, key) = device(
@@ -1017,7 +1079,7 @@ fn clocks_which_differ_are_not_a_refused_key() {
   let address = serve::<N>(None);
   {
     let mut state = state::<N>();
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     state.clock_offset_ms = 60_000;
   }
   let (device, _) =
@@ -1067,7 +1129,7 @@ fn clocks_which_stay_apart_are_told() {
   let address = serve::<N>(None);
   {
     let mut state = state::<N>();
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     state.clock_offset_ms = 60_000;
   }
   let (device, _) =
@@ -1246,7 +1308,7 @@ fn a_new_device_tells_clocks_which_stay_apart() {
 fn a_rate_limited_device_presents_nothing() {
   const N: usize = 4;
   let address = serve::<N>(None);
-  state::<N>().recovery_key = Some(public_key(RECOVERY_KEY));
+  state::<N>().recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   // Another device behind the same address used up the attempts.
   let (other, _) = device("core-limited-other", &address, None, None);
   for _ in 0..5 {
@@ -1377,7 +1439,7 @@ fn a_new_key_recovers_without_a_refusal() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-which-was-lost")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) = new_device(
     "core-new-recover",
@@ -1407,7 +1469,7 @@ fn a_restart_with_a_waiting_candidate_presents_the_recovery_key() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-core-knows")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) =
     device("core-restart", &address, Some(RECOVERY_KEY), None);
@@ -1551,7 +1613,7 @@ fn a_refused_recovery_key_is_presented_again_later() {
   );
   // Core takes the recovery key now. Not long after, it is not
   // presented (nor is Core asked about the key it left behind).
-  state::<N>().recovery_key = Some(public_key(RECOVERY_KEY));
+  state::<N>().recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   device.time_passes();
   assert!(
     device
@@ -1679,7 +1741,7 @@ fn a_request_signed_at_another_time_goes_out_again() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-which-was-lost")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     state.clock_offset_ms = 60_000;
   }
   let (device, _) = new_device(
@@ -1908,7 +1970,7 @@ fn an_expired_candidate_does_not_keep_the_recovery_key_back() {
     let mut state = state::<N>();
     state.device_keys = vec![live_key(&device), candidate.clone()];
     state.keys_expired = true;
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
 
   device.ensure_access().unwrap();
@@ -1923,6 +1985,256 @@ fn an_expired_candidate_does_not_keep_the_recovery_key_back() {
   );
   assert_eq!(live_key(&device), candidate);
   assert_eq!(state::<N>().device_keys, [candidate]);
+  assert!(!sibling(&key, ".next").exists());
+}
+
+/// Core has the key of the device without its post-quantum key, or
+/// with a different one. The device does not use its recovery key or
+/// its onboarding key for this: an operator must save the key on Core
+/// again. The error has the answer of Core and the value to save.
+#[test]
+fn a_refused_post_quantum_key_is_told_and_not_replaced() {
+  const N: usize = 70;
+  let address = serve::<N>(None);
+  let (device, key) = device(
+    "core-post-quantum-key",
+    &address,
+    Some(RECOVERY_KEY),
+    Some(ONBOARDING_KEY),
+  );
+  let live = live_key(&device);
+  let fingerprint = live_fingerprint(&device);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live.clone()];
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
+    state.onboarding_key = Some(public_key(ONBOARDING_KEY));
+  }
+
+  for (required, pinned, said, correct) in [
+    (
+      true,
+      None,
+      POST_QUANTUM_KEY_NOT_REGISTERED,
+      "Save this device's key on Core again, as",
+    ),
+    (
+      false,
+      Some("of another key"),
+      SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+      "Save another key in place of this device's key on Core, then this device's key again, as",
+    ),
+  ] {
+    {
+      let mut state = state::<N>();
+      state.post_quantum_required = required;
+      state.post_quantum = pinned
+        .map(|pinned| (live.clone(), String::from(pinned)))
+        .into_iter()
+        .collect();
+    }
+    let e = device.ensure_access().unwrap_err();
+    assert!(
+      matches!(e.downcast_ref(), Some(Denied::PostQuantumKey(_))),
+      "{e:#}"
+    );
+    let told = format!("{e:#}");
+    assert!(told.contains(said), "{told}");
+    assert!(
+      told.contains(&format!("{correct} {live}.{fingerprint}")),
+      "{told}"
+    );
+    assert_eq!(refusal(&device), Some(told));
+    assert_eq!(requests::<N>(), ["Device GetVersion 401"]);
+    // Who asks again right away is told the same, as from memory.
+    let e = device.ensure_access().unwrap_err();
+    assert_eq!(refusal(&device), Some(format!("{e:#}")));
+    assert_eq!(requests::<N>(), [] as [&str; 0]);
+
+    // The operator saves it. The device did not replace its key.
+    state::<N>()
+      .post_quantum
+      .insert(live.clone(), fingerprint.clone());
+    device.time_passes();
+    device.ensure_access().unwrap();
+    assert_eq!(requests::<N>(), ["Device GetVersion 200"]);
+    assert_eq!(refusal(&device), None);
+    assert_eq!(live_key(&device), live);
+    assert!(!sibling(&key, ".next").exists());
+  }
+}
+
+/// The answer to the upgrade of the websocket tells the refused
+/// post-quantum key too: the supervisor does not onboard the device.
+#[test]
+fn a_refused_post_quantum_key_is_told_by_the_link() {
+  const N: usize = 74;
+  let address = serve::<N>(None);
+  let (device, _) = device(
+    "core-post-quantum-link",
+    &address,
+    None,
+    Some(ONBOARDING_KEY),
+  );
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live_key(&device)];
+    state.onboarding_key = Some(public_key(ONBOARDING_KEY));
+    state.post_quantum_required = true;
+  }
+
+  supervise(&device, Some(Duration::from_millis(1500)));
+  assert_eq!(requests::<N>(), ["Device GET /ws 401"]);
+  let told = refusal(&device).expect("told of the refusal");
+  assert!(told.contains(POST_QUANTUM_KEY_NOT_REGISTERED), "{told}");
+  assert!(
+    told.contains(&format!(
+      "{}.{}",
+      live_key(&device),
+      live_fingerprint(&device)
+    )),
+    "{told}"
+  );
+}
+
+/// A proxy removes the header with the post-quantum key of each
+/// request. The error names the header. A device with a new key sends
+/// no request with that key until it has access.
+#[test]
+fn a_lost_post_quantum_key_header_is_named() {
+  const N: usize = 71;
+  let address = serve::<N>(None);
+  let (known, _) = device(
+    "core-post-quantum-lost",
+    &address,
+    Some(RECOVERY_KEY),
+    Some(ONBOARDING_KEY),
+  );
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live_key(&known)];
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
+    state.onboarding_key = Some(public_key(ONBOARDING_KEY));
+    state.drops_post_quantum_key = true;
+  }
+  let names_the_header = |device: &Device| {
+    let e = device.ensure_access().unwrap_err();
+    assert!(
+      matches!(e.downcast_ref(), Some(Denied::PostQuantumLost(_))),
+      "{e:#}"
+    );
+    let told = format!("{e:#}");
+    assert!(told.contains(HYBRID_SIGNATURE_WITHOUT_KEY), "{told}");
+    assert!(told.contains("a proxy"), "{told}");
+  };
+  names_the_header(&known);
+  assert_eq!(requests::<N>(), ["Device GetVersion 401"]);
+  state::<N>().drops_post_quantum_key = false;
+  known.time_passes();
+  known.ensure_access().unwrap();
+  assert_eq!(requests::<N>(), ["Device GetVersion 200"]);
+
+  // The recovery request and the onboarding request of a new device.
+  for (name, recovery, onboarding, request) in [
+    (
+      "core-post-quantum-lost-recovery",
+      Some(RECOVERY_KEY),
+      None,
+      "RecoveryKey RecoverDevice",
+    ),
+    (
+      "core-post-quantum-lost-onboarding",
+      None,
+      Some(ONBOARDING_KEY),
+      "OnboardingKey CreateDevice",
+    ),
+  ] {
+    {
+      let mut state = state::<N>();
+      state.device_keys.clear();
+      state.drops_post_quantum_key = true;
+    }
+    let (new, _) = new_device(name, &address, recovery, onboarding);
+    for _ in 0..2 {
+      names_the_header(&new);
+      assert_eq!(requests::<N>(), [format!("{request} 401")]);
+      new.time_passes();
+    }
+    state::<N>().drops_post_quantum_key = false;
+    new.ensure_access().unwrap();
+    assert_eq!(
+      requests::<N>(),
+      [format!("{request} 200"), "Device GetVersion 200".into()]
+    );
+  }
+}
+
+/// Core has the onboarding key without its post-quantum key. The error
+/// names that key, and has the value to save.
+#[test]
+fn a_refused_post_quantum_key_of_the_onboarding_key_is_named() {
+  const N: usize = 72;
+  let address = serve::<N>(None);
+  {
+    let mut state = state::<N>();
+    state.onboarding_key = Some(public_key(ONBOARDING_KEY));
+    state.post_quantum_required = true;
+  }
+  let (device, _) = new_device(
+    "core-post-quantum-onboarding",
+    &address,
+    None,
+    Some(ONBOARDING_KEY),
+  );
+  let e = format!("{:#}", device.ensure_access().unwrap_err());
+  assert!(e.contains(POST_QUANTUM_KEY_NOT_REGISTERED), "{e}");
+  assert!(
+    e.contains(&format!(
+      "Save the onboarding key on Core again, as {}",
+      hybrid_public_key(ONBOARDING_KEY)
+    )),
+    "{e}"
+  );
+  assert_eq!(requests::<N>(), ["OnboardingKey CreateDevice 401"]);
+}
+
+/// An operator saved the new key of an earlier try on Core, without
+/// its post-quantum key. The device cannot use that key, and it uses
+/// the recovery key. Core then has the new key with its post-quantum
+/// key.
+#[test]
+fn a_candidate_without_its_post_quantum_key_is_recovered() {
+  const N: usize = 73;
+  let address = serve::<N>(None);
+  let (device, key) = device(
+    "core-post-quantum-candidate",
+    &address,
+    Some(RECOVERY_KEY),
+    None,
+  );
+  let candidate = waiting_candidate(&device);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![candidate.clone()];
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
+    state.post_quantum_required = true;
+  }
+
+  device.ensure_access().unwrap();
+  assert_eq!(
+    requests::<N>(),
+    [
+      "Device GetVersion 401",
+      "Device GetVersion 401",
+      "RecoveryKey RecoverDevice 200",
+      "Device GetVersion 200",
+    ]
+  );
+  assert_eq!(live_key(&device), candidate);
+  assert_eq!(
+    state::<N>().post_quantum.get(&candidate),
+    Some(&live_fingerprint(&device))
+  );
   assert!(!sibling(&key, ".next").exists());
 }
 
@@ -2039,7 +2351,7 @@ fn a_recovery_without_an_answer_asks_about_its_key_first() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-core-knows")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) =
     device("core-lost-answer", &address, Some(RECOVERY_KEY), None);
@@ -2285,7 +2597,7 @@ fn a_refused_upgrade_alone_spends_no_recovery_key() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![live.clone()];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     state.refuse_upgrade = Some("Invalid client credentials");
   }
 
@@ -2477,7 +2789,7 @@ fn a_refused_recovery_does_not_ask_about_its_key() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-core-knows")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     // The device's key, then the recovery: refused, not for its key.
     state.script = [None, Some(StatusCode::FORBIDDEN)].into();
   }
@@ -2632,7 +2944,7 @@ fn a_new_key_started_before_core_recovers_without_a_refusal() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-which-was-lost")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) = new_device(
     "core-new-recover-early",
@@ -3012,7 +3324,7 @@ fn a_recovery_which_may_have_gone_through_leaves_a_new_key_new() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-which-was-lost")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
     // What is in front of Core answers the recovery in its place.
     state.script = [Some(StatusCode::BAD_GATEWAY)].into();
   }
@@ -3054,7 +3366,7 @@ fn a_recovery_whose_switch_failed_is_come_back_to() {
   {
     let mut state = state::<N>();
     state.device_keys = vec![String::from("the-key-core-knows")];
-    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
   }
   let (device, key) =
     device("core-switch-failed", &address, Some(RECOVERY_KEY), None);
@@ -3775,4 +4087,216 @@ fn a_hook_run_report_that_fails_on_the_websocket_is_not_resent() {
       .all(|request| !request.contains("ReportHookRun")),
     "{requests:?}"
   );
+}
+
+/// The directory where Docker puts secrets. [tmpfs_over_run] makes
+/// this directory in a mount namespace of the test.
+#[cfg(target_os = "linux")]
+const RUN_SECRETS: &str = "/run/secrets";
+
+/// The environment variable that identifies a process in the user
+/// and mount namespace of [run_with_a_tmpfs_over_run].
+#[cfg(target_os = "linux")]
+const RUN_SECRETS_TEST: &str = "CICADA_CLIENT_RUN_SECRETS_TEST";
+
+/// Starts the ignored test `test` (its full name) as root of a new
+/// user and mount namespace. In this namespace, [tmpfs_over_run]
+/// mounts a tmpfs on `/run`. The test then has files in the
+/// `/run/secrets/` directory, and other processes do not see them.
+/// If `unshare` or user namespaces are not available, this function
+/// writes the cause and does not start the test. The mogh_pki tests
+/// of the same rule use this method.
+#[cfg(target_os = "linux")]
+fn run_with_a_tmpfs_over_run(test: &str) {
+  let output = std::process::Command::new("unshare")
+    .args(["--user", "--map-root-user", "--mount", "--"])
+    .arg(std::env::current_exe().unwrap())
+    .args([
+      "--exact",
+      test,
+      "--ignored",
+      "--nocapture",
+      "--test-threads=1",
+    ])
+    .env(RUN_SECRETS_TEST, "1")
+    .output();
+  let output = match output {
+    Ok(output) => output,
+    Err(e) => {
+      eprintln!("Can't run unshare, skipping: {e}");
+      return;
+    }
+  };
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  if !output.status.success() && stdout.is_empty() {
+    eprintln!("No user namespaces, skipping: {stderr}");
+    return;
+  }
+  assert!(
+    output.status.success()
+      && stdout.contains("1 passed")
+      && !stdout.contains("skipping")
+      && !stderr.contains("skipping"),
+    "{stdout}\n{stderr}"
+  );
+}
+
+/// Mounts a tmpfs on `/run` in the namespace of
+/// [run_with_a_tmpfs_over_run], the same as the `/run` of a
+/// container. Then makes the [RUN_SECRETS] directory. Gives `false`
+/// if the process is not in this namespace. The test then does
+/// nothing.
+#[cfg(target_os = "linux")]
+fn tmpfs_over_run() -> bool {
+  if std::env::var_os(RUN_SECRETS_TEST).is_none() {
+    eprintln!("Not in a mount namespace, skipping");
+    return false;
+  }
+  let status = std::process::Command::new("mount")
+    .args(["-t", "tmpfs", "tmpfs", "/run"])
+    .status()
+    .unwrap();
+  assert!(status.success());
+  std::fs::create_dir(RUN_SECRETS).unwrap();
+  true
+}
+
+/// A device key file in `/run/secrets/` is a key that the device
+/// cannot rotate (the rule of mogh_pki 4.2.1). Docker Compose writes
+/// a secret to this directory again each time that it starts the
+/// container. After a rotation, this copy has the previous key,
+/// which Cicada does not accept. Starts
+/// [key_file_in_run_secrets_in_namespace] with files in the
+/// `/run/secrets/` directory of a namespace
+/// ([run_with_a_tmpfs_over_run]).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_file_in_run_secrets_is_not_rotated() {
+  run_with_a_tmpfs_over_run(
+    "device::core_tests::key_file_in_run_secrets_in_namespace",
+  );
+}
+
+/// The key is due (a third of its lifetime is left). The startup
+/// check, the check of a process without the supervisor, and the
+/// supervisor do not start a rotation and do not write a file. The
+/// supervisor sends one request for the expiry of the key, for a
+/// warning, and does not send it again. The rotation request of Core
+/// does not rotate the key. A recovery is unusable: the device does
+/// not send a request, and Core keeps the recovery key. The result is
+/// the same with a candidate at `<key>.next` from a previous recovery
+/// or rotation.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run in a user and mount namespace by a_key_file_in_run_secrets_is_not_rotated"]
+fn key_file_in_run_secrets_in_namespace() {
+  use super::{
+    access::Present,
+    recover::Unusable,
+    rotation::{MaxAge, NotRotatable, OnDemand},
+  };
+
+  const N: usize = 75;
+  const DAY: u64 = 24 * 60 * 60;
+  if !tmpfs_over_run() {
+    return;
+  }
+  let key = std::path::Path::new(RUN_SECRETS).join("device.key");
+  generate().private.write_pem_sync(&key).unwrap();
+  let address = serve::<N>(None);
+  let (device, _) =
+    start(key.clone(), &address, Some(RECOVERY_KEY), None);
+  let live = live_key(&device);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live.clone()];
+    state.recovery_key = Some(made_recovery_key(RECOVERY_KEY));
+    // A third of the lifetime is left: the key is due.
+    state.key_lifetime = Some((30 * DAY as i64, DAY as i64));
+  }
+  // The names and the bytes of the files in /run/secrets.
+  let files = || {
+    let mut files = std::fs::read_dir(RUN_SECRETS)
+      .unwrap()
+      .map(|entry| {
+        let entry = entry.unwrap();
+        (entry.file_name(), std::fs::read(entry.path()).unwrap())
+      })
+      .collect::<Vec<_>>();
+    files.sort();
+    files
+  };
+  let before = files();
+  let no_requests = Vec::<String>::new();
+  assert_eq!(
+    device.key_not_rotatable(),
+    Some(NotRotatable::DockerSecret(key.clone()))
+  );
+
+  // The startup check and the check of a process without the
+  // supervisor (the loader) send no request.
+  assert_eq!(device.rotation_startup_blocking(), MaxAge::Unknown);
+  assert_eq!(requests::<N>(), no_requests);
+  let max_age = MaxAge::Known(Some(Duration::from_secs(30 * DAY)));
+  let on_demand = OnDemand::new(&device, max_age);
+  on_demand.due_now();
+  on_demand.check(&device);
+  assert_eq!(requests::<N>(), no_requests);
+  // A rotation gives the reason, and sends no request.
+  let e = device.rotate_now().unwrap_err().to_string();
+  assert!(
+    e.contains("is in /run/secrets/")
+      && e.contains("cannot be rotated"),
+    "{e}"
+  );
+  assert_eq!(requests::<N>(), no_requests);
+  // The loader asks for the expiry one time, to warn.
+  device.warn_if_unrotatable_key_expires();
+  assert_eq!(requests::<N>(), ["Device GetDevicePublicKeyInfo 200"]);
+
+  // The supervisor asks for the expiry at the first check, to warn,
+  // and not at the next check. Core's request rotates nothing.
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  runtime.spawn(super::rotation::supervisor(device.clone(), max_age));
+  device.check_key_soon();
+  let started = std::time::Instant::now();
+  while state::<N>().log.is_empty() {
+    assert!(started.elapsed() < Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  device.check_key_soon();
+  device.request_rotation();
+  std::thread::sleep(Duration::from_millis(500));
+  runtime.shutdown_timeout(Duration::from_secs(2));
+  assert_eq!(requests::<N>(), ["Device GetDevicePublicKeyInfo 200"]);
+
+  // A recovery is unusable. The device sends no request, and Core
+  // keeps the recovery key.
+  let unusable = |present: Present| {
+    let e =
+      device.recover(device.access_epoch(), present).unwrap_err();
+    assert!(e.is::<Unusable>(), "{e:#}");
+    assert!(e.to_string().contains("is in /run/secrets/"), "{e:#}");
+    assert_eq!(requests::<N>(), no_requests);
+  };
+  unusable(Present::Yes);
+  // Also with a candidate of an earlier attempt, without a recovery
+  // key: the switch to the candidate writes the key file too.
+  let candidate = sibling(&key, ".next");
+  generate().private.write_pem_sync(&candidate).unwrap();
+  let with_candidate = files();
+  unusable(Present::NotConfigured);
+  assert_eq!(files(), with_candidate);
+  std::fs::remove_file(&candidate).unwrap();
+
+  assert_eq!(files(), before);
+  assert_eq!(live_key(&device), live);
+  let state = state::<N>();
+  assert_eq!(state.device_keys, [live]);
+  assert!(state.recovery_key.is_some());
 }

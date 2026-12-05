@@ -561,7 +561,11 @@ pub struct PeripheryConfig {
   /// give them time to start, after which nothing needs to stay
   /// on disk. If a mount does not get ready, the time counts from
   /// the first mount that is, so the secrets of the other mounts do
-  /// not stay on the host.
+  /// not stay on the host. For a mount with `clear=true`, the time
+  /// also counts from a sync that stops with an error and keeps
+  /// secrets on the host. The sync wrote these secrets, or a previous
+  /// start of Periphery wrote them. For a mount with `clear=false`,
+  /// such a sync does not start the time.
   ///
   /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
   ///

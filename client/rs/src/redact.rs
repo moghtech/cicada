@@ -149,7 +149,7 @@ mod tests {
     });
     let recovery_key = json!({
       "id": "rk", "device": "d", "public_key": "p",
-      "created_at": at, "updated_at": at,
+      "post_quantum": "f", "created_at": at, "updated_at": at,
     });
     assert_redacted::<CreateUser>(
       "CreateUser",

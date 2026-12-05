@@ -25,8 +25,7 @@ pub struct RecoveryKeyRecord {
   /// `public_key`: Core generates the key, and stores it enrolled,
   /// so the recovery request has to be signed with both keys (as
   /// Periphery and `cicada_loader` sign it).
-  #[serde(default)]
-  pub post_quantum: Option<String>,
+  pub post_quantum: String,
   /// Expiry timestamp, or null for no expiry. An expired recovery
   /// key cannot be used.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]

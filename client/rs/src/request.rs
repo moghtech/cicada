@@ -378,6 +378,16 @@ pub(crate) fn version_request() -> RequestBody<'static, GetVersion> {
   request_body("GetVersion", GetVersion {})
 }
 
+/// The texts of a `401` that is not about an unknown key.
+const NOT_AN_UNKNOWN_KEY: [&str; 6] = [
+  crate::SIGNED_FOR_ANOTHER_HOST,
+  crate::SIGNED_AT_ANOTHER_TIME,
+  crate::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+  crate::POST_QUANTUM_KEY_NOT_REGISTERED,
+  crate::POST_QUANTUM_SIGNATURE_REQUIRED,
+  crate::HYBRID_SIGNATURE_WITHOUT_KEY,
+];
+
 /// What the authentication probe's answer says
 /// ([CicadaClient::get_client_state](crate::CicadaClient::get_client_state)):
 ///
@@ -393,7 +403,9 @@ pub(crate) fn version_request() -> RequestBody<'static, GetVersion> {
 ///   at a time too far from its clock
 ///   ([SIGNED_AT_ANOTHER_TIME](crate::SIGNED_AT_ANOTHER_TIME)). No
 ///   key gets through then, so it is an error of its own, not
-///   credentials to replace.
+///   credentials to replace. The same applies if the answer is about
+///   the post-quantum half of the signature
+///   ([`NOT_AN_UNKNOWN_KEY`] has all these texts).
 /// - Anything else is an error, its status the outermost context
 ///   where Core answered.
 pub(crate) fn client_state(
@@ -409,8 +421,7 @@ pub(crate) fn client_state(
     }
     Some(StatusCode::UNAUTHORIZED) => {
       let refusal = format!("{e:#}");
-      if refusal.contains(crate::SIGNED_FOR_ANOTHER_HOST)
-        || refusal.contains(crate::SIGNED_AT_ANOTHER_TIME)
+      if NOT_AN_UNKNOWN_KEY.iter().any(|said| refusal.contains(said))
       {
         CicadaClientState::OtherError(e)
       } else {
@@ -639,10 +650,8 @@ macro_rules! client {
 
       /// Get client state based on an authenticated call to
       /// [GetVersion](crate::api::read::GetVersion), signed and
-      /// sent as [Self::read] sends one (see [Self::post]), its
-      /// answer read up to a line's worth
-      /// ([client_state](crate::request::client_state) says what
-      /// each answer means).
+      /// sent as [Self::read] sends one, its answer read up to a
+      /// line's worth (`client_state` says what each answer means).
       pub $($async)? fn get_client_state(&self) -> CicadaClientState {
         let post = match self
           .signer
@@ -1241,7 +1250,10 @@ pub(crate) mod tests {
   use crate::{
     API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER,
     API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER,
-    SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST, SignedRequest,
+    HYBRID_SIGNATURE_WITHOUT_KEY, POST_QUANTUM_KEY_NOT_REGISTERED,
+    POST_QUANTUM_SIGNATURE_REQUIRED, SIGNED_AT_ANOTHER_TIME,
+    SIGNED_FOR_ANOTHER_HOST, SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+    SignedRequest,
   };
 
   fn signer(
@@ -1822,7 +1834,9 @@ pub(crate) mod tests {
 
   /// A 401 means a key Core doesn't know, unless Core says the
   /// request was made for another host or at another time: then no
-  /// key gets through, and none is to be replaced.
+  /// key gets through, and none is to be replaced. The same applies
+  /// if Core says that it does not accept the post-quantum half of the
+  /// signature.
   #[test]
   fn refusals_which_are_not_about_the_key_are_told_apart() {
     // Core's answer as the client reads it (mogh_auth_client's
@@ -1862,6 +1876,30 @@ pub(crate) mod tests {
         StatusCode::UNAUTHORIZED,
         format!(
           "{SIGNED_AT_ANOTHER_TIME}: X-API-TIMESTAMP is 4000ms from it, 1000ms are tolerated"
+        ),
+      ),
+      (
+        StatusCode::UNAUTHORIZED,
+        format!(
+          "{SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY} than the one this key is registered with"
+        ),
+      ),
+      (
+        StatusCode::UNAUTHORIZED,
+        format!(
+          "{POST_QUANTUM_KEY_NOT_REGISTERED}, and this server only takes keys which are"
+        ),
+      ),
+      (
+        StatusCode::UNAUTHORIZED,
+        format!(
+          "{POST_QUANTUM_SIGNATURE_REQUIRED}: this key is registered with its post-quantum key"
+        ),
+      ),
+      (
+        StatusCode::UNAUTHORIZED,
+        format!(
+          "X-API-SIGNATURE is not a signature (64 bytes, base64): {HYBRID_SIGNATURE_WITHOUT_KEY}"
         ),
       ),
       (StatusCode::FORBIDDEN, String::from("Device is disabled")),

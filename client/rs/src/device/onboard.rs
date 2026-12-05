@@ -6,7 +6,9 @@ use tracing::{info, instrument};
 
 use super::{
   Device,
-  access::{Denied, core_unreachable},
+  access::{
+    Denied, core_unreachable, post_quantum_key_refused, save_again,
+  },
 };
 use crate::{
   CicadaClientState, api::write::CreateDevice, entities::ClientType,
@@ -159,7 +161,13 @@ impl Device {
     // hangs the (blocking) onboarding call with no timeout at all.
     .reqwest(self.reqwest_client()?)
     .build()?;
-    onboarding_client.write(request).map(|_| ())
+    onboarding_client.write(request).map(|_| ()).map_err(|e| {
+      if post_quantum_key_refused(&e) {
+        save_again(e, "the onboarding key", &onboarding_key)
+      } else {
+        e
+      }
+    })
   }
 
   /// `CreateDevice` presenting the platform token: a bearer
@@ -214,13 +222,15 @@ fn onboarding_token(configured: &str) -> anyhow::Result<String> {
 /// for the device's own key: an address Core is not configured
 /// with, clocks which differ, the rate limit, a Core which can't be
 /// reached. A new device asks nothing before it onboards, so this
-/// is where it finds out.
+/// is where it finds out. The same applies if Core did not get the
+/// post-quantum half of the signature.
 fn onboarding_failed(e: anyhow::Error) -> anyhow::Error {
   const CONTEXT: &str = "Failed to create device";
   match Denied::answer(&e) {
     Some(
       denied @ (Denied::UnknownHost(_)
       | Denied::ClockSkew(_)
+      | Denied::PostQuantumLost(_)
       | Denied::RateLimited),
     ) => anyhow::Error::from(denied).context(CONTEXT),
     _ if core_unreachable(&e) => {

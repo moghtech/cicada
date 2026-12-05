@@ -566,7 +566,10 @@ pub(crate) fn validate_address(address: &str) -> anyhow::Result<()> {
 /// fail at once.
 #[cfg(test)]
 pub(crate) mod testing {
-  use std::path::{Path, PathBuf};
+  use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+  };
 
   use mogh_pki::{EncodedKeyPair, PkiKind};
 
@@ -585,12 +588,42 @@ pub(crate) mod testing {
   }
 
   /// `<dir>/device.key` in a fresh, empty directory unique to
-  /// `name` (and this process).
+  /// `name` (and this process). [TestDirs] removes the directory when
+  /// the thread that uses this function stops. Use this function on
+  /// the thread of the test.
   pub(crate) fn temp_key_path(name: &str) -> PathBuf {
     let dir = temp_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    TEST_DIRS.with(|dirs| dirs.0.borrow_mut().push(dir.clone()));
     dir.join("device.key")
+  }
+
+  /// The directories that [temp_key_path] made on one thread. Each
+  /// test starts on a new thread, and this value drops when that
+  /// thread stops, also when the test stops with a panic. Then it
+  /// removes these directories. It also removes the directory of this
+  /// process and `cicada-device-tests` if they are empty.
+  struct TestDirs(RefCell<Vec<PathBuf>>);
+
+  impl Drop for TestDirs {
+    fn drop(&mut self) {
+      for dir in self.0.get_mut().drain(..) {
+        let _ = std::fs::remove_dir_all(dir);
+      }
+      // Only an empty directory goes: the tests on the other threads,
+      // and the other test processes, keep theirs.
+      let root = temp_root();
+      let _ = std::fs::remove_dir(root);
+      if let Some(all) = root.parent() {
+        let _ = std::fs::remove_dir(all);
+      }
+    }
+  }
+
+  thread_local! {
+    static TEST_DIRS: TestDirs =
+      const { TestDirs(RefCell::new(Vec::new())) };
   }
 
   /// Where this test process keeps its key files:

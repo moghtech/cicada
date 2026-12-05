@@ -259,6 +259,28 @@ pub use mogh_auth_client::signature::{
   SIGNED_FOR_ANOTHER_HOST, SignedRequest, url_host,
 };
 
+// Texts of the auth server which mogh_auth_client has no constant
+// for. A test of Core compares them with what the auth server
+// answers (`auth::signed_requests`).
+
+/// The start of a `401` answer: Core has a different post-quantum key
+/// for the key that signed the request.
+pub const SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY: &str =
+  "Signed with another post-quantum key";
+
+/// The start of a `401` answer: Core has no post-quantum key for the
+/// key that signed the request. Core gives this answer only if it must
+/// have one for each key
+/// (`signed_request_post_quantum_signatures = "required"`).
+pub const POST_QUANTUM_KEY_NOT_REGISTERED: &str =
+  "This key is registered without its post-quantum key";
+
+/// A part of a `401` answer: the request has a signature of the two
+/// keys, but no [API_PQ_PUBLIC_KEY_HEADER]. The usual cause is a proxy
+/// that removes the header.
+pub const HYBRID_SIGNATURE_WITHOUT_KEY: &str =
+  "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY";
+
 /// The public key of `keys` as Core registers a key which signs
 /// requests: `<public key>.<fingerprint>`, the Ed25519 public key
 /// (base64 spki der) followed by the fingerprint of the ML-DSA-65
@@ -293,6 +315,13 @@ pub enum CicadaClientState {
   /// ([SIGNED_FOR_ANOTHER_HOST]), or at a time too far from its
   /// clock ([SIGNED_AT_ANOTHER_TIME]): then it is not the
   /// credentials which are refused, no key would get through.
+  ///
+  /// Also the 401 that is about the post-quantum half of the
+  /// signature ([SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY],
+  /// [POST_QUANTUM_KEY_NOT_REGISTERED],
+  /// [POST_QUANTUM_SIGNATURE_REQUIRED],
+  /// [HYBRID_SIGNATURE_WITHOUT_KEY]). The error tells what to
+  /// correct.
   OtherError(anyhow::Error),
 }
 

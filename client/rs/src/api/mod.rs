@@ -47,6 +47,13 @@
 //!   `RecoveryKey` for the keys devices own. The private key never
 //!   leaves the client.
 //!
+//!   The client also signs with an ML-DSA-65 key, which it calculates
+//!   from the private key. `X-API-PQ-PUBLIC-KEY` contains the public
+//!   key of this second key, and `X-API-SIGNATURE` then contains the
+//!   two signatures. Core rejects a request without the second
+//!   signature if the key is enrolled for post-quantum signatures.
+//!   Refer to [Signed requests](https://docs.mogh.tech/cicada/docs/integrations/api#signed-requests).
+//!
 //! The clients of this crate sign their requests (the async
 //! `CicadaClient` and the blocking `sync::CicadaClient`, see the
 //! [crate docs](crate)): `signing_key` builds one for a user's

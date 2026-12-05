@@ -58,6 +58,7 @@
 //! periphery shutdown carries the final push of writable mounts.
 
 use std::{
+  path::{Path, PathBuf},
   sync::{Arc, Mutex, MutexGuard, TryLockError},
   time::{Duration, Instant},
 };
@@ -129,7 +130,86 @@ pub enum MaxAge {
   Known(Option<Duration>),
 }
 
+/// The directory where Docker puts the secrets of a container. It is
+/// the default `target` of a Docker Compose secret and of a Swarm
+/// secret.
+const DOCKER_SECRETS: &str = "/run/secrets";
+
+/// Tells if the key file at `path` is in [DOCKER_SECRETS]. `path` is
+/// the resolved path ([mogh_pki::RotatableKeyPair::path]). The
+/// function compares the path components: `/run/secrets2` is a
+/// different directory.
+///
+/// The device does not rotate such a key file, because the file can
+/// be a copy of a secret. Docker Compose writes this copy each time
+/// that it starts the container. After a rotation, the next copy has
+/// the previous key, which Cicada does not accept.
+///
+/// mogh_pki 4.2.1 has the same rule (`under_docker_secrets`):
+/// `RotatableKeyPair::rotate` and `RotatableKeyPair::begin_rotation`
+/// give an error for such a key file. Cicada uses mogh_pki 4.2.0,
+/// which does not have the rule. This function lets the device find
+/// such a key file before it starts a rotation, with the two
+/// versions.
+fn under_docker_secrets(path: &Path) -> bool {
+  path.starts_with(DOCKER_SECRETS)
+}
+
+/// Why the device cannot rotate its key
+/// ([Device::key_not_rotatable]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRotatable {
+  /// `private_key` is not a file: the setting contains the key.
+  NotAFile,
+  /// The key file is in `/run/secrets/` (`under_docker_secrets`).
+  /// This is the resolved path of the key file.
+  DockerSecret(PathBuf),
+}
+
+impl std::fmt::Display for NotRotatable {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      NotRotatable::NotAFile => f.write_str(
+        "private_key is not a file (use `file:/path/to/key`)",
+      ),
+      NotRotatable::DockerSecret(path) => write!(
+        f,
+        "the private_key file {path:?} is in {DOCKER_SECRETS}/, where Docker Compose writes a secret again at each start of the container (which would bring back the previous key after a rotation)"
+      ),
+    }
+  }
+}
+
+impl NotRotatable {
+  /// Gives the steps that keep the access of the device, for a key
+  /// that cannot rotate and that expires ([warn_unrotatable_expiry]).
+  /// A new key pair keeps the access. A key file that the device can
+  /// rotate also keeps the access.
+  fn how_to_keep_access(&self) -> &'static str {
+    match self {
+      NotRotatable::NotAFile => {
+        "To keep access, add the public key of a new key pair on the device page, and set private_key to its private key. Or write this key to a file that stays after a restart, and set private_key to the file. The device can rotate a key in such a file"
+      }
+      NotRotatable::DockerSecret(_) => {
+        "To keep access, add the public key of a new key pair on the device page, and put its private key in the secret. Or write this key to a file on a volume (not in /run/secrets/), and set private_key to the file. The device can rotate a key in such a file"
+      }
+    }
+  }
+}
+
 impl Device {
+  /// Tells why the device cannot rotate its key. `None` if the
+  /// device can rotate its key.
+  pub fn key_not_rotatable(&self) -> Option<NotRotatable> {
+    match self.keys.path() {
+      None => Some(NotRotatable::NotAFile),
+      Some(path) if under_docker_secrets(path) => {
+        Some(NotRotatable::DockerSecret(path.to_path_buf()))
+      }
+      Some(_) => None,
+    }
+  }
+
   /// Rotate at the next opportunity (Core's `RotateKey` command).
   pub(crate) fn request_rotation(&self) {
     self.rotation.requested.notify_one();
@@ -179,7 +259,7 @@ impl Device {
   /// [Self::rotation_startup] for a caller without a runtime (the
   /// loader's first load). Blocking.
   pub fn rotation_startup_blocking(&self) -> MaxAge {
-    if !self.keys.rotatable() {
+    if self.key_not_rotatable().is_some() {
       // Nothing to rotate: the supervisor reports a key that will
       // expire once connected, without delaying the caller here.
       return MaxAge::Unknown;
@@ -214,12 +294,15 @@ impl Device {
   /// once. A key which can rotate is the caller's to warn about, as
   /// it rotates only while the process uses the device ([OnDemand]).
   /// Blocking.
+  ///
+  /// A key file in `/run/secrets/` also cannot rotate
+  /// ([NotRotatable::DockerSecret]).
   pub fn warn_if_unrotatable_key_expires(&self) {
-    if self.keys.rotatable() {
+    let Some(reason) = self.key_not_rotatable() else {
       return;
-    }
+    };
     if let Some(info) = self.key_info_blocking() {
-      warn_unrotatable_expiry(&info);
+      warn_unrotatable_expiry(&info, &reason);
     }
   }
 
@@ -338,10 +421,8 @@ impl Device {
   ) -> anyhow::Result<()> {
     let _one_at_a_time = self.rotation_lock();
     let keys = &self.keys;
-    if !keys.rotatable() {
-      return Err(anyhow!(
-        "private_key is not a file (use `file:/path/to/key`), so it cannot be rotated"
-      ));
+    if let Some(reason) = self.key_not_rotatable() {
+      return Err(anyhow!("{reason}, so it cannot be rotated"));
     }
     let client = self.client()?;
 
@@ -567,8 +648,11 @@ impl OnDemand {
   /// use of the device that came at the right time waits for. A
   /// check another thread is making is not waited for, and a key
   /// which can't rotate (not a file) is not checked.
+  ///
+  /// A key file in `/run/secrets/` also cannot rotate
+  /// ([NotRotatable::DockerSecret]).
   pub fn check(&self, device: &Device) {
-    if !device.keys.rotatable() {
+    if device.key_not_rotatable().is_some() {
       return;
     }
     let mut next = match self.next.try_lock() {
@@ -694,13 +778,13 @@ fn next_check(
 /// and retries a pending rotation the startup check could not
 /// finish. `max_age`: what the startup check learned.
 pub async fn supervisor(device: Arc<Device>, mut max_age: MaxAge) {
-  if !device.keys.rotatable() {
+  if let Some(reason) = device.key_not_rotatable() {
     if device.rotation_interval.is_some() {
       warn!(
-        "key_rotation_interval is set, but private_key is not a file (use `file:/path/to/key`): automatic key rotation is disabled"
+        "key_rotation_interval is set, but {reason}: automatic key rotation is disabled"
       );
     }
-    return unrotatable_supervisor(&device).await;
+    return unrotatable_supervisor(&device, &reason).await;
   }
   loop {
     tokio::select! {
@@ -744,7 +828,14 @@ async fn checked(device: &Arc<Device>, max_age: MaxAge) -> MaxAge {
 /// Core's rotation requests with the reason, and warns once, on the
 /// first check Core answers, when the key will expire, while there
 /// is time to act.
-async fn unrotatable_supervisor(device: &Arc<Device>) {
+///
+/// A key file in `/run/secrets/` also cannot rotate
+/// ([NotRotatable::DockerSecret]). `reason` tells why the key cannot
+/// rotate.
+async fn unrotatable_supervisor(
+  device: &Arc<Device>,
+  reason: &NotRotatable,
+) {
   let mut warned = false;
   loop {
     tokio::select! {
@@ -766,7 +857,7 @@ async fn unrotatable_supervisor(device: &Arc<Device>) {
         };
         if let Some(info) = info {
           warned = true;
-          warn_unrotatable_expiry(&info);
+          warn_unrotatable_expiry(&info, reason);
         }
       }
       _ = device.shutdown.triggered() => return,
@@ -775,14 +866,34 @@ async fn unrotatable_supervisor(device: &Arc<Device>) {
 }
 
 /// Warns when Core says the live key expires (`info`), for a key
-/// which can't rotate.
-fn warn_unrotatable_expiry(info: &GetDevicePublicKeyInfoResponse) {
-  if let Some(expires_at) = info.expires_at {
-    warn!(
-      "This device's keys expire ({}s after they are added), and this one at {expires_at}, but private_key is not a file (use `file:/path/to/key`), so it cannot rotate: the device loses access then, until it recovers with a recovery key",
-      info.max_age_seconds
-    );
+/// which can't rotate. `reason` tells why the key cannot rotate.
+fn warn_unrotatable_expiry(
+  info: &GetDevicePublicKeyInfoResponse,
+  reason: &NotRotatable,
+) {
+  if let Some(warning) = unrotatable_expiry_warning(info, reason) {
+    warn!("{warning}");
   }
+}
+
+/// The text of [warn_unrotatable_expiry]. Gives `None` if the key
+/// does not expire.
+///
+/// The text gives the steps that keep the access of the device
+/// ([NotRotatable::how_to_keep_access]). It does not tell about a
+/// recovery key. A recovery writes a new key to the key file. The
+/// device does not do this for such a key
+/// ([Unusable](super::recover::Unusable)).
+fn unrotatable_expiry_warning(
+  info: &GetDevicePublicKeyInfoResponse,
+  reason: &NotRotatable,
+) -> Option<String> {
+  let expires_at = info.expires_at?;
+  Some(format!(
+    "This device's keys expire ({}s after they are added), and this one at {expires_at}, but {reason}, so it cannot rotate: the device loses access then. {}",
+    info.max_age_seconds,
+    reason.how_to_keep_access()
+  ))
 }
 
 /// One rotation on a blocking thread (the signed client is
@@ -985,6 +1096,95 @@ mod tests {
       .unwrap_err()
       .to_string();
     assert!(err.contains("cannot be rotated"), "{err}");
+  }
+
+  /// The rule of mogh_pki 4.2.1: a key file in `/run/secrets/` does
+  /// not rotate. The function compares the components of the
+  /// resolved path. The behavior of the device with such a key file
+  /// is in `core_tests` (`a_key_file_in_run_secrets_is_not_rotated`).
+  #[test]
+  fn docker_secrets_are_told_by_the_path() {
+    for path in
+      ["/run/secrets/device.key", "/run/secrets/keys/device.key"]
+    {
+      assert!(under_docker_secrets(Path::new(path)), "{path}");
+    }
+    for path in [
+      "/run/device.key",
+      "/run/secrets2/device.key",
+      "/run/secrets.key",
+      "/config/keys/cperiphery.key",
+      // As resolved: where /var/run is a link to /run, this is
+      // /run/secrets/device.key. Else Docker did not put it there.
+      "/var/run/secrets/device.key",
+      "/config/run/secrets/device.key",
+    ] {
+      assert!(!under_docker_secrets(Path::new(path)), "{path}");
+    }
+    // A key file in a different directory can rotate, an inline key
+    // cannot.
+    let key = temp_key_path("rotation-rotatable");
+    let file = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      None,
+    );
+    assert_eq!(file.key_not_rotatable(), None);
+    let inline = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    assert_eq!(
+      inline.key_not_rotatable(),
+      Some(NotRotatable::NotAFile)
+    );
+  }
+
+  /// The expiry warning for a key that cannot rotate gives the steps
+  /// that keep access. It does not tell about a recovery key, because
+  /// the device does not use a recovery key with such a key. A key
+  /// that does not expire gets no warning.
+  #[test]
+  fn unrotatable_expiry_warning_tells_how_to_keep_access() {
+    let at = "2026-12-05T10:00:00Z"
+      .parse::<chrono::DateTime<chrono::Utc>>()
+      .unwrap();
+    let info = |expires: bool| GetDevicePublicKeyInfoResponse {
+      public_key: String::from("key"),
+      post_quantum: None,
+      created_at: at,
+      age_seconds: 0,
+      max_age_seconds: if expires { 2_592_000 } else { 0 },
+      expires_at: expires.then_some(at),
+      expires_in_seconds: expires.then_some(2_592_000),
+    };
+    assert_eq!(
+      unrotatable_expiry_warning(
+        &info(true),
+        &NotRotatable::NotAFile
+      )
+      .as_deref(),
+      Some(
+        "This device's keys expire (2592000s after they are added), and this one at 2026-12-05 10:00:00 UTC, but private_key is not a file (use `file:/path/to/key`), so it cannot rotate: the device loses access then. To keep access, add the public key of a new key pair on the device page, and set private_key to its private key. Or write this key to a file that stays after a restart, and set private_key to the file. The device can rotate a key in such a file"
+      )
+    );
+    let secret = NotRotatable::DockerSecret(PathBuf::from(
+      "/run/secrets/device.key",
+    ));
+    assert_eq!(
+      unrotatable_expiry_warning(&info(true), &secret).as_deref(),
+      Some(
+        "This device's keys expire (2592000s after they are added), and this one at 2026-12-05 10:00:00 UTC, but the private_key file \"/run/secrets/device.key\" is in /run/secrets/, where Docker Compose writes a secret again at each start of the container (which would bring back the previous key after a rotation), so it cannot rotate: the device loses access then. To keep access, add the public key of a new key pair on the device page, and put its private key in the secret. Or write this key to a file on a volume (not in /run/secrets/), and set private_key to the file. The device can rotate a key in such a file"
+      )
+    );
+    assert_eq!(
+      unrotatable_expiry_warning(
+        &info(false),
+        &NotRotatable::NotAFile
+      ),
+      None
+    );
   }
 
   #[test]

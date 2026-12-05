@@ -25,6 +25,7 @@ use super::{
   Device,
   access::{
     MayHaveGoneThrough, Present, key_expired, may_have_gone_through,
+    post_quantum_key_refused,
   },
 };
 use crate::{
@@ -38,6 +39,10 @@ use crate::{
 /// the recovery key is no key, or the device key is no file a new
 /// one could be written to. Nothing was asked of Core, and
 /// onboarding may still help.
+///
+/// The device also does not write a new key to a key file in
+/// `/run/secrets/`
+/// ([NotRotatable::DockerSecret](super::rotation::NotRotatable::DockerSecret)).
 #[derive(Debug)]
 pub(crate) struct Unusable(pub(crate) anyhow::Error);
 
@@ -117,26 +122,9 @@ impl Device {
       })
     };
     let recovery_key = match present {
-      Present::Yes => {
-        let recovery_key = self.recovery_key().ok_or_else(|| {
-          Unusable(anyhow!("No recovery_key is configured"))
-        })?;
-        if keys.path().is_none() {
-          return Err(
-            Unusable(anyhow!(
-              "Recovery writes a new private key, but private_key is not a file (use `file:/path/to/key`)"
-            ))
-            .into(),
-          );
-        }
-        Some(
-          Pkcs8PrivateKey::from_maybe_raw_bytes(
-            PkiKind::Signature,
-            recovery_key,
-          )
-          .map_err(|e| Unusable(e.context("Invalid recovery_key")))?,
-        )
-      }
+      Present::Yes => Some(self.recovery_key().ok_or_else(|| {
+        Unusable(anyhow!("No recovery_key is configured"))
+      })?),
       Present::RefusedBefore | Present::NotConfigured => None,
     };
     // A candidate left by an earlier attempt may be known to Core
@@ -145,6 +133,25 @@ impl Device {
     if recovery_key.is_none() && !resumed {
       return Err(not_presented().into());
     }
+    // Checked for a candidate of an earlier attempt too: its switch
+    // writes the key file, as a new key does.
+    if let Some(reason) = self.key_not_rotatable() {
+      return Err(
+        Unusable(anyhow!(
+          "Recovery writes a new private key, but {reason}"
+        ))
+        .into(),
+      );
+    }
+    let recovery_key = recovery_key
+      .map(|recovery_key| {
+        Pkcs8PrivateKey::from_maybe_raw_bytes(
+          PkiKind::Signature,
+          recovery_key,
+        )
+        .map_err(|e| Unusable(e.context("Invalid recovery_key")))
+      })
+      .transpose()?;
     let client = self.client()?;
     // The previous key of an unfinished rotation dies with the live
     // one (recovery replaces every key), so there is nothing left to
@@ -175,9 +182,13 @@ impl Device {
         }
         // Core knows the candidate, as a key past the device's max
         // age (a rotation registered it, and the device was down
-        // since): no key to switch to as it is. A recovery makes it
-        // the device's only key, with a lifetime from then.
-        CicadaClientState::OtherError(e) if key_expired(&e) => {
+        // since), or not with its post-quantum key (it was saved by
+        // hand): no key to switch to as it is. A recovery makes it
+        // the device's only key, with a lifetime from then, and with
+        // its post-quantum key.
+        CicadaClientState::OtherError(e)
+          if key_expired(&e) || post_quantum_key_refused(&e) =>
+        {
           self.note_candidate_refused(&new_public);
           false
         }
