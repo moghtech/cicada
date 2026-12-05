@@ -357,7 +357,9 @@ async fn a_refused_signing_key_backs_off_until_cleared() {
   refuse();
   let error = failure(remote.environment_secrets("app").await);
   assert!(error.contains("refused the signing key"), "{error}");
-  assert!(error.contains(key.public.as_str()), "{error}");
+  // The key as the remote can register it, whatever it wants.
+  let registration = cicada_client::hybrid_public_key(&key).unwrap();
+  assert!(error.contains(&registration), "{error}");
   assert!(auth_backoff_set(provider));
   let requests = mock.seen().len();
 

@@ -724,7 +724,6 @@ impl RemoteCicada {
         }
       }
       CicadaAuth::SigningKey { keys } => {
-        let public_key = keys.public.as_str();
         let response = self
           .send(
             &method,
@@ -740,7 +739,7 @@ impl RemoteCicada {
         } else {
           let message = remote_message(response).await;
           if let Some(refusal) =
-            signed_request_refusal(&key, public_key, &message)
+            signed_request_refusal(&key, keys, &message)
           {
             return Err(refusal);
           }
@@ -761,7 +760,7 @@ impl RemoteCicada {
           if response.status() == StatusCode::UNAUTHORIZED {
             let message = remote_message(response).await;
             return Err(
-              signed_request_refusal(&key, public_key, &message)
+              signed_request_refusal(&key, keys, &message)
                 .unwrap_or_else(|| clock_refused(&message)),
             );
           }
@@ -1799,7 +1798,15 @@ const HOST_REFUSED: &str = "The remote Cicada Core does not take \
   endpoint's address to the remote's extra_hosts (or use the address \
   in its host)";
 
-fn signing_refused(public_key: &str, message: &str) -> anyhow::Error {
+fn signing_refused(
+  keys: &mogh_pki::EncodedKeyPair,
+  message: &str,
+) -> anyhow::Error {
+  // With the fingerprint of its post-quantum key: a remote which
+  // only takes enrolled keys refuses the public key alone. The keys
+  // signed the request, so there is one.
+  let public_key = cicada_client::hybrid_public_key(keys)
+    .unwrap_or_else(|_| keys.public.as_str().to_string());
   anyhow!(
     "The remote Cicada Core refused the signing key: register its \
     public key {public_key} as a signing key of an enabled remote \
@@ -1816,7 +1823,7 @@ fn signing_refused(public_key: &str, message: &str) -> anyhow::Error {
 /// changes it but the remote's configuration, or another key.
 fn signed_request_refusal(
   key: &AuthKey,
-  public_key: &str,
+  keys: &mogh_pki::EncodedKeyPair,
   message: &str,
 ) -> Option<anyhow::Error> {
   // The remote doesn't know itself by the endpoint's host: no
@@ -1829,7 +1836,7 @@ fn signed_request_refusal(
     return None;
   }
   set_auth_backoff(key, message);
-  Some(signing_refused(public_key, message))
+  Some(signing_refused(keys, message))
 }
 
 /// The remote refused the time the request was signed at, twice:
