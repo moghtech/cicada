@@ -718,7 +718,7 @@ pub(crate) async fn environments_fingerprint(
   Ok(environments_state(environments, &[]).await?.0)
 }
 
-/// [environments_fingerprint], with the latest change among the
+/// `environments_fingerprint`, with the latest change among the
 /// environments' stored secrets, mappings and providers (None
 /// without any: nothing serves the environments). The Vault
 /// compatible API reports an environment through both, its
@@ -754,8 +754,10 @@ pub(crate) async fn environments_state(
     }
     // The local secrets, each of them or with `keys` the ones with
     // these names (the query has the filter), in one order: keys
-    // that select every secret give the fingerprint without keys.
-    // Their stamps alone are read, never their encrypted values.
+    // that select every local secret give the same lines as no keys.
+    // The lines of a mapping can differ (see selected_remote_state).
+    // The stamps of the secrets alone are read, never their
+    // encrypted values.
     for secret in
       query::secret::fingerprint_secrets(&ids, keys).await?
     {

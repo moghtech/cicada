@@ -1666,12 +1666,12 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
 //
 
 /// Moves everything under `from` onto `to`: every envelope is
-/// rewrapped ([crate::encryption::rotate_key_contents]), then the
-/// rows only referencing `from` are re-pointed. Rotating off the
-/// app key, off a key holding a login provider's client secret, or
-/// off a key on either's load chain takes an admin (checked
-/// again at the write for the app secrets); the app flag then
-/// moves to `to` before any row does, so the app secrets keep
+/// rewrapped ([crate::encryption::rotate_key_contents_checked]),
+/// then the rows only referencing `from` are re-pointed. Rotating
+/// off the app key, off a key holding a login provider's client
+/// secret, or off a key on either's load chain takes an admin
+/// (checked again at the write for the app secrets); the app flag
+/// then moves to `to` before any row does, so the app secrets keep
 /// following the app key. The default flag stays on `from`.
 impl Resolve<WriteArgs> for RotateEncryptionKey {
   #[instrument(
@@ -1703,7 +1703,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     // anything moves. Read outside any lock, so the rotation checks
     // again at the write: anyone else's never moves a client
     // secret, nor a TOTP secret off what became the app key
-    // meanwhile ([crate::encryption::rotate_key_contents]).
+    // meanwhile ([crate::encryption::rotate_key_contents_checked]).
     let from_key =
       query::encryption_key::get_encryption_key(&self.from.0).await?;
     ensure_may_change_login_secret_key(client, &self.from, "rotate")

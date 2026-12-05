@@ -125,6 +125,8 @@ impl WriteArgs {
 /// Texts and joined lists are recorded as strings (a log line quotes
 /// and escapes them, as it did the bare fields), lists recorded with
 /// `?` keep their debug form through [debug].
+///
+/// [BOUNDED_CHARS]: cicada_client::entities::typeid::BOUNDED_CHARS
 pub(crate) mod span {
   use std::fmt::{self, Write};
 

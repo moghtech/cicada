@@ -39,6 +39,13 @@ use crate::{
 /// Mogh. Its id is derived from it, and logged at startup: compare
 /// it with the id Mogh published. Rotation adds an entry, and the
 /// old one is removed a few releases later.
+///
+/// An entry can also contain the ML-DSA-65 public key of the root.
+/// This key is after the Ed25519 key, with a `.` between the two
+/// keys. Cicada then accepts only supporter keys that have a
+/// signature from each of the two keys. If the ML-DSA-65 key is not
+/// in the entry, a quantum computer can make a signature that Cicada
+/// accepts.
 const SUPPORTER_ROOT_KEYS: &[&str] =
   &["MCowBQYDK2VwAyEASZ8iuxINsUCs1arjo/pDlkC9J0xj+Rb4ue4D+lPhnsk="];
 
@@ -150,8 +157,10 @@ mod tests {
   #[test]
   fn the_root_keys_are_valid() {
     // Every entry is a key, listed once, and none is the public test
-    // root of the fixture.
-    mogh_supporter::check_root_keys(SUPPORTER_ROOT_KEYS).unwrap();
+    // root of the fixture. A refused list fails with the reason (the
+    // message of the error), not with the debug form of the error.
+    mogh_supporter::check_root_keys(SUPPORTER_ROOT_KEYS)
+      .unwrap_or_else(|e| panic!("{e}"));
   }
 
   /// The entries of `SUPPORTER_ROOT_KEYS` in the UI's source.

@@ -958,14 +958,19 @@ async fn renew_self(
   headers: HeaderMap,
   body: axum::body::Bytes,
 ) -> Result<Response, VaultError> {
-  let target = presented_token_target(&session);
+  let mut targets = presented_token_target(&session)
+    .into_iter()
+    .collect::<Vec<_>>();
+  // The record is written by a task of its own. A client can revoke
+  // the token before that.
+  crate::audit::snapshot_names(&mut targets).await;
   let res = renew_presented_token(session, &headers, &body).await;
   record_token_self(
     LogOperation::Update,
     "VaultRenewApiToken",
     &client,
     ip,
-    target,
+    targets.pop(),
     res.as_ref().err(),
   );
   res
@@ -1929,6 +1934,89 @@ mod test_suite {
           "{method}"
         );
       }
+    }
+    // The record of a renewal is written by a task of its own, which
+    // the suite's runtime (one thread) runs at its next wait. A token
+    // whose row is gone by then is named all the same: the renewal
+    // takes the name before it changes anything. The row goes on a
+    // connection of another thread, so the task can't run first.
+    {
+      let Ok(response) = approle(APPROLE_IP, approle_secret).await
+      else {
+        panic!("a third approle login");
+      };
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      let body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap();
+      let mut headers = HeaderMap::new();
+      headers.insert(
+        "x-vault-token",
+        HeaderValue::from_str(
+          body["auth"]["client_token"].as_str().unwrap(),
+        )
+        .unwrap(),
+      );
+      let (client, session) =
+        client_for_request(&headers, APPROLE_IP).await.unwrap();
+      let VaultSession::ApiToken(token) = &session else {
+        panic!("an api token session");
+      };
+      let id = token.id;
+      assert!(
+        renew_self(
+          Extension(client),
+          Extension(session),
+          RequestIp(APPROLE_IP),
+          headers,
+          axum::body::Bytes::new(),
+        )
+        .await
+        .is_ok()
+      );
+      let options = (*crate::db::pool().connect_options()).clone();
+      std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()
+          .unwrap()
+          .block_on(async {
+            use sqlx::Connection as _;
+            let mut conn = sqlx::PgConnection::connect_with(&options)
+              .await
+              .unwrap();
+            let deleted =
+              sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+                .bind(id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(deleted.rows_affected(), 1);
+            conn.close().await.unwrap();
+          })
+      })
+      .join()
+      .unwrap();
+      let records =
+        records_of(user_uuid, "VaultRenewApiToken", 2).await;
+      assert_eq!(records.len(), 2, "{records:?}");
+      let renewal = records
+        .iter()
+        .find(|record| {
+          record.target.as_ref().and_then(|target| {
+            target.id.as_deref().map(|target| {
+              cicada_client::entities::typeid::decode_any(target)
+                .unwrap()
+            })
+          }) == Some(id.as_u128())
+        })
+        .expect("the record of the renewal");
+      assert_eq!(
+        renewal.target.as_ref().unwrap().name.as_deref(),
+        Some("approle login"),
+        "{renewal:?}"
+      );
     }
 
     let vault_error =

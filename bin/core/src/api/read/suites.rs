@@ -43,7 +43,7 @@ use crate::{
       MAX_FILTER_GROUPS, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS,
       Page,
     },
-    tests::{TEST_IP, scope},
+    tests::{TEST_IP, ensure_base_policy, scope},
   },
 };
 
@@ -245,6 +245,7 @@ fn list_secrets(terms: Vec<String>) -> ReadRequest {
 /// MAX_FILTER_GROUPS groups to filter a listing by, or one longer
 /// than a term. At the caps, the reads are served.
 pub(crate) async fn read_bounds_suite() {
+  ensure_base_policy().await;
   let admin = user_client("rbounds-admin", true, Vec::new()).await;
   let user = user_client("rbounds-user", false, Vec::new()).await;
 
@@ -1271,6 +1272,7 @@ pub(crate) async fn node_lookup_suite() {
 pub(crate) async fn grant_resolution_suite() {
   use crate::permission::GRANT_RESOLUTIONS;
 
+  ensure_base_policy().await;
   let fs = query::filesystem::create_filesystem(CreateFilesystem {
     checkpoint_retention: None,
     source_environments: None,

@@ -163,6 +163,9 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
         e.error
       ),
     }
+    // The same for the keys which are refused, or would be, for
+    // their missing post-quantum key.
+    crate::auth::post_quantum::log_keys_without_post_quantum().await;
 
     // A new install gets its first encryption key (a Disk key with
     // the default and app flags), unless the config opts out. Done

@@ -78,7 +78,7 @@ fn bound_rule(
 /// value.
 fn chosen_public_key(
   private_key: &str,
-) -> mogh_error::Result<(String, Option<String>)> {
+) -> mogh_error::Result<(String, String)> {
   let pair = EncodedKeyPair::from_inline_key(
     mogh_pki::PkiKind::Signature,
     private_key,
@@ -94,21 +94,30 @@ fn chosen_public_key(
 /// it generated, or was given), with the fingerprint of the
 /// ML-DSA-65 key derived from it: stored with it, the key is
 /// enrolled from its creation. A bootstrap credential used by
-/// Cicada's own clients alone, which sign with both keys: enrolling
-/// it by its first request would protect nothing. Also a recovery
-/// key's ([CreateRecoveryKey](cicada_client::api::write::CreateRecoveryKey)).
+/// Cicada's own clients alone: enrolling it by its first request
+/// would protect nothing. Also a recovery key's
+/// ([CreateRecoveryKey](cicada_client::api::write::CreateRecoveryKey)).
+///
+/// The clients of Cicada sign with the two keys. The TypeScript
+/// client does this only in a runtime that has ML-DSA-65. Because of
+/// this, it must use such a runtime for an onboarding key or a
+/// recovery key, unless `signed_request_post_quantum_signatures` is
+/// `optional`.
 pub fn enrolled_public_key(
   pair: &EncodedKeyPair,
-) -> mogh_error::Result<(String, Option<String>)> {
-  let hybrid = pair
+) -> mogh_error::Result<(String, String)> {
+  let (public_key, post_quantum) = pair
     .hybrid_public_key(mogh_pki::PkiKind::Signature)
+    .and_then(|hybrid| {
+      // mogh_pki derives the ML-DSA-65 key of an Ed25519 key from
+      // its seed: only a key of another algorithm can lack one.
+      let post_quantum = hybrid
+        .post_quantum
+        .context("The key has no ML-DSA-65 key")?;
+      Ok((hybrid.public_key, post_quantum))
+    })
     .context("Failed to derive the post-quantum key")?;
-  Ok((
-    hybrid.public_key.into_inner(),
-    hybrid
-      .post_quantum
-      .map(mogh_pki::pq::PqFingerprint::into_inner),
-  ))
+  Ok((public_key.into_inner(), post_quantum.into_inner()))
 }
 
 impl Resolve<WriteArgs> for CreateOnboardingKey {
@@ -186,12 +195,9 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       }
     };
     let (issuer_id, rule_id) = bound.unzip();
-    let (public_key, post_quantum) = match enrolled {
-      Some((public_key, post_quantum)) => {
-        (Some(public_key), post_quantum)
-      }
-      None => (None, None),
-    };
+    // A key pair is stored with its fingerprint, a key bound to a
+    // rule with neither.
+    let (public_key, post_quantum) = enrolled.unzip();
 
     let expires = expires_at_from_millis(self.expires)?;
     // Within the caller's managed groups, and the devices it
