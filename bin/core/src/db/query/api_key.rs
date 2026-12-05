@@ -173,7 +173,7 @@ pub async fn update_api_key(
   update_api_key_checked(body, |_| Ok(())).await
 }
 
-/// [update_api_key] once `check` passed on the credential's access
+/// `update_api_key` once `check` passed on the credential's access
 /// and owner as the update's transaction locked their rows (see
 /// [super::owned_credential::lock_access]): what the update grants,
 /// and who may make it, is decided on what it changes, not on an

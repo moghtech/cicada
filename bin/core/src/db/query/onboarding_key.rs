@@ -299,7 +299,7 @@ pub async fn update_onboarding_key_checked(
   check(&lock_onboarding_key_groups(&mut tx, id).await?)?;
   if let Some(given) = given {
     // The key as the lock holds it: an enrollment by a request
-    // ([pin_onboarding_key_post_quantum]) landed before, or waits.
+    // ([enroll_post_quantum]) landed before, or waits.
     let (current, stored) =
       sqlx::query_as::<_, (Option<String>, Option<String>)>(
         "SELECT public_key, post_quantum FROM onboarding_keys
@@ -334,32 +334,6 @@ pub async fn update_onboarding_key_checked(
     .status_code(StatusCode::NOT_FOUND)??;
   tx.commit().await.context("Failed to commit transaction")?;
   Ok(key)
-}
-
-/// Enrolls the onboarding key with `public_key` with the ML-DSA-65
-/// key of `fingerprint`, the one its first request signed with both
-/// keys proved (see the auth middleware): only where it has none,
-/// in one statement, so of two first requests arriving together one
-/// wins and a stored fingerprint is never replaced. Returns the
-/// fingerprint the key has after it (`fingerprint`, or the one it
-/// was enrolled with first), `None` when no onboarding key has the
-/// public key.
-pub async fn pin_onboarding_key_post_quantum(
-  public_key: &str,
-  fingerprint: &str,
-) -> mogh_error::Result<Option<String>> {
-  sqlx::query_scalar(
-    "UPDATE onboarding_keys
-     SET post_quantum = COALESCE(post_quantum, $1)
-     WHERE public_key = $2
-     RETURNING post_quantum",
-  )
-  .bind(fingerprint)
-  .bind(public_key)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to enroll onboarding key")
-  .map_err(Into::into)
 }
 
 /// [update_onboarding_key_checked] without a check.

@@ -1053,7 +1053,10 @@ CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 -- credential that is not enrolled. The first request that such a
 -- credential signs with both keys enrolls it. That UPDATE only sets
 -- a NULL fingerprint and never replaces one. A fingerprint is
--- removed only with its key: remove the key, and add it again.
+-- removed only with its key: remove the key (or put a different key
+-- in its place), and add it again. Cicada makes each recovery key
+-- with its fingerprint. As a result, the column of recovery_keys is
+-- NOT NULL, and no request enrolls a recovery key.
 --
 -- The conditions of api_keys are applicable here too. A name is
 -- unique for one user. A key has an enabled flag, an expiry time,
@@ -1253,7 +1256,7 @@ CREATE TABLE recovery_keys (
   -- The fingerprint of the ML-DSA-65 key of the public key (refer
   -- to signing_keys). Cicada makes the key, and stores it with its
   -- fingerprint.
-  post_quantum TEXT,
+  post_quantum TEXT NOT NULL,
   expires_at  TIMESTAMPTZ,
   consumed_at TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL,

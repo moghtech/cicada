@@ -1508,8 +1508,8 @@ pub struct SecretStamp {
 /// environments fingerprint covers them (`GetEnvironmentsFingerprint`):
 /// their environment, id and `updated_at`, in the order of the
 /// default secret listing ([list_secrets]). With `names`, only the
-/// secrets with these names, in the same order: a fingerprint with
-/// names that select every secret is the fingerprint without names.
+/// secrets with these names, in the same order: names that select
+/// every secret give the same rows as no names.
 /// Only these three columns are read. The fingerprint is the read
 /// every mount polls, and it must not move a secret's encrypted
 /// envelope out of the database. Empty for no environments: the

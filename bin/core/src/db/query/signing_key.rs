@@ -1,7 +1,7 @@
 use cicada_client::{
   api::write::UpdateSigningKey,
   entities::{
-    Iso8601Timestamp,
+    ClientType, Iso8601Timestamp,
     signing_key::{SigningKeyId, SigningKeyRecord, SigningKeySortBy},
     user::UserId,
   },
@@ -115,6 +115,64 @@ pub async fn find_credential_public_key_kind(
   .map_err(Into::into)
 }
 
+/// The fingerprint of a credential after [enroll_post_quantum].
+pub struct Enrollment {
+  pub post_quantum: String,
+  /// TRUE if the enrollment set the fingerprint, FALSE if the
+  /// credential had one before.
+  pub new: bool,
+}
+
+/// Enrolls the credential of `kind` that has `public_key` with the
+/// ML-DSA-65 key of `fingerprint`, which signed its request. A
+/// credential that has a fingerprint keeps it: of two first requests,
+/// only one sets the fingerprint. `None` if no credential of the kind
+/// has the public key, and for a recovery key (Core makes each one
+/// with its fingerprint).
+pub async fn enroll_post_quantum(
+  kind: ClientType,
+  public_key: &str,
+  fingerprint: &str,
+) -> mogh_error::Result<Option<Enrollment>> {
+  let table = match kind {
+    ClientType::User => "signing_keys",
+    ClientType::Device => "device_public_keys",
+    ClientType::OnboardingKey => "onboarding_keys",
+    // Core makes each recovery key with its fingerprint, and no
+    // credential signs as Core's own audit actor: no request enrolls
+    // either.
+    ClientType::RecoveryKey | ClientType::System => return Ok(None),
+  };
+  let enrolled = query_dyn(format!(
+    "UPDATE {table} SET post_quantum = $1
+     WHERE public_key = $2 AND post_quantum IS NULL"
+  ))
+  .bind(fingerprint)
+  .bind(public_key)
+  .execute(pool())
+  .await
+  .context("Failed to enroll public key")?;
+  if enrolled.rows_affected() > 0 {
+    return Ok(Some(Enrollment {
+      post_quantum: fingerprint.to_string(),
+      new: true,
+    }));
+  }
+  // Enrolled by another request since it was found, or deleted.
+  let kept = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    "SELECT post_quantum FROM {table}
+     WHERE public_key = $1 AND post_quantum IS NOT NULL"
+  )))
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for enrolled public key")?;
+  Ok(kept.map(|post_quantum| Enrollment {
+    post_quantum,
+    new: false,
+  }))
+}
+
 /// How many stored public keys per credential kind (`Device`,
 /// `OnboardingKey`, `RecoveryKey`, `SigningKey`) are no Ed25519
 /// keys in the form a signed request names its signer by (base64
@@ -148,6 +206,47 @@ pub async fn count_unusable_public_keys()
   .fetch_all(pool())
   .await
   .context("Failed to query database for unusable public keys")
+  .map_err(Into::into)
+}
+
+/// Gets the stored Ed25519 public keys that have no post-quantum key.
+/// For each kind of credential (`Device`, `OnboardingKey`,
+/// `SigningKey`), the result has their number and the first 10 names.
+/// The result does not contain a kind that has no such key.
+///
+/// These keys are not included:
+/// - The keys of a disabled device or user.
+/// - Onboarding keys and signing keys that are disabled or expired.
+/// - Recovery keys. Core makes them, and stores the post-quantum key
+///   of each one.
+pub async fn public_keys_without_post_quantum()
+-> mogh_error::Result<Vec<(String, i64, Vec<String>)>> {
+  sqlx::query_as(
+    "SELECT kind, count(*), (array_agg(name ORDER BY name))[1:10]
+    FROM (
+      SELECT 'Device' AS kind, d.name, k.public_key, k.post_quantum
+        FROM device_public_keys k JOIN devices d ON d.id = k.device_id
+        WHERE d.enabled
+      UNION ALL
+      SELECT 'OnboardingKey', name, public_key, post_quantum
+        FROM onboarding_keys
+        WHERE enabled AND (expires_at IS NULL OR expires_at > now())
+      UNION ALL
+      SELECT 'SigningKey', u.username || ': ' || k.name,
+          k.public_key, k.post_quantum
+        FROM signing_keys k JOIN users u ON u.id = k.user_id
+        WHERE u.enabled AND k.enabled
+          AND (k.expires_at IS NULL OR k.expires_at > now())
+    ) AS keys
+    WHERE post_quantum IS NULL AND starts_with(public_key, $1)
+    GROUP BY kind ORDER BY kind",
+  )
+  .bind(ED25519_SPKI_PREFIX)
+  .fetch_all(pool())
+  .await
+  .context(
+    "Failed to query database for public keys without post-quantum key",
+  )
   .map_err(Into::into)
 }
 
@@ -216,7 +315,7 @@ pub async fn update_signing_key(
   update_signing_key_checked(body, |_| Ok(())).await
 }
 
-/// [update_signing_key] once `check` passed on the credential's
+/// `update_signing_key` once `check` passed on the credential's
 /// access and owner as the update's transaction locked their rows
 /// (see [super::owned_credential::lock_access]): what the update
 /// grants, and who may make it, is decided on what it changes, not
@@ -254,32 +353,6 @@ pub async fn update_signing_key_checked(
     .await
     .context("Failed to commit signing key update")?;
   Ok(key)
-}
-
-/// Enrolls the signing key with `public_key` with the ML-DSA-65 key
-/// of `fingerprint`, the one its first request signed with both
-/// keys proved (`AuthImpl::pin_signing_key_post_quantum`): only
-/// where it has none, in one statement, so of two first requests
-/// arriving together one wins and a stored fingerprint is never
-/// replaced. Returns the fingerprint the key has after it
-/// (`fingerprint`, or the one it was enrolled with first), `None`
-/// when no signing key has the public key.
-pub async fn pin_signing_key_post_quantum(
-  public_key: &str,
-  fingerprint: &str,
-) -> mogh_error::Result<Option<String>> {
-  sqlx::query_scalar(
-    "UPDATE signing_keys
-     SET post_quantum = COALESCE(post_quantum, $1)
-     WHERE public_key = $2
-     RETURNING post_quantum",
-  )
-  .bind(fingerprint)
-  .bind(public_key)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to enroll signing key")
-  .map_err(Into::into)
 }
 
 /// Deletes the signing key with the public key, 404 when there is

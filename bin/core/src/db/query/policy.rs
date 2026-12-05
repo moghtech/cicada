@@ -875,7 +875,7 @@ pub async fn update_policy(
   update_policy_checked(body, |_, _| Ok(())).await
 }
 
-/// [update_policy] once `check` passed on the record before (locked
+/// `update_policy` once `check` passed on the record before (locked
 /// for the update) and as written, inside the write's transaction:
 /// the subset rule looks at what the update adds, which a read
 /// before the write would get wrong against a concurrent update.

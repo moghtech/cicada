@@ -252,7 +252,8 @@ pub const INVALID_FINGERPRINT: &str = "Invalid public key: the part after the la
 /// un-enrolls a key), the given one where none is stored (the key is
 /// enrolled), the same one again. Another one than the stored one is
 /// refused (409): un-enrolling or replacing the post-quantum key of a
-/// key is removing the key, then adding it again.
+/// key is setting another key in its place, then this one again (an
+/// update never leaves a device without a key).
 pub fn kept_post_quantum(
   stored: Option<&str>,
   given: Option<&str>,
@@ -260,7 +261,7 @@ pub fn kept_post_quantum(
   match (stored, given) {
     (Some(stored), Some(given)) if stored != given => Err(
       anyhow!(
-        "{POST_QUANTUM_KEY_CONFLICT}: to change it, remove the key and add it again"
+        "{POST_QUANTUM_KEY_CONFLICT}: to change it, set another key in its place first, then this one again"
       )
       .status_code(StatusCode::CONFLICT),
     ),
@@ -533,8 +534,9 @@ pub async fn set_devices_last_seen(
 /// Run under the device row lock (or on a device created in `tx`),
 /// which every key list change holds: the keys' rows are read
 /// `FOR UPDATE` too, so an enrollment by a request
-/// ([pin_device_public_key_post_quantum]) either lands before (and
-/// is compared) or waits for the commit (and finds the key enrolled).
+/// ([super::signing_key::enroll_post_quantum]) either lands before
+/// (and is compared) or waits for the commit (and finds the key
+/// enrolled).
 async fn insert_public_keys(
   tx: &mut Transaction<'_, Postgres>,
   device_id: Uuid,
@@ -614,32 +616,6 @@ async fn insert_public_keys(
   .await
   .context("Failed to add device public keys")?;
   Ok(())
-}
-
-/// Enrolls the device key `public_key` with the ML-DSA-65 key of
-/// `fingerprint`, the one its first request signed with both keys
-/// proved (see the auth middleware): only where the key has none,
-/// in one statement, so of two first requests arriving together
-/// one wins and a stored fingerprint is never replaced. Returns the
-/// fingerprint the key has after it (`fingerprint`, or the one it
-/// was enrolled with first), `None` when no device has the public
-/// key. The device's `updated_at` stays: the key list is the same.
-pub async fn pin_device_public_key_post_quantum(
-  public_key: &str,
-  fingerprint: &str,
-) -> mogh_error::Result<Option<String>> {
-  sqlx::query_scalar(
-    "UPDATE device_public_keys
-     SET post_quantum = COALESCE(post_quantum, $1)
-     WHERE public_key = $2
-     RETURNING post_quantum",
-  )
-  .bind(fingerprint)
-  .bind(public_key)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to enroll device public key")
-  .map_err(Into::into)
 }
 
 /// Locks the device row for the rest of the transaction (key list
@@ -1256,8 +1232,7 @@ mod tests {
 
   /// A key a credential has, named again: without a fingerprint it
   /// keeps its own, with one where it has none it is enrolled, with
-  /// another one it is refused (409, the key is removed and added
-  /// again to change it).
+  /// another one it is refused (409, which says how to change it).
   #[test]
   fn kept_keys_keep_their_post_quantum_fingerprint() {
     assert_eq!(kept_post_quantum(None, None).unwrap(), None);
@@ -1278,10 +1253,14 @@ mod tests {
     let err =
       kept_post_quantum(Some("stored"), Some("other")).unwrap_err();
     assert_eq!(err.status, StatusCode::CONFLICT);
+    // Nothing to remove first: the only key of a device can't be.
+    let error = err.error.to_string();
     assert!(
-      err.error.to_string().starts_with(POST_QUANTUM_KEY_CONFLICT),
-      "{:#}",
-      err.error
+      error.starts_with(POST_QUANTUM_KEY_CONFLICT)
+        && error.ends_with(
+          "set another key in its place first, then this one again"
+        ),
+      "{error}"
     );
   }
 

@@ -507,7 +507,7 @@ macro_rules! guarding_key {
 /// admin's write (the app flag, a rotation off a guarding key), so
 /// anyone else's write racing one is the residual window. The
 /// key-wide rotation re-checks per set at the write
-/// ([rotate_key_contents](crate::encryption::rotate_key_contents)).
+/// ([crate::encryption::rotate_key_contents_checked]).
 pub async fn login_secret_guard(
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<Option<LoginSecretGuard>> {
@@ -724,7 +724,8 @@ fn encryption_key_insert(
 /// inserted only while no encryption key exists at all, archived
 /// ones included, which the insert checks itself, so a key created
 /// in between is never robbed of a flag (as
-/// [create_encryption_key] would, taking the flag off its holder).
+/// [create_encryption_key_with_shares] would, taking the flag off
+/// its holder).
 /// `None` when a key exists; a key committed concurrently with a
 /// name or flag this one carries is a unique violation, mapped to
 /// 409 by the caller (`conflict_on_unique_violation`).
@@ -751,7 +752,7 @@ pub async fn create_encryption_key(
   create_encryption_key_with_shares(body, &[]).await
 }
 
-/// [create_encryption_key] with a Split key's shares (sealed under
+/// `create_encryption_key` with a Split key's shares (sealed under
 /// its parts), inserted after the key row on the same transaction:
 /// the key commits with all of its shares or not at all. The schema
 /// checks each share's part (active, no loop, one share each).
@@ -1189,7 +1190,7 @@ pub async fn restore_encryption_key_guarded(
   })
 }
 
-/// [restore_encryption_key] on a caller-owned transaction: the
+/// `restore_encryption_key` on a caller-owned transaction: the
 /// row is locked (`FOR UPDATE`), checked to be archived, its
 /// provider (if any) and its parts (a Split key's) to be active,
 /// renamed

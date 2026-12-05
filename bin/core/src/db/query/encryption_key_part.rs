@@ -1,7 +1,7 @@
 //! The shares of Split keys (`encryption_key_parts`): one row per
 //! part, holding the part's share of the key's master key, envelope
 //! encrypted under the part (the row's `encryption_key`). See
-//! [crate::encryption::split] for what a share is.
+//! `crate::encryption::split` for what a share is.
 
 use cicada_client::entities::{
   EncryptedData,

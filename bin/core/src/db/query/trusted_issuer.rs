@@ -153,7 +153,7 @@ pub async fn get_trusted_issuer_record(
 /// The stored issuers as Cicada's records of them, in creation
 /// order: the row id the audit log names an issuer by, next to the
 /// auth id. Rows that no longer map are left out, as in
-/// [list_trusted_issuers].
+/// [list_issuers](crate::auth::trusted_issuer::list_issuers).
 pub async fn list_trusted_issuer_records()
 -> mogh_error::Result<Vec<TrustedIssuerRecord>> {
   Ok(
