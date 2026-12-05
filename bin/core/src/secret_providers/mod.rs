@@ -212,6 +212,9 @@ pub struct ProviderCache {
   /// Remote state descriptions (change detection), see
   /// [mapping_remote_state].
   remote_states: DashMap<String, (Vec<(String, String)>, Fresh)>,
+  /// The time of the last remote change that Core saw, by mapping id
+  /// ([Self::changed_since]).
+  changes: DashMap<String, Instant>,
   /// What each name of a Map mode mapping held at its last remote
   /// state, see [name_digests].
   digests: DashMap<String, Arc<Mutex<Option<NameDigests>>>>,
@@ -233,6 +236,7 @@ impl ProviderCache {
     self.values.remove(mapping_id);
     self.listings.remove(mapping_id);
     self.remote_states.remove(mapping_id);
+    self.changes.remove(mapping_id);
     self.digests.remove(mapping_id);
     self.failures.retain(|(id, _), _| id != mapping_id);
   }
@@ -289,6 +293,26 @@ impl ProviderCache {
     fetched.serves(stamp).then(|| names.clone())
   }
 
+  /// Tells if Core saw a remote change of the mapping after
+  /// `started`. A fetch that started at that time possibly has the
+  /// contents from before the change. They must not go into a cache,
+  /// where a reader with the new remote state gets them.
+  ///
+  /// Call this function with the lock of the cache entry that gets
+  /// the contents. Core records a change before it drops these
+  /// entries. The drop then removes each entry that this function
+  /// permitted before the change.
+  fn changed_since(
+    &self,
+    mapping_id: &str,
+    started: Instant,
+  ) -> bool {
+    self
+      .changes
+      .get(mapping_id)
+      .is_some_and(|changed| *changed >= started)
+  }
+
   /// A cached failure of the call, fetched under the records
   /// of `stamp` and still fresh.
   fn failure(
@@ -297,10 +321,23 @@ impl ProviderCache {
     call: &'static str,
     stamp: Stamp,
   ) -> Option<mogh_error::Error> {
+    self.failure_since(mapping_id, call, stamp, Instant::now())
+  }
+
+  /// [Self::failure] for a request that waited since `asked` for the
+  /// read of a different request. It gets the error of that read also
+  /// after the TTL of the error, for example with a TTL of 0.
+  fn failure_since(
+    &self,
+    mapping_id: &str,
+    call: &'static str,
+    stamp: Stamp,
+    asked: Instant,
+  ) -> Option<mogh_error::Error> {
     let entry = self.failures.get(&(mapping_id.to_string(), call))?;
-    let (message, fetched) = entry.value();
-    fetched
-      .serves(stamp)
+    let (message, failed) = entry.value();
+    let waited_for = failed.stamp == stamp && failed.at >= asked;
+    (waited_for || failed.serves(stamp))
       .then(|| anyhow!("{message} (cached failure)").into())
   }
 
@@ -448,6 +485,7 @@ pub async fn resolve_mapping_names(
         }
       }
       if !missing.is_empty() {
+        let started = Instant::now();
         let credential = require_credential(provider).await?;
         let values =
           fetch_values(mapping, provider, &missing, credential)
@@ -455,8 +493,11 @@ pub async fn resolve_mapping_names(
         let fetched = Fresh::now(ttl, stamp);
         let mut cached =
           cache.values.entry(mapping.id.0.clone()).or_default();
+        let changed = cache.changed_since(&mapping.id.0, started);
         for (name, value) in values {
-          cached.insert(name.clone(), value.clone(), fetched);
+          if !changed {
+            cached.insert(name.clone(), value.clone(), fetched);
+          }
           if let Some(value) = value {
             resolved.insert(name, value);
           }
@@ -560,6 +601,7 @@ async fn cached_names(
   if let Some(names) = cache.listing(&mapping.id.0, stamp) {
     return Ok(names);
   }
+  let started = Instant::now();
   let credential = require_credential(provider).await?;
   let mut names = match provider.kind {
     ProviderKind::Vault => {
@@ -587,10 +629,10 @@ async fn cached_names(
   names.sort();
   names.dedup();
   let names = Arc::new(names);
-  cache.listings.insert(
-    mapping.id.0.clone(),
-    (names.clone(), Fresh::now(ttl, stamp)),
-  );
+  let entry = cache.listings.entry(mapping.id.0.clone());
+  if !cache.changed_since(&mapping.id.0, started) {
+    entry.insert((names.clone(), Fresh::now(ttl, stamp)));
+  }
   Ok(names)
 }
 
@@ -649,6 +691,9 @@ pub async fn mapping_remote_state(
     })
     .unwrap_or(true);
   if changed {
+    // First: a fetch that runs at this time must not put back what
+    // it read before the change (see changed_since).
+    cache.changes.insert(mapping.id.0.clone(), Instant::now());
     cache.maps.remove(&mapping.id.0);
     cache.listings.remove(&mapping.id.0);
     cache.values.remove(&mapping.id.0);
@@ -763,6 +808,7 @@ async fn name_digests(
     .entry(mapping.id.0.clone())
     .or_default()
     .clone();
+  let asked = Instant::now();
   // Held across the read: the mounts poll at about the same time
   // after a change, and one read answers all of them.
   let mut slot = slot.lock().await;
@@ -772,17 +818,18 @@ async fn name_digests(
   {
     return Ok(known.digests.clone());
   }
+  // Also when that read failed, whatever the TTL is: otherwise the
+  // requests that wait here would each wait for a store that hangs,
+  // one after the other.
   if let Some(failure) =
-    cache.failure(&mapping.id.0, "digests", stamp)
+    cache.failure_since(&mapping.id.0, "digests", stamp, asked)
   {
     return Err(failure);
   }
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
-  // A map cached by a fetch that began before the remote change and
-  // ended after it would hide the change for as long as the state
-  // stays: the map is read now. The mounts whose names did change
-  // are then served this one.
-  cache.maps.remove(&mapping.id.0);
+  // A cached map is never from before `state` (see changed_since):
+  // it would hide the change for as long as the state stays. The
+  // mounts whose names did change are served the same map.
   let map = match cached_map(mapping, provider, ttl).await {
     Ok(map) => map,
     Err(e) => {
@@ -903,6 +950,7 @@ async fn cached_map(
   {
     return Err(failure);
   }
+  let started = Instant::now();
   let map = match require_credential(provider).await {
     Ok(credential) => fetch_map(mapping, provider, credential).await,
     Err(e) => Err(e),
@@ -918,10 +966,10 @@ async fn cached_map(
     );
   }
   let map = map?;
-  cache.maps.insert(
-    mapping.id.0.clone(),
-    (map.clone(), Fresh::now(ttl, stamp)),
-  );
+  let entry = cache.maps.entry(mapping.id.0.clone());
+  if !cache.changed_since(&mapping.id.0, started) {
+    entry.insert((map.clone(), Fresh::now(ttl, stamp)));
+  }
   Ok(map)
 }
 
@@ -1077,7 +1125,14 @@ fn parse_map(
 
 #[cfg(test)]
 mod tests {
+  use cicada_client::entities::{
+    environment::EnvironmentId, provider::ProviderId,
+    secret_mapping::SecretMappingId,
+  };
+  use serde_json::json;
+
   use super::*;
+  use crate::db::tests::vault_mock::MockVault;
 
   const HOUR: Duration = Duration::from_secs(3600);
 
@@ -1131,6 +1186,8 @@ mod tests {
     cache
       .remote_states
       .insert("m".into(), (Vec::new(), fresh()));
+    cache.changes.insert("m".into(), Instant::now());
+    cache.digests.insert("m".into(), Default::default());
     cache
       .failures
       .insert(("m".into(), "map"), (String::from("failed"), fresh()));
@@ -1141,6 +1198,8 @@ mod tests {
     assert!(cache.values.get("m").is_none());
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
+    assert!(cache.changes.get("m").is_none());
+    assert!(cache.digests.get("m").is_none());
     assert!(cache.failures.is_empty());
   }
 
@@ -1286,6 +1345,165 @@ mod tests {
     assert!(cache.listings.get("old").is_none());
     assert!(cache.failures.is_empty());
     assert!(cache.remote_states.get("old").is_some());
+  }
+
+  /// A mapping on `vault`, with its provider. `id` is the id of the
+  /// mapping, and its path is `kv/<id>`.
+  fn vault_mapping(
+    vault: &MockVault,
+    id: &str,
+    mode: SecretMappingMode,
+    cache_ttl_secs: u64,
+  ) -> (SecretMappingRecord, ProviderRecord) {
+    let token_path = std::env::temp_dir()
+      .join(format!("cicada-{id}-{}", std::process::id()));
+    std::fs::write(&token_path, "token").unwrap();
+    let provider = ProviderRecord {
+      id: ProviderId(format!("{id}-provider")),
+      name: format!("{id}-provider"),
+      kind: ProviderKind::Vault,
+      serves: ProviderKind::Vault.serves().to_vec(),
+      endpoint: vault.endpoint(),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential_set: false,
+      encryption_key: None,
+      encryption_key_name: None,
+      token_path: Some(token_path.display().to_string()),
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
+      cache_ttl_secs,
+      poll_interval_secs: 300,
+      last_sync: None,
+      archived: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    let mapping = SecretMappingRecord {
+      id: SecretMappingId(id.into()),
+      name: id.into(),
+      environment: EnvironmentId(id.into()),
+      environment_name: id.into(),
+      provider: provider.id.clone(),
+      provider_name: provider.name.clone(),
+      position: 0,
+      mode,
+      path: format!("kv/{id}"),
+      field: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    (mapping, provider)
+  }
+
+  /// The requests that wait for the read of a map get the error of
+  /// that read, also with a `cache_ttl_secs` of 0. Without this, they
+  /// read the map one after the other, and a store that hangs stops
+  /// each of them for the full timeout. A subsequent request reads
+  /// the map again, and gets the full remote state for the error.
+  #[tokio::test]
+  async fn requests_that_wait_for_a_map_get_its_error() {
+    let vault = MockVault::start().await;
+    let (mapping, provider) =
+      vault_mapping(&vault, "no-map", SecretMappingMode::Map, 0);
+    // Deleted: the metadata gives a state, and the map an error.
+    vault.put(&mapping.path, json!({ "DB": "1" }));
+    vault.delete_current(&mapping.path);
+    let state = mapping_remote_state(&mapping, &provider).await;
+    let state = state.unwrap();
+
+    // On one thread, each request asks before the first one gets its
+    // error.
+    let asked = futures_util::future::join_all(
+      (0..8).map(|_| name_digests(&mapping, &provider, &state)),
+    )
+    .await;
+    assert!(asked.iter().all(Result::is_err));
+    assert_eq!(vault.reads().len(), 1);
+
+    let keys = [String::from("DB")];
+    let next = selected_remote_state(&mapping, &provider, &keys);
+    assert_eq!(next.await.unwrap(), state);
+    assert_eq!(vault.reads().len(), 2);
+    provider_cache().invalidate(&mapping.id.0);
+    std::fs::remove_file(provider.token_path.unwrap()).unwrap();
+  }
+
+  /// A read of the store can start before a remote change, and Core
+  /// can see the change before the read is completed. The contents
+  /// from this read do not go into a cache. Without this, the next
+  /// read gets them with the new remote state, and a mount keeps them
+  /// until the next remote change. The digests of the names come from
+  /// the new contents too.
+  #[tokio::test]
+  async fn a_read_from_before_a_change_is_not_cached() {
+    use SecretMappingMode::{Map, Path};
+    let vault = MockVault::start().await;
+    let keys = [String::from("DB")];
+    let mut stale = Vec::new();
+    for (id, mode, held) in [
+      ("late-map", Map, "data/late-map"),
+      ("late-value", Path, "data/late-value/DB"),
+      ("late-names", Path, "metadata/late-names?list=true"),
+    ] {
+      let (mapping, provider) = vault_mapping(&vault, id, mode, 3600);
+      // The same records. Core reads the remote state each time.
+      let polled = ProviderRecord {
+        cache_ttl_secs: 0,
+        ..provider.clone()
+      };
+      // The secrets of a Path mode mapping, and the map of a Map mode
+      // mapping.
+      let put = |names: &[&str], value: &str| {
+        for name in names {
+          let secret = format!("{}/{name}", mapping.path);
+          vault.put(&secret, json!({ "value": value }));
+        }
+        let map = names
+          .iter()
+          .map(|name| (name.to_string(), json!(value)))
+          .collect::<serde_json::Map<_, _>>();
+        vault.put(&mapping.path, map.into());
+      };
+      put(&["DB"], "1");
+      let state = selected_remote_state(&mapping, &polled, &keys);
+      let state = state.await.unwrap();
+
+      let held = vault.hold(&format!("/v1/kv/{held}"));
+      let change = async {
+        held.arrived.notified().await;
+        put(&["DB", "NEW"], "2");
+        mapping_remote_state(&mapping, &polled).await.unwrap();
+        held.release.notify_one();
+      };
+      let (late, ()) = tokio::join!(
+        fetch_mapping_entries(&mapping, &provider),
+        change
+      );
+      assert_eq!(late.unwrap().len(), 1, "{id}: no NEW in it");
+
+      let next = fetch_mapping_entries(&mapping, &provider).await;
+      let next = next.unwrap();
+      if next.len() != 2 || next.values().any(|v| **v != "2") {
+        stale.push(format!("the next read of {id}"));
+      }
+      let named = selected_remote_state(&mapping, &polled, &keys);
+      if named.await.unwrap() == state {
+        stale.push(format!("the state of DB in {id}"));
+      }
+      provider_cache().invalidate(&mapping.id.0);
+      std::fs::remove_file(provider.token_path.unwrap()).unwrap();
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
   }
 
   #[test]

@@ -1680,7 +1680,23 @@ mod tests {
     let conn = conns.recv().await.unwrap();
     conn.cancel(Some(registry::KICK_SHUTDOWN));
 
-    match socket.next().await {
+    // The writer pings as it starts (the first tick of its interval
+    // is at once), so a Ping can come before the kick: the frames
+    // read here skip it.
+    async fn next_frame(
+      socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+      >,
+    ) -> Option<Result<tungstenite::Message, tungstenite::Error>>
+    {
+      loop {
+        match socket.next().await {
+          Some(Ok(tungstenite::Message::Ping(_))) => continue,
+          frame => return frame,
+        }
+      }
+    }
+    match next_frame(&mut socket).await {
       Some(Ok(tungstenite::Message::Text(text))) => {
         match serde_json::from_str::<CoreWsFrame>(text.as_str()) {
           Ok(CoreWsFrame::Kick(kick)) => {
@@ -1691,7 +1707,7 @@ mod tests {
       }
       message => panic!("expected the kick, got {message:?}"),
     }
-    match socket.next().await {
+    match next_frame(&mut socket).await {
       Some(Ok(tungstenite::Message::Close(Some(frame)))) => {
         assert_eq!(frame.code, CloseCode::Normal)
       }
