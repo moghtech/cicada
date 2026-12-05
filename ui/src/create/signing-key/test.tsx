@@ -2,6 +2,7 @@ import { installDomShims, renderApp } from "@/test/render";
 import { draftStorageKey } from "@/lib/drafts";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { PUBLIC_KEY_FINGERPRINT_DESCRIPTION } from "mogh_ui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CICADA_BASE_URL } from "@/lib/base-url";
 import CreateSigningKey from "./index";
@@ -163,9 +164,9 @@ describe("CreateSigningKey post-quantum key", () => {
   it("sends a public key with the fingerprint of its post-quantum key", async () => {
     mocks.manage.mockResolvedValue({});
     await openForm();
-    // Where the fingerprint comes from.
+    // How it comes with the public key, in mogh_ui's words.
     expect(
-      screen.getByText(/the fingerprint of its post-quantum key/),
+      screen.getByText(PUBLIC_KEY_FINGERPRINT_DESCRIPTION, { exact: false }),
     ).toBeVisible();
     fireEvent.change(publicKeyInput(), {
       target: { value: ` ${PUBLIC}.${FINGERPRINT}\n` },
@@ -182,9 +183,6 @@ describe("CreateSigningKey post-quantum key", () => {
     );
     expect(
       await screen.findByText(/Core stored your public key/),
-    ).toBeVisible();
-    expect(
-      screen.getByText(/Core refuses its requests signed with the Ed25519/),
     ).toBeVisible();
   });
 

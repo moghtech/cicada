@@ -213,11 +213,9 @@ function CreatedSigningKey({
     >
       <Text size="sm" c="dimmed">
         Clients sign each request with the private key and the post-quantum key
-        derived from it, which are never sent. Once the key is enrolled (by its
-        first request signed with both keys, or at once when registered with its
-        fingerprint), Core refuses its requests signed with the Ed25519 key
-        alone. A request is signed for the address the client reaches Core at,
-        which has to be Core&apos;s host or one of its extra_hosts.
+        derived from it, which are never sent. A request is signed for the
+        address the client reaches Core at, which has to be Core&apos;s host or
+        one of its extra_hosts.
       </Text>
       <Group justify="space-between">
         <SegmentedControl

@@ -62,7 +62,7 @@ describe("KEY_HINTS of a fingerprint", () => {
 
   it("says where the fingerprint of a device's key is", () => {
     expect(publicKeyError(`${PUBLIC}.x`, KEY_HINTS.device)).toMatch(
-      /Paste the whole Public Key the device logs when it starts, or the public key alone$/,
+      /Paste the whole Public Key the device logs when it starts, or the public key alone if Cicada does not require post-quantum signatures$/,
     );
     for (const hints of [KEY_HINTS.signingKey, KEY_HINTS.onboardingKey]) {
       expect(publicKeyError(`${PUBLIC}.x`, hints)).toMatch(

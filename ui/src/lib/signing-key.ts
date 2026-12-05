@@ -29,7 +29,7 @@ export const KEY_HINTS = {
     x25519:
       "This is an X25519 key: device keys are Ed25519 keys. A device generates its key pair when it starts without a key file: paste the public key it then logs, or give the device a recovery key",
     fingerprint:
-      'After the public key and a "." comes the fingerprint of its post-quantum key: 44 characters of base64. Paste the whole Public Key the device logs when it starts, or the public key alone',
+      'After the public key and a "." comes the fingerprint of its post-quantum key: 44 characters of base64. Paste the whole Public Key the device logs when it starts, or the public key alone if Cicada does not require post-quantum signatures',
   },
   /** Core generates the pair of an onboarding key. */
   onboardingKey: {

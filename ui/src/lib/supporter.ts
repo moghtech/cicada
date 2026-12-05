@@ -15,6 +15,14 @@ export const SUPPORTER_APP = "cicada";
  * An entry is the Ed25519 public key as base64 SPKI DER, given by
  * Mogh. Its id is derived from it. Rotation adds an entry, and the
  * old one is removed a few releases later.
+ *
+ * An entry can also contain the ML-DSA-65 public key of the root.
+ * This key is after the Ed25519 key, with a `.` between the two keys.
+ * Cicada then accepts only supporter keys that have a signature from
+ * each of the two keys. If the ML-DSA-65 key is not in the entry, a
+ * quantum computer can make a signature that Cicada accepts. Write
+ * each entry as one string literal, because a test of Core reads this
+ * list.
  */
 export const SUPPORTER_ROOT_KEYS: RootKeys = Object.freeze([
   "MCowBQYDK2VwAyEASZ8iuxINsUCs1arjo/pDlkC9J0xj+Rb4ue4D+lPhnsk=",

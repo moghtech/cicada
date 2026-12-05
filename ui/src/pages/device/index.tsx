@@ -457,7 +457,7 @@ function DevicePage() {
                       public_keys: (public_keys, set) => (
                         <ConfigItem
                           label="Public keys"
-                          description="The public keys the device's requests are signed with. Followed by . and the fingerprint of its post-quantum key, as the device logs it, a key is enrolled at once."
+                          description="The public keys the device's requests are signed with."
                         >
                           {canRead ? (
                             <PublicKeysInput
