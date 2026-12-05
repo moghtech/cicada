@@ -472,7 +472,7 @@ impl Loader {
     if self.env.background_implied() {
       return Some("CICADA_KEY_ROTATION_INTERVAL");
     }
-    if self.device.keys().rotatable()
+    if self.device.key_not_rotatable().is_none()
       && matches!(self.startup_max_age, MaxAge::Known(Some(_)))
     {
       return Some("the device key expires under a max age");
@@ -486,10 +486,13 @@ impl Loader {
   /// Warns at the first load about a key nothing can rotate before
   /// it expires: one which is not a file expires whatever the loader
   /// does.
+  ///
+  /// A key file in `/run/secrets/` also cannot rotate
+  /// ([NotRotatable::DockerSecret](cicada_client::device::rotation::NotRotatable::DockerSecret)).
+  /// The device makes this decision
+  /// ([Device::warn_if_unrotatable_key_expires]).
   fn warn_unrotatable_key(&self) {
-    if !self.device.keys().rotatable() {
-      self.device.warn_if_unrotatable_key_expires();
-    }
+    self.device.warn_if_unrotatable_key_expires();
   }
 
   /// Whether loads serve the cache: the background keeps it current
