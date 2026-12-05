@@ -3213,6 +3213,65 @@ fn resilience_and_transports() {
         )
       },
     );
+
+    // The same mount, with a second mount that keeps Periphery in
+    // operation. The file has its secrets again (clear=false). The
+    // clear does not wait for the end of Periphery: the mount that
+    // gives up is cleared immediately. The second mount then gets a
+    // new value, and the file stays empty.
+    let stuck_again = start(
+      "stuck-first",
+      &format!(
+        "environments = [\"app/prod|kind=file|local={}|clear=false\"]\n",
+        stuck.display()
+      ),
+    );
+    let refilled = stuck_again.wait_ready(60 * SECS);
+    stuck_again.stop();
+    let left = env_file(&stuck).get("DB_PASSWORD").cloned();
+    update_secret(&core, &db_password, "pw7");
+    let stuck_third = start(
+      "stuck-third",
+      &format!(
+        "environments = [\"app/prod|kind=file|local={}|uid={}\", \"app/prod|kind=file\"]\n",
+        stuck.display(),
+        own_uid + 1
+      ),
+    );
+    let beside = stuck_third.root.join("app/prod/.env");
+    let has = |value: &str| {
+      wait::until(60 * SECS, SECS / 10, || {
+        (env_file(&beside).get("DB_PASSWORD")? == value).then_some(())
+      })
+      .is_some()
+    };
+    let empty =
+      || std::fs::metadata(&stuck).is_ok_and(|file| file.len() == 0);
+    let filled = has("pw7");
+    let cleared = wait::until(60 * SECS, SECS / 10, || {
+      (stuck_third.log().contains("ended with no cleanup") && empty())
+        .then_some(())
+    });
+    update_secret(&core, &db_password, "pw8");
+    let continues = has("pw8");
+    checks.check(
+      "a mount that gives up beside a mount that operates is cleared immediately: the other mount gets its secrets and their changes, the file stays empty, and Periphery does not get ready",
+      refilled
+        && left.as_deref() == Some("pw6")
+        && filled
+        && cleared.is_some()
+        && continues
+        && empty()
+        && !stuck_third.ready(),
+      || {
+        format!(
+          "{refilled} {left:?} {filled} {cleared:?} {continues} {:?}\n{}",
+          std::fs::metadata(&stuck).map(|file| file.len()),
+          tail(stuck_third.log())
+        )
+      },
+    );
+    stuck_third.stop();
   }
 
   // ==== auto shutdown: exits once ready, clearing on the way out ====
