@@ -241,7 +241,7 @@ func (c *Client) SigningHybridPublicKey() string {
 	if c.signer == nil {
 		return ""
 	}
-	return HybridPublicKey{PublicKey: c.signer.publicKey, PostQuantum: c.signer.fingerprint}.String()
+	return c.signer.publicKey + hybridSeparator + c.signer.fingerprint
 }
 
 // Error is an error response from the Cicada API.

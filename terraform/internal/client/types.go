@@ -394,9 +394,9 @@ type RecoveryKey struct {
 	Id        string `json:"id"`
 	Device    string `json:"device"`
 	PublicKey string `json:"public_key"`
-	// The fingerprint of the ML-DSA-65 key of the public key once it is
-	// enrolled for post-quantum signatures, nil until then.
-	PostQuantum *string `json:"post_quantum"`
+	// The fingerprint of the ML-DSA-65 key of the public key: Core
+	// generates each recovery key and stores it with this fingerprint.
+	PostQuantum string `json:"post_quantum"`
 	// Nil: no expiry.
 	ExpiresAt *string `json:"expires_at"`
 	// When the key recovered its device, nil while it is unused.

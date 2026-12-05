@@ -51,7 +51,7 @@ func (c *recoveryKeyCore) handlers() map[string]fakeHandler {
 			n := len(c.keys) + 1
 			key := client.RecoveryKey{
 				Id: fmt.Sprintf("reckey_%d", n), Device: params["device"].(string),
-				PublicKey: fmt.Sprintf("recovery-public-%d", n), PostQuantum: ptr(fmt.Sprintf("recovery-fingerprint-%d", n)),
+				PublicKey: fmt.Sprintf("recovery-public-%d", n), PostQuantum: fmt.Sprintf("recovery-fingerprint-%d", n),
 				CreatedAt: testTime, UpdatedAt: testTime,
 			}
 			if ms, _ := params["expires"].(float64); ms > 0 {

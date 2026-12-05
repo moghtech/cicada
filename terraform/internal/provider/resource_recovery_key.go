@@ -33,8 +33,8 @@ type recoveryKeyModel struct {
 	Device     types.String `tfsdk:"device"`
 	PrivateKey types.String `tfsdk:"private_key"`
 	PublicKey  types.String `tfsdk:"public_key"`
-	// PostQuantum is the fingerprint of the key's ML-DSA-65 key once it
-	// is enrolled for post-quantum signatures, null until then.
+	// PostQuantum is the fingerprint of the key's ML-DSA-65 key, which
+	// Core stores with each recovery key it generates.
 	PostQuantum types.String `tfsdk:"post_quantum"`
 	Expires     types.Int64  `tfsdk:"expires"`
 	ExpiresAt   types.String `tfsdk:"expires_at"`
@@ -50,7 +50,7 @@ func (m *recoveryKeyModel) fromApi(k *client.RecoveryKey, diags *diag.Diagnostic
 	m.Id = types.StringValue(k.Id)
 	m.Device = types.StringValue(k.Device)
 	m.PublicKey = types.StringValue(k.PublicKey)
-	m.PostQuantum = stringPtrValue(k.PostQuantum)
+	m.PostQuantum = types.StringValue(k.PostQuantum)
 	m.ExpiresAt = stringPtrValue(k.ExpiresAt)
 	m.Expires = expiresValue(k.ExpiresAt, m.Expires, diags)
 	m.ConsumedAt = stringPtrValue(k.ConsumedAt)

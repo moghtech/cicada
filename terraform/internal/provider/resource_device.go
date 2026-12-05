@@ -247,7 +247,8 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"they then replace the keys the device holds (the plan warns), unless it holds exactly them already " +
 					"(each configured fingerprint the one its key is enrolled with: a key configured without one " +
 					"keeps its enrollment). Core refuses (409) a fingerprint other than the one a key is enrolled " +
-					"with: to change it, the key leaves the device and is added again. " +
+					"with: to change it, apply another key first, then this one again, or replace the device " +
+					"(`-replace`). " +
 					"A recovery key, and a Periphery rotating its own key pair (`key_rotation_interval`, and every " +
 					"device with a nonzero `key_max_age_secs`), change the keys in Cicada, which is no change of the " +
 					"configuration: no apply sets those keys back, and `current_public_keys` reports them. Removing " +
@@ -390,8 +391,8 @@ func (r *deviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 			res.Diagnostics.AddAttributeWarning(path.Root("public_keys"), "Device public key enrolled with another post-quantum key",
 				"A configured key of device "+state.Name.ValueString()+" is enrolled with another fingerprint than "+
 					"the configured one (`current_post_quantum`), which Core refuses (409). Check the registration "+
-					"string was made for the key's private key; to change the fingerprint, the key leaves the "+
-					"device and is added again.")
+					"string was made for the key's private key; to change the fingerprint, apply another key "+
+					"first, then this one again, or replace the device (`-replace`).")
 		}
 		return
 	}

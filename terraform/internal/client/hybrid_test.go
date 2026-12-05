@@ -45,7 +45,7 @@ func TestPostQuantumKeyCheckValues(t *testing.T) {
 	if len(der) != pqSpkiLen || !bytes.Equal(der[:22], pqSpkiPrefixOfCore) || !bytes.Equal(der[22:], raw) {
 		t.Errorf("spki der: %d bytes, %x...", len(der), der[:min(len(der), 24)])
 	}
-	if got := fingerprintOf(der); got != vectorFingerprint || len(got) != FingerprintLen {
+	if got := fingerprintOf(der); got != vectorFingerprint || len(got) != fingerprintLen {
 		t.Errorf("fingerprint %s, want %s", got, vectorFingerprint)
 	}
 
@@ -64,28 +64,24 @@ func TestPostQuantumKeyCheckValues(t *testing.T) {
 	for _, private := range []string{
 		vectorPrivate, "-----BEGIN PRIVATE KEY-----\n" + vectorPrivate + "\n-----END PRIVATE KEY-----\n", pkcs8V2(key.Seed()),
 	} {
-		hybrid, err := HybridPublicKeyOf(private)
-		if err != nil || hybrid.String() != want || len(hybrid.String()) != 105 ||
-			hybrid.PublicKey != vectorPublic || hybrid.PostQuantum != vectorFingerprint {
-			t.Errorf("HybridPublicKeyOf: %q (%v), want %q", hybrid, err, want)
+		c, err := New(Config{Address: "https://example.com", SigningKey: private})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	c, err := New(Config{Address: "https://example.com", SigningKey: vectorPrivate})
-	if err != nil || c.SigningHybridPublicKey() != want || c.SigningPublicKey() != vectorPublic {
-		t.Fatalf("client: %q (%v)", want, err)
+		if got := c.SigningHybridPublicKey(); got != want || len(got) != 105 || c.SigningPublicKey() != vectorPublic {
+			t.Errorf("registration string %q, want %q", got, want)
+		}
 	}
 	if c, _ := New(Config{Address: "https://example.com", Jwt: "j"}); c.SigningHybridPublicKey() != "" || c.SigningPublicKey() != "" {
 		t.Error("a client without a signing key has a registration string")
 	}
 	// Another seed, another key.
-	other, err := HybridPublicKeyOf(opensslPrivatePem)
-	if err != nil || other.PublicKey != opensslPublic || other.PostQuantum == vectorFingerprint || CheckFingerprint(other.PostQuantum) != nil {
-		t.Errorf("another key: %q (%v)", other, err)
+	other, err := newSigner(mustPrivate(t, opensslPrivatePem))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, private := range []string{vectorPublic, x25519Private, "short", ""} {
-		if hybrid, err := HybridPublicKeyOf(private); err == nil || hybrid != (HybridPublicKey{}) {
-			t.Errorf("%q: %q, want an error", private, hybrid)
-		}
+	if other.publicKey != opensslPublic || other.fingerprint == vectorFingerprint || CheckFingerprint(other.fingerprint) != nil {
+		t.Errorf("another key: %s %s", other.publicKey, other.fingerprint)
 	}
 }
 
@@ -248,69 +244,33 @@ func TestHybridSignedMessage(t *testing.T) {
 	}
 }
 
-// TestParseHybridPublicKey checks the registration string is read as
-// mogh_pki::pq::HybridPublicKey::parse reads it: a public key (base64
-// spki der or PEM), alone or with `.` and the base64 of a 32 byte
-// fingerprint, split at the last `.`, surrounding whitespace ignored.
-// Every refusal is a fixed text.
-func TestParseHybridPublicKey(t *testing.T) {
-	pemKey := "-----BEGIN PUBLIC KEY-----\n" + vectorPublic + "\n-----END PUBLIC KEY-----\n"
-	for in, want := range map[string]HybridPublicKey{
-		vectorPublic:                                        {vectorPublic, ""},
-		vectorPublic + "." + vectorFingerprint:              {vectorPublic, vectorFingerprint},
-		" " + vectorPublic + "." + vectorFingerprint + "\n": {vectorPublic, vectorFingerprint},
-		vectorPublic + " ." + vectorFingerprint:             {vectorPublic, vectorFingerprint},
-		pemKey:                                              {vectorPublic, ""},
-		pemKey + "." + vectorFingerprint:                    {vectorPublic, vectorFingerprint},
-		opensslPublicPem:                                    {opensslPublic, ""},
-	} {
-		got, err := ParseHybridPublicKey(in)
-		if err != nil || got != want {
-			t.Errorf("%q: %+v (%v), want %+v", in, got, err, want)
-		}
+// TestCheckFingerprint checks which fingerprint Core takes
+// (mogh_pki::pq::PqFingerprint::parse): the one base64 spelling of 32
+// bytes, except the SHA-256 of nothing.
+func TestCheckFingerprint(t *testing.T) {
+	if err := CheckFingerprint(vectorFingerprint); err != nil {
+		t.Errorf("refused: %v", err)
 	}
-	if got := (HybridPublicKey{vectorPublic, vectorFingerprint}).String(); got != vectorPublic+"."+vectorFingerprint {
-		t.Errorf("String() = %q", got)
-	}
-	if got := (HybridPublicKey{PublicKey: vectorPublic}).String(); got != vectorPublic {
-		t.Errorf("String() = %q", got)
-	}
-
 	raw, _ := b64.DecodeString(vectorFingerprint)
-	// The 2 bits base64 has past 32 bytes are zero in its one spelling.
-	loose := vectorFingerprint[:42] + "N="
-	for name, c := range map[string]struct {
-		in   string
-		want error
-	}{
-		"empty":                 {"", errPublicKeyNotSpki},
-		"a dot alone":           {".", errPublicKeyNotSpki},
-		"no public key":         {"." + vectorFingerprint, errPublicKeyNotSpki},
-		"no fingerprint":        {vectorPublic + ".", ErrFingerprint},
-		"a short fingerprint":   {vectorPublic + "." + vectorFingerprint[:43], ErrFingerprint},
-		"unpadded":              {vectorPublic + "." + strings.TrimSuffix(vectorFingerprint, "="), ErrFingerprint},
-		"31 bytes":              {vectorPublic + "." + b64.EncodeToString(raw[:31]), ErrFingerprint},
-		"33 bytes":              {vectorPublic + "." + b64.EncodeToString(append(raw, 0)), ErrFingerprint},
-		"hex":                   {vectorPublic + "." + hex.EncodeToString(raw), ErrFingerprint},
-		"url safe":              {vectorPublic + "." + strings.NewReplacer("+", "-", "/", "_").Replace(vectorFingerprint), ErrFingerprint},
-		"loose last character":  {vectorPublic + "." + loose, ErrFingerprint},
-		"two fingerprints":      {vectorPublic + "." + vectorFingerprint + "." + vectorFingerprint, errPublicKeyEncoding},
-		"an X25519 key":         {x25519Public + "." + vectorFingerprint, errPublicKeyAlgorithm},
-		"a private key":         {vectorPrivate, errPublicKeyNotSpki},
-		"a private key, hybrid": {vectorPrivate + "." + vectorFingerprint, errPublicKeyNotSpki},
-		"not base64":            {"MCow!." + vectorFingerprint, errPublicKeyEncoding},
-		"a broken pem":          {"-----BEGIN PUBLIC KEY-----\nMCow", errPublicKeyEncoding},
-		"the ML-DSA-65 key":     {mustSigner(t).pqPublicKey, errPublicKeyAlgorithm},
-		"trailing der":          {b64.EncodeToString(append(mustDecode(vectorPublic), 0)), errPublicKeyNotSpki},
-		"the fingerprint first": {vectorFingerprint + "." + vectorPublic, errPublicKeyNotSpki},
+	for name, fingerprint := range map[string]string{
+		"empty":    "",
+		"short":    vectorFingerprint[:43],
+		"unpadded": strings.TrimSuffix(vectorFingerprint, "="),
+		"31 bytes": b64.EncodeToString(raw[:31]),
+		"33 bytes": b64.EncodeToString(append(raw, 0)),
+		"hex":      hex.EncodeToString(raw),
+		"url safe": strings.NewReplacer("+", "-", "/", "_").Replace(vectorFingerprint),
+		// The 2 bits base64 has past 32 bytes are zero in its one
+		// spelling.
+		"loose last character": vectorFingerprint[:42] + "N=",
 	} {
-		got, err := ParseHybridPublicKey(c.in)
-		if err != c.want || got != (HybridPublicKey{}) {
-			t.Errorf("%s: %+v, error %v, want %v", name, got, err, c.want)
+		if err := CheckFingerprint(fingerprint); err != errFingerprintForm {
+			t.Errorf("%s: %v, want %v", name, err, errFingerprintForm)
 		}
 	}
-	if CheckFingerprint(vectorFingerprint) != nil || CheckFingerprint(loose) == nil || CheckFingerprint("") == nil {
-		t.Error("CheckFingerprint")
+	// `openssl dgst -sha256 -binary </dev/null | base64`.
+	if err := CheckFingerprint("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="); err != errFingerprintOfNothing {
+		t.Errorf("the SHA-256 of nothing: %v, want %v", err, errFingerprintOfNothing)
 	}
 }
 

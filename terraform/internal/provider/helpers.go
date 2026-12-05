@@ -616,6 +616,7 @@ func (v devicePublicKey) ValidateString(ctx context.Context, req validator.Strin
 	}
 	publicKey, fingerprint := splitDeviceKey(key)
 	hybrid := publicKey != key
+	fingerprintErr := client.CheckFingerprint(fingerprint)
 	der, err := base64.StdEncoding.Strict().DecodeString(publicKey)
 	private := func(key string) bool {
 		err := client.CheckSigningKey(strings.TrimSpace(key))
@@ -633,10 +634,10 @@ func (v devicePublicKey) ValidateString(ctx context.Context, req validator.Strin
 	case key != trimmed:
 		refuse("The key has leading or trailing whitespace (a line break, when it is read with `file()`), " +
 			"which Core trims: the stored key would read as changed after the apply. Wrap it in `trimspace()`.")
-	case hybrid && client.CheckFingerprint(fingerprint) != nil:
-		refuse("The part after the last `.` is not the fingerprint of a post-quantum key: a registration " +
-			"string is `<public key>.<fingerprint>`, the fingerprint the base64 of 32 bytes (44 characters " +
-			"ending in `=`).")
+	case hybrid && fingerprintErr != nil:
+		refuse("The part after the last `.` is not the fingerprint of a post-quantum key: " +
+			fingerprintErr.Error() + ". Give the registration string `<public key>.<fingerprint>`, or the " +
+			"public key alone.")
 	case err != nil || len(publicKey) != 60 || len(der) != 44 || !strings.HasPrefix(publicKey, ed25519SpkiPrefix):
 		refuse("A device public key " + devicePublicKeyForm + ", eg. the line `openssl pkey -in device.key " +
 			"-pubout` prints between BEGIN and END.")

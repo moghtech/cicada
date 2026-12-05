@@ -30,8 +30,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
 // TestSchemas checks every schema against the framework's implementation rules.
@@ -538,15 +536,11 @@ func TestConfigureSigningKey(t *testing.T) {
 		t.Errorf("requests %q, want the credentials check alone", got)
 	}
 	// Signed with both keys, which enrolls the key.
-	registration, err := client.HybridPublicKeyOf(testSigningKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if hybrid, classical := core.sigs.taken(); hybrid != 1 || classical != 0 {
 		t.Errorf("taken %d signed with both keys and %d with the Ed25519 key alone, want 1 and 0", hybrid, classical)
 	}
-	if got := core.sigs.enrolledAs(testPublicKey); got != registration.PostQuantum {
-		t.Errorf("enrolled as %q, want %q", got, registration.PostQuantum)
+	if got := core.sigs.enrolledAs(testPublicKey); got != testPostQuantum {
+		t.Errorf("enrolled as %q, want %q", got, testPostQuantum)
 	}
 
 	// A signing key Core does not know: its 401 says no more, so the
@@ -685,10 +679,6 @@ func TestConfigurePostQuantum(t *testing.T) {
 	core.host = listen
 	srv.Start()
 	defer srv.Close()
-	registration, err := client.HybridPublicKeyOf(testSigningKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// reset makes it a Core which has seen nothing of the key.
 	reset := func(policy string) {
 		core.mu.Lock()
@@ -753,8 +743,8 @@ func TestConfigurePostQuantum(t *testing.T) {
 	}
 	configured("not enrolled", configure(srv.URL))
 	taken("not enrolled", 1, 1)
-	if got := core.sigs.enrolledAs(testPublicKey); got != registration.PostQuantum {
-		t.Errorf("enrolled as %q, want %q", got, registration.PostQuantum)
+	if got := core.sigs.enrolledAs(testPublicKey); got != testPostQuantum {
+		t.Errorf("enrolled as %q, want %q", got, testPostQuantum)
 	}
 	// Enrolled, the key is taken as before, and its Ed25519 signature
 	// alone no more.
@@ -773,12 +763,12 @@ func TestConfigurePostQuantum(t *testing.T) {
 	reset("required")
 	says("not enrolled, required", configure(srv.URL), []string{
 		"status 401", "This key is registered without its post-quantum key", "registration string `" +
-			registration.String() + "`", "`signed_request_post_quantum_signatures = \"required\"`", "profile page",
+			testRegistration + "`", "`signed_request_post_quantum_signatures = \"required\"`", "profile page",
 	}, "Core answers a signed request with 401 when", testSigningKey)
 	answers("Ed25519 alone, not enrolled, required", "401 "+`{"error":"`+corePQRequiredOfAll)
 	taken("required", 0, 0)
 	// Registered with its fingerprint, it is taken.
-	core.sigs.enrolled = map[string]string{testPublicKey: registration.PostQuantum}
+	core.sigs.enrolled = map[string]string{testPublicKey: testPostQuantum}
 	configured("enrolled, required", configure(srv.URL))
 	taken("enrolled, required", 1, 0)
 
@@ -790,7 +780,7 @@ func TestConfigurePostQuantum(t *testing.T) {
 		core.sigs.enrolled = map[string]string{testPublicKey: strings.Repeat("A", 43) + "="}
 		core.sigs.seen = map[string]bool{}
 		says("another post-quantum key, policy "+policy, configure(srv.URL), []string{
-			"status 401", "Signed with another post-quantum key", "registration string is `" + registration.String() + "`",
+			"status 401", "Signed with another post-quantum key", "registration string is `" + testRegistration + "`",
 			"profile page",
 		}, "Core answers a signed request with 401 when", testSigningKey)
 	}

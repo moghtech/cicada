@@ -23,8 +23,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
 // A signing key pair (Ed25519, `openssl genpkey -algorithm ed25519`) as
@@ -36,6 +34,10 @@ const (
 	testSigningKeyPem = "-----BEGIN PRIVATE KEY-----\n" + testSigningKey + "\n-----END PRIVATE KEY-----\n"
 	testPublicKey     = "MCowBQYDK2VwAyEAAN3B9sZ5v7ussOgISaovUbjsJvIqUBpy+0PmEnC7Cd0="
 	testPublicKeyPem  = "-----BEGIN PUBLIC KEY-----\n" + testPublicKey + "\n-----END PUBLIC KEY-----\n"
+	// The fingerprint of the ML-DSA-65 key derived from it, and its
+	// registration string, as the README's commands print them.
+	testPostQuantum  = "mjqsgd66SfzDoHGibxB/FilA4zrEeTMGPHKiguJwerQ="
+	testRegistration = testPublicKey + "." + testPostQuantum
 )
 
 // An X25519 key pair (`openssl genpkey -algorithm X25519`): keys, of
@@ -656,12 +658,7 @@ func TestDevicePublicKeys(t *testing.T) {
 	if urlSafe == testPublicKey {
 		t.Fatal("the test key has no character of the standard alphabet alone")
 	}
-	// The registration string of the test key, `<public key>.<fingerprint>`.
-	hybrid, err := client.HybridPublicKeyOf(testSigningKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	registration, fingerprint := hybrid.String(), hybrid.PostQuantum
+	const registration, fingerprint = testRegistration, testPostQuantum
 	const notAFingerprint = "not the fingerprint of a post-quantum key"
 	for name, c := range map[string]struct {
 		key  string
@@ -676,6 +673,7 @@ func TestDevicePublicKeys(t *testing.T) {
 		"fingerprint of 31 bytes": {testPublicKey + "." + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 31)),
 			notAFingerprint},
 		"fingerprint in hex":                               {testPublicKey + "." + strings.Repeat("0a", 32), notAFingerprint},
+		"fingerprint of nothing":                           {testPublicKey + ".47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "the SHA-256 of nothing"},
 		"fingerprint url safe":                             {testPublicKey + ".LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye-H65uG-LM=", notAFingerprint},
 		"the fingerprint first":                            {fingerprint + "." + testPublicKey, notAFingerprint},
 		"two fingerprints":                                 {registration + "." + fingerprint, "60 characters starting `MCowBQYDK2VwAyEA`"},

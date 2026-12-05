@@ -140,7 +140,7 @@ func (c *deviceCore) setKeys(given []string) (int, any) {
 		switch {
 		case kept != nil && fingerprint != "" && *kept != fingerprint:
 			return http.StatusConflict, map[string]any{"error": "This public key is enrolled with another " +
-				"post-quantum key than the fingerprint given: to change it, remove the key and add it again"}
+				"post-quantum key than the fingerprint given"}
 		case kept == nil && fingerprint != "":
 			kept = &fingerprint
 		}
@@ -781,6 +781,13 @@ func TestDeviceRegistrationStrings(t *testing.T) {
 	}
 	check("another fingerprint", applied, true, []string{keyA + "." + fpB}, mustSet(t, hybridA), []string{keyA},
 		map[string]string{keyA: fpA})
+	// What the warning says works: another key first, then this one.
+	config["public_keys"] = tfStringSet(hybridB)
+	applied = applyThroughServer(t, "cicada_device", r, &applied, config, handlers)
+	config["public_keys"] = tfStringSet(keyA + "." + fpB)
+	applied = applyThroughServer(t, "cicada_device", r, &applied, config, handlers)
+	check("another key first", applied, true, []string{keyA + "." + fpB}, mustSet(t, keyA+"."+fpB), []string{keyA},
+		map[string]string{keyA: fpB})
 }
 
 // TestImportedDeviceNeedsNoKeys checks a device imported by its id (one
