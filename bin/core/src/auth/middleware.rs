@@ -27,6 +27,7 @@ use crate::{
   auth::{
     CicadaAuthImpl,
     api_key::{api_key_client, find_verify_api_key},
+    post_quantum::Enrolled,
   },
   db::query,
   permission::Access,
@@ -359,8 +360,10 @@ pub async fn get_client_from_auth(
         // CreateSigningKey): one found anyway is refused too.
         ClientType::User => {
           let (key, pin) =
-            super::signing_key::find_verify_signing_key(&signed_by)
-              .await?;
+            super::signing_key::find_verify_signing_key(
+              &signed_by, ip,
+            )
+            .await?;
           check_cidr_whitelist(ip, &key.cidr_whitelist)?;
           let user = authenticated_user(&key.user.0).await?;
           check_cidr_whitelist(ip, &user.cidr_whitelist)?;
@@ -373,7 +376,9 @@ pub async fn get_client_from_auth(
           // A disabled user's request is answered where the route
           // takes one (`/user`), and enrolls nothing.
           if user.enabled {
-            pin.enroll().await?;
+            pin
+              .enroll(Enrolled::SigningKey(&key, &user.username))
+              .await?;
           }
           Ok(Authenticated {
             client: Client::User(user),
@@ -401,8 +406,10 @@ pub async fn get_client_from_auth(
           // of the device (see post_quantum).
           let pin = super::post_quantum::check(
             ClientType::Device,
+            &device.id.0,
             key.post_quantum.as_deref(),
             &signed_by,
+            ip,
           )?;
           // Authentic, so alive, whatever it is answered below: a
           // device refused for its address or an expired key is not
@@ -445,7 +452,7 @@ pub async fn get_client_from_auth(
             );
           }
           if device.enabled {
-            pin.enroll().await?;
+            pin.enroll(Enrolled::Device(&device)).await?;
             Ok(Authenticated {
               client: Client::Device(device),
               api_key: None,
@@ -477,14 +484,18 @@ pub async fn get_client_from_auth(
           // Its post-quantum key first (see post_quantum).
           let pin = super::post_quantum::check(
             ClientType::OnboardingKey,
+            &onboarding_key.id.0,
             onboarding_key.post_quantum.as_deref(),
             &signed_by,
+            ip,
           )?;
 
           // FORBIDDEN, like a device outside its whitelist.
           check_cidr_whitelist(ip, &onboarding_key.cidr_whitelist)?;
           ensure_onboarding_key_usable(&onboarding_key)?;
-          pin.enroll().await?;
+          pin
+            .enroll(Enrolled::OnboardingKey(&onboarding_key))
+            .await?;
           Ok(Authenticated::client(Client::OnboardingKey(
             onboarding_key,
           )))
@@ -508,11 +519,14 @@ pub async fn get_client_from_auth(
             .ok_or_else(invalid)?;
           // Its post-quantum key first (see post_quantum): a request
           // whose signature doesn't count learns nothing of the
-          // key's state.
-          let pin = super::post_quantum::check(
+          // key's state. Core made the key with its fingerprint, so
+          // the request enrolls nothing.
+          super::post_quantum::check_enrolled(
             ClientType::RecoveryKey,
-            key.post_quantum.as_deref(),
+            &key.device.0,
+            &key.post_quantum,
             &signed_by,
+            ip,
           )?;
           if key.consumed_at.is_some()
             || key
@@ -542,7 +556,6 @@ pub async fn get_client_from_auth(
                 .uncounted(),
             );
           }
-          pin.enroll().await?;
           Ok(Authenticated::client(Client::RecoveryKey(
             key,
             Box::new(device),
@@ -579,10 +592,6 @@ fn signing_device_key<'a>(
     .status_code(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// The user a verified credential belongs to, as the request's
-/// [Client::User]: from its row alone
-/// ([authenticated_user](query::user::authenticated_user): no
-/// external logins), a user gone since a 401 ([deleted_user_unauthorized]).
 /// The client type a request names in `X-API-TYPE` (`None` without
 /// the header): a routing hint, which table the verified credential
 /// is looked up in, see [get_client_from_auth]. 401 for a value
@@ -628,6 +637,10 @@ pub fn ensure_onboarding_key_usable(
   Ok(())
 }
 
+/// The user a verified credential belongs to, as the request's
+/// [Client::User]: from its row alone
+/// ([authenticated_user](query::user::authenticated_user): no
+/// external logins), a user gone since a 401 ([deleted_user_unauthorized]).
 pub async fn authenticated_user(
   user_id: &str,
 ) -> mogh_error::Result<UserEntity> {

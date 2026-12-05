@@ -11,6 +11,8 @@
 //! carries). Then, like an api key: its own and its user's source ip
 //! whitelists, the user enabled.
 
+use std::net::IpAddr;
+
 use axum::http::StatusCode;
 use cicada_client::entities::{
   ClientType, signing_key::SigningKeyRecord,
@@ -58,15 +60,17 @@ pub fn stored(key: &SigningKeyRecord) -> StoredSigningKey {
 /// checks too (the whitelists, the user enabled).
 pub async fn find_verify_signing_key(
   signed_by: &SignedBy,
+  ip: IpAddr,
 ) -> mogh_error::Result<(SigningKeyRecord, PostQuantumCheck)> {
   let key = find_signing_key(&signed_by.public_key).await?;
-  verify(key, signed_by)
+  verify(key, signed_by, ip)
 }
 
 /// [find_verify_signing_key], of the key found by the public key.
 fn verify(
   key: Option<SigningKeyRecord>,
   signed_by: &SignedBy,
+  ip: IpAddr,
 ) -> mogh_error::Result<(SigningKeyRecord, PostQuantumCheck)> {
   let Some(key) = key else {
     // The auth server refuses a key which doesn't exist (counted).
@@ -77,8 +81,10 @@ fn verify(
   // count learns nothing of the key's state.
   let pin = post_quantum::check(
     ClientType::User,
+    &key.user.0,
     key.post_quantum.as_deref(),
     signed_by,
+    ip,
   )?;
   verify_signing_key(Some(stored(&key)))?;
   Ok((key, pin))
@@ -92,6 +98,7 @@ mod tests {
   use mogh_auth_client::config::PostQuantumSignatures;
 
   use super::*;
+  use crate::db::tests::TEST_IP;
 
   /// A signing key with the given state.
   fn key(
@@ -180,7 +187,7 @@ mod tests {
                   key: Option<SigningKeyRecord>,
                   signed_by: SignedBy| {
       post_quantum::TEST_POLICY.sync_scope(policy, || {
-        match verify(key, &signed_by) {
+        match verify(key, &signed_by, TEST_IP) {
           Ok(_) => String::from("taken"),
           Err(e) => {
             assert_eq!(e.status, StatusCode::UNAUTHORIZED);
@@ -240,7 +247,9 @@ mod tests {
         );
         if label != "usable" {
           let refused = post_quantum::TEST_POLICY
-            .sync_scope(policy, || verify(Some(key), &signed(proved)))
+            .sync_scope(policy, || {
+              verify(Some(key), &signed(proved), TEST_IP)
+            })
             .err()
             .unwrap();
           assert!(refused.is_uncounted(), "{what}: {label}");
@@ -251,7 +260,9 @@ mod tests {
     // No such key: counted, whatever it is signed with.
     for proved in [None, Some("proved")] {
       let unknown = post_quantum::TEST_POLICY
-        .sync_scope(Enrolled, || verify(None, &signed(proved)))
+        .sync_scope(Enrolled, || {
+          verify(None, &signed(proved), TEST_IP)
+        })
         .err()
         .unwrap();
       assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);

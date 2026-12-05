@@ -29,6 +29,8 @@
 //! the user it did not create). Logins are recorded through the
 //! auth server's `record_login` hook, once per granted session or
 //! token (`Login` operations); refused ones are not.
+//!
+//! [scope_request_context]: mogh_auth_server::scope_request_context
 
 use std::{
   net::IpAddr,

@@ -63,7 +63,6 @@ use crate::{
         CreateSigningKeyQuery, create_signing_key,
         delete_signing_key_with_public_key,
         find_credential_public_key_kind, find_signing_key,
-        pin_signing_key_post_quantum,
       },
       user::*,
     },
@@ -1052,13 +1051,17 @@ impl AuthImpl for CicadaAuthImpl {
           key.user.0
         }
         RequestAuthentication::PublicKey(signed_by) => {
-          match signing_key::find_verify_signing_key(&signed_by).await
+          match signing_key::find_verify_signing_key(&signed_by, ip)
+            .await
           {
             Ok((key, pin)) => {
               check_cidr_whitelist(ip, &key.cidr_whitelist)?;
               signed = true;
-              enroll = Some(pin);
-              key.user.0
+              let user_id = key.user.0.clone();
+              // The key goes with the enrollment, for its audit
+              // record.
+              enroll = Some((pin, key));
+              user_id
             }
             // A device's own key: a credential, but not for this.
             Err(e)
@@ -1104,9 +1107,14 @@ impl AuthImpl for CicadaAuthImpl {
       // A signing key not enrolled is enrolled by its request once
       // taken: the user's whitelist is the auth server's check, after
       // this, so it is checked here too first.
-      if let Some(pin) = enroll {
+      if let Some((pin, key)) = enroll {
         check_cidr_whitelist(ip, &user.cidr_whitelist)?;
-        pin.enroll().await?;
+        pin
+          .enroll(post_quantum::Enrolled::SigningKey(
+            &key,
+            &user.username,
+          ))
+          .await?;
       }
       Ok(user_id)
     })
@@ -1822,11 +1830,13 @@ impl AuthImpl for CicadaAuthImpl {
   /// Users' signing keys, devices, onboarding keys and recovery
   /// keys sign their requests (mogh_auth's signed requests; Core's
   /// own [middleware::get_client_from_auth] matches the signer).
-  /// Each is an Ed25519 signature, verified with the signer's
-  /// public key alone: Core holds nothing which could sign for one
-  /// of them. A request is signed for the host of the address the
-  /// client reaches Core at, and accepted for `host` and
-  /// `extra_hosts`.
+  /// Each request has an Ed25519 signature, and can also have an
+  /// ML-DSA-65 signature
+  /// ([Self::signing_key_post_quantum_signatures]). Core uses only
+  /// the public keys to make sure that they are correct, and has no
+  /// data that can sign for a client. A request is signed for the
+  /// host of the address the client reaches Core at, and accepted
+  /// for `host` and `extra_hosts`.
   fn signing_keys_enabled(&self) -> bool {
     true
   }
@@ -1848,23 +1858,32 @@ impl AuthImpl for CicadaAuthImpl {
     post_quantum::policy()
   }
 
-  /// Sets the signing key's fingerprint where none is set, and
-  /// returns the one the key has after that (`None`: the key is
-  /// gone), which the auth server compares with the request's
-  /// ([pin_signing_key_post_quantum], one statement). Core
-  /// authenticates its signing keys itself
-  /// ([signing_key::find_verify_signing_key], enrolled the same way
-  /// by [post_quantum::PostQuantumCheck::enroll]); this serves the
-  /// auth server's default `get_signing_key`.
+  /// Rejects the request (500, [default_signing_key_path_rejected]).
+  /// The auth server uses this function only for an app that does
+  /// not authenticate signing keys. Core authenticates signing keys
+  /// with [signing_key::find_verify_signing_key].
+  fn get_signing_key(
+    &self,
+    _signed_by: mogh_auth_server::SignedBy,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<mogh_auth_server::api_key::BoxAuthApiKey>,
+  > {
+    Box::pin(async { Err(default_signing_key_path_rejected()) })
+  }
+
+  /// Rejects the request (500, [default_signing_key_path_rejected]).
+  /// The auth server uses this function to enroll a signing key only
+  /// after its `get_signing_key` found the key. Core enrolls signing
+  /// keys with one function ([post_quantum::PostQuantumCheck::enroll]),
+  /// which writes the log line and the audit record of the
+  /// enrollment.
   fn pin_signing_key_post_quantum(
     &self,
-    public_key: String,
-    fingerprint: String,
+    _public_key: String,
+    _fingerprint: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<Option<String>>>
   {
-    Box::pin(async move {
-      pin_signing_key_post_quantum(&public_key, &fingerprint).await
-    })
+    Box::pin(async { Err(default_signing_key_path_rejected()) })
   }
 
   /// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES) (the
@@ -1972,10 +1991,8 @@ impl AuthImpl for CicadaAuthImpl {
   /// included, with its status ([signing_key::stored]): the auth
   /// server's default `get_signing_key_owner_id` answers from it
   /// (`DeleteSigningKey`, the create's pre-check: 404 when there is
-  /// none), and its default `get_signing_key` refuses a disabled or
-  /// expired one (401, uncounted), as
-  /// [signing_key::find_verify_signing_key] does for Core's own
-  /// request authentication.
+  /// none). Core does not authenticate a request with this function
+  /// (refer to [Self::get_signing_key]).
   fn find_signing_key(
     &self,
     public_key: String,
@@ -2097,6 +2114,34 @@ impl AuthImpl for CicadaAuthImpl {
       .map(|_| ())
     })
   }
+}
+
+/// The error message of [default_signing_key_path_rejected].
+pub const SIGNING_KEY_PATH_NOT_IN_USE: &str =
+  "Core authenticates signing keys, not the auth server";
+
+/// Rejects a request on the default signing key path of the auth
+/// server (500). On this path, `get_signing_key` finds the signing
+/// key of the request, and `pin_signing_key_post_quantum` enrolls
+/// the key. Core does not use this path. Core authenticates signing
+/// keys ([CicadaAuthImpl::get_user_id_from_request_authentication],
+/// [middleware::get_client_from_auth]). Core enrolls them with one
+/// function ([post_quantum::PostQuantumCheck::enroll]). That
+/// function writes the log line and the audit record of each
+/// enrollment, with the address of the request. The default path
+/// does not do the checks of Core, and does not write these records.
+///
+/// Only a change of the auth server can send a request on this path.
+/// If this occurs, Core rejects the request and writes an error to
+/// the log. The request does not get access, and the signing key
+/// does not change.
+fn default_signing_key_path_rejected() -> mogh_error::Error {
+  error!(
+    "A request came on the default signing key path of the auth \
+    server, which Core does not use: rejected"
+  );
+  anyhow!(SIGNING_KEY_PATH_NOT_IN_USE)
+    .status_code(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[cfg(test)]

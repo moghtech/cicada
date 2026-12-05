@@ -28,19 +28,40 @@
 //! with another post-quantum key takes the Ed25519 private key, which
 //! signs a request of its own as well.
 
+use std::{
+  collections::HashMap,
+  net::IpAddr,
+  sync::{LazyLock, Mutex},
+  time::{Duration, Instant},
+};
+
 use axum::http::StatusCode;
-use cicada_client::entities::ClientType;
+use cicada_client::entities::{
+  ClientType,
+  device::DeviceRecord,
+  log::{LogOperation, LogTargetKind},
+  onboarding_key::OnboardingKeyRecord,
+  signing_key::SigningKeyRecord,
+  typeid::ResourceId as _,
+};
 use mogh_auth_client::config::PostQuantumSignatures;
 use mogh_auth_server::{
   SignedBy, middleware::check_post_quantum_pin,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
+use uuid::Uuid;
 
-use crate::{config::core_config, db::query};
+use crate::{
+  audit::{AuditActor, AuditTarget, record_actor},
+  config::core_config,
+  db::query::signing_key::{
+    enroll_post_quantum, public_keys_without_post_quantum,
+  },
+};
 
 /// Core's `signed_request_post_quantum_signatures` (default
 /// `enrolled`), which every check reads. A test sets another one for
-/// what it runs ([TEST_POLICY]).
+/// what it runs (`TEST_POLICY`).
 pub fn policy() -> PostQuantumSignatures {
   #[cfg(test)]
   if let Ok(policy) = TEST_POLICY.try_with(|policy| *policy) {
@@ -83,12 +104,155 @@ pub fn require_fingerprint(
   Ok(())
 }
 
+/// Writes to the log, at startup, which stored public keys have no
+/// post-quantum key.
+///
+/// With `required`, Core rejects each request that these keys sign,
+/// and only the client gets the cause. With `enrolled`, the line tells
+/// an admin which clients cannot connect after a change to `required`.
+pub async fn log_keys_without_post_quantum() {
+  let required = match policy() {
+    PostQuantumSignatures::Optional => return,
+    PostQuantumSignatures::Enrolled => false,
+    PostQuantumSignatures::Required => true,
+  };
+  let stored = match public_keys_without_post_quantum().await {
+    Ok(stored) => stored,
+    Err(e) => {
+      warn!(
+        "Failed to check the post-quantum keys of the stored public \
+        keys | {:#}",
+        e.error
+      );
+      return;
+    }
+  };
+  for (kind, count, names) in stored {
+    let more = match count - names.len() as i64 {
+      0 => String::new(),
+      more => format!(" and {more} more"),
+    };
+    if required {
+      warn!(
+        "{count} stored {kind} public key(s) have no post-quantum \
+        key, and can not authenticate: \
+        'signed_request_post_quantum_signatures' is \"required\". \
+        Register them again with their fingerprint (<public \
+        key>.<fingerprint>), or set \"enrolled\" until each of them \
+        signed a request with both keys | {names:?}{more}"
+      );
+    } else {
+      info!(
+        "{count} stored {kind} public key(s) have no post-quantum \
+        key yet: their first request signed with both keys adds it. \
+        Until then, 'signed_request_post_quantum_signatures' = \
+        \"required\" would lock them out | {names:?}{more}"
+      );
+    }
+  }
+}
+
+/// The credential that a request authenticates as, for the log.
+struct Credential {
+  kind: ClientType,
+  /// The id of the owner. The public key does not tell it to an
+  /// admin: no page shows the signing keys of all users.
+  owner: String,
+  public_key: String,
+  /// The address that the request comes from.
+  ip: IpAddr,
+}
+
+impl Credential {
+  fn name(&self) -> &'static str {
+    match self.kind {
+      ClientType::User => "signing key",
+      ClientType::Device => "device key",
+      ClientType::OnboardingKey => "onboarding key",
+      ClientType::RecoveryKey => "recovery key",
+      // No credential signs as Core's own audit actor.
+      ClientType::System => "key",
+    }
+  }
+
+  /// Writes a warning to the log for a rejected request of this
+  /// enrolled credential. Its Ed25519 signature is correct, but the
+  /// post-quantum key that signed it (`proved`) is not the key of the
+  /// enrollment, or there is none.
+  ///
+  /// The warning is the only sign that a different person has the
+  /// Ed25519 private key. The rate limiter does not count the
+  /// request, and the audit log does not contain it.
+  fn warn_refused(&self, proved: Option<&str>) {
+    static WARNINGS: LazyLock<Mutex<Warnings>> =
+      LazyLock::new(Default::default);
+    let new =
+      WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).is_new(
+        &self.public_key,
+        (self.ip, proved.is_some()),
+        Instant::now(),
+      );
+    if !new {
+      return;
+    }
+    let signed_with = match proved {
+      Some(_) => "another post-quantum key",
+      None => "the Ed25519 key alone",
+    };
+    warn!(
+      public_key = self.public_key,
+      owner = self.owner,
+      ip = %self.ip,
+      "Request of an enrolled {} refused: signed with {signed_with}",
+      self.name()
+    );
+  }
+}
+
+/// The warnings that [Credential::warn_refused] wrote to the log, by
+/// public key: the address of the request, and if a post-quantum key
+/// signed it.
+///
+/// A client that has the Ed25519 private key can send such requests
+/// without a limit. For each public key, the log gets the same
+/// warning one time in a [WARNINGS_WINDOW], and not more than
+/// [WARNINGS_MAX] warnings.
+#[derive(Default)]
+struct Warnings(HashMap<String, (Instant, Vec<(IpAddr, bool)>)>);
+
+const WARNINGS_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+const WARNINGS_MAX: usize = 10;
+
+impl Warnings {
+  /// Tells if the log must get the warning, and keeps it.
+  fn is_new(
+    &mut self,
+    public_key: &str,
+    warning: (IpAddr, bool),
+    now: Instant,
+  ) -> bool {
+    self.0.retain(|_, (since, _)| {
+      now.duration_since(*since) < WARNINGS_WINDOW
+    });
+    let (_, written) = self
+      .0
+      .entry(public_key.to_string())
+      .or_insert_with(|| (now, Vec::new()));
+    let new =
+      written.len() < WARNINGS_MAX && !written.contains(&warning);
+    if new {
+      written.push(warning);
+    }
+    new
+  }
+}
+
 /// What [check] found: whether the request enrolls its credential.
 /// Enroll it ([Self::enroll]) once the request passed every check.
 #[must_use = "a credential which is not enrolled is enrolled by its request, once accepted"]
 pub struct PostQuantumCheck {
-  kind: ClientType,
-  public_key: String,
+  credential: Credential,
   /// The fingerprint the request proved, for a credential which has
   /// none.
   enroll: Option<String>,
@@ -96,58 +260,126 @@ pub struct PostQuantumCheck {
 
 impl PostQuantumCheck {
   /// Enrolls the credential with the fingerprint its request proved,
-  /// where it has none: one statement, which sets the fingerprint
-  /// only where none is set and returns the one the credential has
-  /// after it. Of two first requests arriving together one wins, and
-  /// the other is refused unless it proved the same key
-  /// ([check_enrollment]), as is the request of a credential deleted
-  /// since it was found. Returns the fingerprint set, or `None` when
-  /// there was nothing to enroll.
-  pub async fn enroll(self) -> mogh_error::Result<Option<String>> {
+  /// where it has none ([enroll_post_quantum]). Of two first requests
+  /// arriving together one wins, and the other is refused unless it
+  /// proved the same key ([check_enrollment]), as is the request of a
+  /// credential deleted since it was found. Returns the fingerprint
+  /// set, or `None` when there was nothing to enroll.
+  ///
+  /// The log and the audit log ([Enrolled]) get the enrollment,
+  /// because it changes the signatures that Core accepts for the
+  /// credential. Only the request that sets the fingerprint writes
+  /// them.
+  pub async fn enroll(
+    self,
+    enrolled: Enrolled<'_>,
+  ) -> mogh_error::Result<Option<String>> {
     let Some(fingerprint) = self.enroll else {
       return Ok(None);
     };
-    let public_key = &self.public_key;
-    let kept = match self.kind {
-      ClientType::User => {
-        query::signing_key::pin_signing_key_post_quantum(
-          public_key,
-          &fingerprint,
-        )
-        .await?
+    let credential = &self.credential;
+    let enrollment = enroll_post_quantum(
+      credential.kind,
+      &credential.public_key,
+      &fingerprint,
+    )
+    .await?;
+    let kept = enrollment.as_ref().map(|e| e.post_quantum.as_str());
+    check_enrollment(kept, &fingerprint).inspect_err(|_| {
+      if kept.is_some() {
+        credential.warn_refused(Some(&fingerprint));
       }
-      ClientType::Device => {
-        query::device::pin_device_public_key_post_quantum(
-          public_key,
-          &fingerprint,
-        )
-        .await?
-      }
-      ClientType::OnboardingKey => {
-        query::onboarding_key::pin_onboarding_key_post_quantum(
-          public_key,
-          &fingerprint,
-        )
-        .await?
-      }
-      ClientType::RecoveryKey => {
-        query::recovery_key::pin_recovery_key_post_quantum(
-          public_key,
-          &fingerprint,
-        )
-        .await?
-      }
-      // No credential signs as Core's own audit actor.
-      ClientType::System => return Ok(None),
-    };
-    check_enrollment(kept.as_deref(), &fingerprint)?;
+    })?;
+    if enrollment.is_some_and(|enrollment| enrollment.new) {
+      info!(
+        public_key = credential.public_key,
+        owner = credential.owner,
+        ip = %credential.ip,
+        "The {} signed with both of its keys: enrolled with \
+        post-quantum key {fingerprint}",
+        credential.name()
+      );
+      enrolled.record(credential.ip);
+    }
     Ok(Some(fingerprint))
+  }
+}
+
+/// The method of the audit record that an enrollment writes
+/// ([Enrolled]).
+pub const ENROLL_METHOD: &str = "EnrollPostQuantumKey";
+
+/// The credential that a request enrolls
+/// ([PostQuantumCheck::enroll]), for the audit record of the
+/// enrollment.
+pub enum Enrolled<'a> {
+  /// A signing key, and the username of its user.
+  SigningKey(&'a SigningKeyRecord, &'a str),
+  /// A device, for one of its keys. The record names the device,
+  /// because the audit log has no kind for the key of a device.
+  Device(&'a DeviceRecord),
+  /// An onboarding key.
+  OnboardingKey(&'a OnboardingKeyRecord),
+}
+
+impl Enrolled<'_> {
+  /// Writes the audit record of the enrollment: an `Update` of the
+  /// credential ([ENROLL_METHOD]), by the owner of the credential,
+  /// from the address of the request (`ip`). The audit log does not
+  /// keep values. As a result, the record does not contain the
+  /// fingerprint: the credential and the log line of the enrollment
+  /// contain it.
+  fn record(&self, ip: IpAddr) {
+    let (kind, owner, name, target) = match self {
+      Enrolled::SigningKey(key, username) => (
+        ClientType::User,
+        key.user.to_u128(),
+        *username,
+        AuditTarget::id(LogTargetKind::SigningKey, &key.id)
+          .map(|target| target.named(key.name.clone())),
+      ),
+      Enrolled::Device(device) => (
+        ClientType::Device,
+        device.id.to_u128(),
+        device.name.as_str(),
+        AuditTarget::id(LogTargetKind::Device, &device.id)
+          .map(|target| target.named(device.name.clone())),
+      ),
+      Enrolled::OnboardingKey(key) => (
+        ClientType::OnboardingKey,
+        key.id.to_u128(),
+        key.name.as_str(),
+        AuditTarget::id(LogTargetKind::OnboardingKey, &key.id)
+          .map(|target| target.named(key.name.clone())),
+      ),
+    };
+    // A stored credential and its owner always have well formed ids,
+    // as the actor of every request does (audit::client_actor).
+    let (Ok(owner), Some(target)) = (owner, target) else {
+      error!(
+        "Invalid id recording the audit log for {ENROLL_METHOD}"
+      );
+      return;
+    };
+    record_actor(
+      LogOperation::Update,
+      ENROLL_METHOD,
+      AuditActor {
+        kind,
+        id: Uuid::from_u128(owner),
+        name: Some(name.to_string()),
+      },
+      ip,
+      vec![target],
+      None,
+      None,
+    );
   }
 }
 
 /// Whether the request which proved `fingerprint` stands once its
 /// credential was enrolled, by the fingerprint the credential has
-/// after it (`kept`, what the enrolling statement returned). Its
+/// after it (`kept`, what [enroll_post_quantum] returned). Its
 /// own: it enrolled the credential, or a request signed with the
 /// same key did first. Another one: a request signed with another
 /// post-quantum key enrolled the credential first, and this one is
@@ -178,21 +410,43 @@ pub fn check_enrollment(
 /// (`required`) with one at all, or the credential is not enrolled.
 /// See the auth server's `check_post_quantum_pin` for the table and
 /// the texts.
+///
+/// If Core rejects a request of an enrolled credential, the log gets
+/// a warning ([Credential::warn_refused]). `owner` is the id of the
+/// user, the device or the onboarding key that has the public key.
 pub fn check(
   kind: ClientType,
+  owner: &str,
   pinned: Option<&str>,
   signed_by: &SignedBy,
+  ip: IpAddr,
 ) -> mogh_error::Result<PostQuantumCheck> {
-  let enroll = check_post_quantum_pin(
-    policy(),
-    pinned,
-    signed_by.post_quantum.as_deref(),
-  )?;
-  Ok(PostQuantumCheck {
+  let credential = Credential {
     kind,
+    owner: owner.to_string(),
     public_key: signed_by.public_key.clone(),
-    enroll,
-  })
+    ip,
+  };
+  let proved = signed_by.post_quantum.as_deref();
+  let enroll = check_post_quantum_pin(policy(), pinned, proved)
+    .inspect_err(|_| {
+      if pinned.is_some() {
+        credential.warn_refused(proved);
+      }
+    })?;
+  Ok(PostQuantumCheck { credential, enroll })
+}
+
+/// Does the [check] for a credential that Core makes with its
+/// fingerprint (a recovery key). Its requests enroll nothing.
+pub fn check_enrolled(
+  kind: ClientType,
+  owner: &str,
+  pinned: &str,
+  signed_by: &SignedBy,
+  ip: IpAddr,
+) -> mogh_error::Result<()> {
+  check(kind, owner, Some(pinned), signed_by, ip).map(|_| ())
 }
 
 /// Whether a websocket session admitted with `proved` (the
@@ -228,6 +482,96 @@ pub const KICK_POST_QUANTUM_REQUIRED: &str =
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::db::tests::{TEST_IP, logged::Logged};
+
+  /// The log gets a warning when Core rejects a request of an
+  /// enrolled credential. It tells the credential, its owner, the
+  /// address, and the keys that signed the request.
+  #[test]
+  fn refusals_of_enrolled_credentials_are_logged() {
+    use PostQuantumSignatures::{Enrolled, Optional, Required};
+    let logged = Logged::start();
+    for (kind, name) in [
+      (ClientType::User, "signing key"),
+      (ClientType::Device, "device key"),
+      (ClientType::OnboardingKey, "onboarding key"),
+      (ClientType::RecoveryKey, "recovery key"),
+    ] {
+      let public_key = format!("logged-{kind}");
+      // The lines for a request signed with the post-quantum key
+      // `proved`, to a credential enrolled with `pinned`.
+      let lines = |policy, pinned, proved: Option<&str>, accepted| {
+        let signed_by =
+          SignedBy::new(&*public_key, proved.map(String::from));
+        let checked = TEST_POLICY.sync_scope(policy, || {
+          check(kind, "its-owner", pinned, &signed_by, TEST_IP)
+        });
+        assert_eq!(
+          checked.is_ok(),
+          accepted,
+          "{policy:?} {proved:?}"
+        );
+        logged.take()
+      };
+      let warning = |signed_with: &str| {
+        vec![format!(
+          "WARN Request of an enrolled {name} refused: signed with \
+          {signed_with} public_key=\"{public_key}\" \
+          owner=\"its-owner\" ip={TEST_IP}"
+        )]
+      };
+      let none = Vec::<String>::new();
+
+      assert_eq!(
+        lines(Enrolled, Some("own"), None, false),
+        warning("the Ed25519 key alone")
+      );
+      assert_eq!(
+        lines(Optional, Some("own"), Some("other"), false),
+        warning("another post-quantum key")
+      );
+      // The same refusals again.
+      assert_eq!(lines(Required, Some("own"), None, false), none);
+      assert_eq!(
+        lines(Enrolled, Some("own"), Some("other"), false),
+        none
+      );
+      // Accepted requests, and a credential that is not enrolled.
+      assert_eq!(lines(Optional, Some("own"), None, true), none);
+      assert_eq!(
+        lines(Enrolled, Some("own"), Some("own"), true),
+        none
+      );
+      assert_eq!(lines(Required, None, Some("own"), false), none);
+    }
+  }
+
+  /// A client that sends rejected requests again and again does not
+  /// fill the log.
+  #[test]
+  fn repeated_refusals_are_logged_one_time() {
+    let mut warnings = Warnings::default();
+    let start = Instant::now();
+    let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+
+    assert!(warnings.is_new("key", (ip(0), false), start));
+    assert!(!warnings.is_new("key", (ip(0), false), start));
+    // With a post-quantum key too, from a different address, or with
+    // a different credential: a different line.
+    assert!(warnings.is_new("key", (ip(0), true), start));
+    assert!(warnings.is_new("key", (ip(1), false), start));
+    assert!(warnings.is_new("other", (ip(0), false), start));
+    // From many addresses: the maximum for the credential.
+    let many = (2..=255)
+      .filter(|n| warnings.is_new("key", (ip(*n), false), start))
+      .count();
+    assert_eq!(many, WARNINGS_MAX - 3);
+    assert!(warnings.is_new("other", (ip(1), false), start));
+    // Again after the window, which does not keep the old ones.
+    let later = start + WARNINGS_WINDOW;
+    assert!(warnings.is_new("key", (ip(0), false), later));
+    assert_eq!(warnings.0.len(), 1);
+  }
 
   /// What an enrollment leaves of its request, whatever the policy:
   /// taken where the credential keeps the fingerprint it proved,
@@ -255,10 +599,9 @@ mod tests {
           format!("{:#}", checked.error)
         );
         assert!(
-          other
-            .error
-            .to_string()
-            .starts_with("Signed with another post-quantum key"),
+          other.error.to_string().starts_with(
+            cicada_client::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY
+          ),
           "{:#}",
           other.error
         );

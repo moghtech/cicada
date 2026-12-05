@@ -439,6 +439,23 @@ async fn device_signatures_verify_end_to_end() {
   };
   let res = post(tampered, body).await.unwrap();
   assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  // The header with the ML-DSA-65 key lost on its way (a proxy which
+  // drops it): refused, in the words devices know it by.
+  let res = post(
+    Signed {
+      post_quantum_public_key: None,
+      ..signed_for(&host)
+    },
+    body,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  let answer = res.text().await.unwrap();
+  assert!(
+    answer.contains(cicada_client::HYBRID_SIGNATURE_WITHOUT_KEY),
+    "{answer}"
+  );
   // The ML-DSA-65 key of another key pair, which signs its half
   // itself: refused too, the post-quantum key is covered by the
   // Ed25519 signature.
@@ -582,6 +599,53 @@ async fn device_signatures_verify_end_to_end() {
   let (_, head, _) =
     upgrade(sign(&device, &host, &Method::POST, "/ws", b"")).await;
   assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+}
+
+/// Devices tell the refusals of a post-quantum key from a key that
+/// Core does not know by their texts. The constants of `cicada_client`
+/// are the texts of the auth server.
+#[test]
+fn devices_know_the_refusals_of_a_post_quantum_key() {
+  use mogh_auth_client::config::PostQuantumSignatures::{
+    Enrolled, Required,
+  };
+  use mogh_auth_server::middleware::{self, check_post_quantum_pin};
+  assert_eq!(
+    cicada_client::POST_QUANTUM_KEY_NOT_REGISTERED,
+    middleware::POST_QUANTUM_KEY_NOT_REGISTERED
+  );
+  for (policy, pinned, proved, text) in [
+    (
+      Enrolled,
+      Some("own"),
+      Some("other"),
+      cicada_client::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+    ),
+    (
+      Required,
+      None,
+      Some("own"),
+      cicada_client::POST_QUANTUM_KEY_NOT_REGISTERED,
+    ),
+    (
+      Enrolled,
+      Some("own"),
+      None,
+      cicada_client::POST_QUANTUM_SIGNATURE_REQUIRED,
+    ),
+    (
+      Required,
+      None,
+      None,
+      cicada_client::POST_QUANTUM_SIGNATURE_REQUIRED,
+    ),
+  ] {
+    let refused =
+      check_post_quantum_pin(policy, pinned, proved).unwrap_err();
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let refused = format!("{:#}", refused.error);
+    assert!(refused.starts_with(text), "{refused}");
+  }
 }
 
 /// A signed `POST /read` over its own connection, its body sent
