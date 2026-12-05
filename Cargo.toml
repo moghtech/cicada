@@ -19,7 +19,7 @@ cicada_client = { version = "0.31.0", default-features = false }
 
 # MOGH
 mogh_logger = { version = "2.1.0", default-features = false }
-mogh_server = { version = "4.0.0", features = ["openapi"] }
+mogh_server = { version = "4.0.1", features = ["openapi"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "12.0.0"
 mogh_auth_server = "12.0.0"
@@ -29,7 +29,7 @@ mogh_env_parser = "1.1.0"
 mogh_rate_limit = "3.0.0"
 mogh_supporter = "6.0.0"
 mogh_resolver = "2.0.1"
-mogh_config = "5.0.7"
+mogh_config = "5.1.0"
 mogh_cache = "3.0.0"
 mogh_error = "2.0.1"
 mogh_pki = "4.2.0"
