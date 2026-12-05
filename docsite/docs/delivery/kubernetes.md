@@ -324,7 +324,7 @@ roleRef:
 - For a list, make the Role and the RoleBinding in each namespace of the list. The subject of each RoleBinding is the service account in the namespace of Periphery.
 - For `*`, use the example above with `ClusterRole` in place of `Role` (also in `roleRef`) and `ClusterRoleBinding` in place of `RoleBinding`. Remove the `namespace` from the `metadata` of these two. Periphery may then call the Kubernetes APIs for `get`, `create`, `patch`, and `delete` for the Secrets and ConfigMaps of each namespace. It can also `patch` each Deployment, StatefulSet, and DaemonSet of the cluster.
 
-Periphery is ready only after it read the first list of the Deployments, the StatefulSets, and the DaemonSets of each namespace. If the Role cannot list one of them, Periphery stays does not become ready. The log and the refused marker (`/run/cperiphery/refused`) give the cause. Periphery retries until the Role is corrected.
+Periphery is ready only after it read the first list of the Deployments, the StatefulSets, and the DaemonSets of each namespace. If the Role cannot list one of them, Periphery does not report ready. The log and the refused marker (`/run/cperiphery/refused`) give the cause. Periphery retries until the Role is corrected.
 
 ### 2. Create the onboarding key and grants
 
@@ -477,7 +477,7 @@ The application specifies these metadata annotations, which are created and fill
 
 - The device shows on Cicada's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
 - A pod starts only after Periphery creates its required object (Secret or ConfigMap). If Cicada rejects a source, Periphery deletes the object. The events of that pod show the name of the object, and `kubectl -n apps logs deploy/cicada-periphery` shows the cause.
-- Periphery deletes objects when they no longer tied to any workload annotation. This occurs when you remove the annotation, when the spec names a different object, or when Periphery cannot read the spec any more. Kubernetes will delete the objects if the workload itself is deleted.
+- Periphery deletes objects when they are no longer tied to any workload annotation. This occurs when you remove the annotation, when the spec names a different object, or when Periphery cannot read the spec any more. Kubernetes will delete the objects if the workload itself is deleted.
 - If workloads shouldn't read the same data, use different namespaces with one Periphery for each. A workload can read all that its namespace's Periphery device has permission to read in Cicada.
 
 #### CronJobs and Jobs

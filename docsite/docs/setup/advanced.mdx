@@ -128,8 +128,8 @@ Devices and [signing keys](../integrations/api.md#signing-keys) authenticate by 
 | `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Cicada address whose host is neither `host` nor one of `extra_hosts`.                                                                                | Add the address to `extra_hosts`, or point the client at an address Cicada has.                                                                                                                    |
 | `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Cicada's by more than `signed_request_timestamp_tolerance_ms`.                                                                                       | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift.                                                                                         |
 | `A post-quantum signature is required`                                          | The client signed with only the Ed25519 key. The key is [enrolled for post-quantum signatures](#post-quantum-signatures), or `signed_request_post_quantum_signatures` is `required`. | Sign with the Ed25519 key and the post-quantum key. For the TypeScript client, use a runtime that has ML-DSA-65. For a script, refer to [Signed requests](../integrations/api.md#signed-requests). |
-| `This key is registered without its post-quantum key`                           | `signed_request_post_quantum_signatures` is `required`, and the key is not enrolled for post-quantum signatures.                                                                     | Add the key again as `<public key>.<fingerprint>`.                                                                                                                                                 |
-| `Signed with another post-quantum key than the one this key is registered with` | Cicada keeps the fingerprint of a different post-quantum key for this key. The fingerprint was incorrect when you added the key.                                                     | Remove the key, and add it again with the correct fingerprint.                                                                                                                                     |
+| `This key is registered without its post-quantum key`                           | `signed_request_post_quantum_signatures` is `required`, and the key is not enrolled for post-quantum signatures.                                                                     | Add the key again as `<public key>.<fingerprint>`. Delete the signing key before adding it again.                                                                                                  |
+| `Signed with another post-quantum key than the one this key is registered with` | Cicada keeps the fingerprint of a different post-quantum key for this key. The fingerprint was incorrect when you added the key.                                                     | Remove the key, and add it again with the correct fingerprint. If a device has only this key, set a different key first.                                                                           |
 
 ### Signed request hosts
 
@@ -162,14 +162,16 @@ A sufficiently large quantum computer could make Ed25519 signatures with only th
 
 A key is **enrolled** for post-quantum signatures when Cicada holds the fingerprint of its ML-DSA-65 key. By default, Cicada then accepts the requests of this key only with both signatures. Only an enrolled key has post-quantum protection. A key becomes enrolled in one of these conditions:
 
-- The key signs its first request with both keys.
+- The key signs its first request with both keys. Cicada then writes an `Update` record (`EnrollPostQuantumKey`) to the [audit log](../access-control/audit-logs.md).
 - You add the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../integrations/api.md#signing-keys)).
 
 Periphery, the [application loader](../delivery/application-loader.md), the [Terraform provider](../integrations/terraform.md), and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
 
+Cicada makes each onboarding and recovery key already enrolled with post-quantum protection. To onboard or recover a device with these keys, the TypeScript client must use a runtime that has ML-DSA-65, unless `signed_request_post_quantum_signatures` is `optional`.
+
 #### `signed_request_post_quantum_signatures` setting
 
-The `signed_request_post_quantum_signatures` configuration options tells Cicada which requests to accept with only the Ed25519 signature:
+The `signed_request_post_quantum_signatures` configuration option tells Cicada which requests to accept with only the Ed25519 signature:
 
 | `signed_request_post_quantum_signatures` | Requests with only the Ed25519 signature                                                                                                                                                        |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

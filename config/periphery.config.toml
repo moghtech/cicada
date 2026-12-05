@@ -231,8 +231,9 @@ default_mount_root = "/run/cicada"
 ## Default: empty (`$default_mount_root/.cicada-refused`)
 # refused_marker = "/run/cicada/.cicada-refused"
 
-## Stop Periphery this long after every mount is ready, and clear the
-## mounts. For applications that read their config only at startup.
+## Stop Periphery this long after the first mount is ready.
+## This clears any mounts configured with 'clear=true' (the default).
+## Use with applications that read their config only at startup.
 ## Docs: https://docs.mogh.tech/cicada/docs/setup/connect-devices#auto-shutdown
 ## Env: CICADA_AUTO_SHUTDOWN
 ## Default: empty (disabled)
