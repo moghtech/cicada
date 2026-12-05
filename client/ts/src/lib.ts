@@ -1,5 +1,6 @@
 import {
   MoghAuthClient,
+  POST_QUANTUM_SIGNATURE_REQUIRED,
   fetchJson,
   fetchJsonWithCredential,
   fetchSignedJson,
@@ -36,7 +37,7 @@ export {
   postQuantumSignaturesSupported,
   signingKeys,
 } from "mogh_auth_client";
-export type { SignatureScheme, SigningKeys } from "mogh_auth_client";
+export type { SigningKeys } from "mogh_auth_client";
 
 /**
  * What a signed request is signed as, named in `X-API-TYPE`: which
@@ -76,6 +77,13 @@ export type ClientType = "User" | "Device" | "OnboardingKey" | "RecoveryKey";
  * follow no redirect and carry no cookies. A key which doesn't parse
  * rejects every request (`status: 1`, the reason as the `trace`,
  * never the key).
+ *
+ * `onboard` with an `onboardingKey`, and `recover`, need a runtime
+ * with ML-DSA-65 (`postQuantumSignaturesSupported`; node 22 is not
+ * enough): Core makes each onboarding key and each recovery key
+ * enrolled, so it refuses their requests signed with the Ed25519 key
+ * alone, unless its `signed_request_post_quantum_signatures` is
+ * `optional`.
  */
 export type InitOptions =
   | { type: "jwt"; params: { jwt: string } }
@@ -103,7 +111,8 @@ export type OnboardOptions = {
   /**
    * The onboarding key (its private key, as the `private_key` of
    * `CreateOnboardingKey`) signing the registration. One of
-   * `onboardingKey` and `onboardingToken`.
+   * `onboardingKey` and `onboardingToken`. Needs a runtime with
+   * ML-DSA-65 (see `onboard`).
    */
   onboardingKey?: string;
   /**
@@ -133,7 +142,9 @@ export type RecoverOptions = {
    * post-quantum key (`<public key>.<fingerprint>`, which registers it
    * enrolled). Default: this client's, with its fingerprint where the
    * runtime has ML-DSA-65, so a client built with the new key recovers
-   * and then authenticates with it. Persist the new private key before
+   * and then authenticates with it. A runtime without ML-DSA-65
+   * recovers only where Core's `signed_request_post_quantum_signatures`
+   * is `optional` (see `recover`). Persist the new private key before
    * recovering: Core consumes the recovery key as it switches.
    */
   publicKey?: string;
@@ -348,21 +359,37 @@ export function CicadaClient(url: string, options: InitOptions) {
    */
   const ownHybridPublicKey = async () => hybridPublicKey(await ownKeys());
 
-  /** A signed `POST` of `body` to `path`, by `sign`. */
+  /**
+   * A signed `POST` of `body` to `path`, by `sign`: an onboarding or a
+   * recovery key, which Core makes enrolled for post-quantum signatures.
+   * So Core refuses it in a runtime without ML-DSA-65 (unless its
+   * `signed_request_post_quantum_signatures` is `optional`), and the
+   * trace then starts with `instead`, what works there.
+   */
   const signedWrite = async <Res>(
     path: string,
     body: unknown,
     sign: RequestSigner,
-  ): Promise<Res> =>
-    await fetchSignedJson<Res>(
-      `${url}${path}`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-        headers: { "content-type": "application/json" },
-      },
-      sign,
-    );
+    instead: string,
+  ): Promise<Res> => {
+    try {
+      return await fetchSignedJson<Res>(
+        `${url}${path}`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+          headers: { "content-type": "application/json" },
+        },
+        sign,
+      );
+    } catch (e) {
+      const error = e as RequestError;
+      if (error.result.error.startsWith(POST_QUANTUM_SIGNATURE_REQUIRED)) {
+        error.result.trace = [instead, ...(error.result.trace ?? [])];
+      }
+      throw error;
+    }
+  };
 
   /**
    * Register this device on Core (`/write/CreateDevice`), with its own
@@ -375,6 +402,12 @@ export function CicadaClient(url: string, options: InitOptions) {
    * window. A `409` says a device of the name exists already: this
    * one, onboarded concurrently (the key then authenticates), or
    * another, under another key.
+   *
+   * With an onboarding key the runtime must have ML-DSA-65, unless
+   * Core's `signed_request_post_quantum_signatures` is `optional`: Core
+   * makes each onboarding key enrolled, and refuses its requests signed
+   * with the Ed25519 key alone (`401`, the `trace` then starts with
+   * what works in this runtime).
    */
   const onboard = async (options: OnboardOptions): Promise<DeviceRecord> => {
     if (clientType !== "Device") {
@@ -408,6 +441,7 @@ export function CicadaClient(url: string, options: InitOptions) {
         "/write/CreateDevice",
         body,
         signerAs(parsedKeys(onboardingKey, false), "OnboardingKey"),
+        'This runtime has no ML-DSA-65, which an onboarding key needs. Unless Core\'s signed_request_post_quantum_signatures is "required", onboard with a platform token here (onboardingToken), or add the public key of this device (publicKey()) to Cicada by hand',
       );
     }
     // A bearer request typed as the onboarding key the token stands
@@ -435,6 +469,12 @@ export function CicadaClient(url: string, options: InitOptions) {
    * key, in one transaction. The sessions of the replaced keys are
    * closed. A disabled device is refused (`403`) without consuming
    * the key.
+   *
+   * The runtime must have ML-DSA-65, unless Core's
+   * `signed_request_post_quantum_signatures` is `optional`: Core makes
+   * each recovery key enrolled, and refuses its requests signed with
+   * the Ed25519 key alone (`401`, the `trace` then starts with what
+   * works in this runtime).
    */
   const recover = async (options: RecoverOptions): Promise<DeviceRecord> => {
     if (clientType !== "Device") {
@@ -455,6 +495,7 @@ export function CicadaClient(url: string, options: InitOptions) {
       "/write/RecoverDevice",
       body,
       signerAs(parsedKeys(options.recoveryKey, false), "RecoveryKey"),
+      'This runtime has no ML-DSA-65, which a recovery key needs. Unless Core\'s signed_request_post_quantum_signatures is "required", add the public key of this device (publicKey()) by hand, on its page in Cicada',
     );
   };
 
@@ -545,7 +586,9 @@ export function CicadaClient(url: string, options: InitOptions) {
     hybridPublicKey: ownHybridPublicKey,
     /**
      * Register a `device` client's device on Core, with an onboarding
-     * key or a platform token.
+     * key or a platform token. An onboarding key needs a runtime with
+     * ML-DSA-65, unless Core's `signed_request_post_quantum_signatures`
+     * is `optional`.
      *
      * ```
      * await device.onboard({ name: "web-1", onboardingKey });
@@ -554,7 +597,9 @@ export function CicadaClient(url: string, options: InitOptions) {
     onboard,
     /**
      * Restore a `device` client's access with a single-use recovery
-     * key, making its key the device's only one.
+     * key, making its key the device's only one. Needs a runtime with
+     * ML-DSA-65, unless Core's `signed_request_post_quantum_signatures`
+     * is `optional`.
      *
      * ```
      * await device.recover({ recoveryKey });

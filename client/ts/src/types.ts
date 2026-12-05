@@ -21,8 +21,8 @@ export interface DevicePublicKey {
 	 * both keys alone (`signed_request_post_quantum_signatures`),
 	 * never one signed with another ML-DSA-65 key. Null for a key
 	 * which is not enrolled. A write naming the key without its
-	 * fingerprint keeps it; to change it, remove the key and add it
-	 * again. Where Core takes enrolled keys only
+	 * fingerprint keeps it; to change it, set another key first, then
+	 * this one again. Where Core takes enrolled keys only
 	 * (`signed_request_post_quantum_signatures = "required"`), a write
 	 * leaving a key without one is refused (400).
 	 */
@@ -1753,7 +1753,7 @@ export interface RecoveryKeyRecord {
 	 * so the recovery request has to be signed with both keys (as
 	 * Periphery and `cicada_loader` sign it).
 	 */
-	post_quantum?: string;
+	post_quantum: string;
 	/**
 	 * Expiry timestamp, or null for no expiry. An expired recovery
 	 * key cannot be used.
@@ -9504,8 +9504,9 @@ export interface UpdateDevice {
 	 * fingerprint when given without one; given with one where the
 	 * key has none, it is enrolled. A key given with another
 	 * fingerprint than the one it is enrolled with is refused (409):
-	 * remove the key, then add it again. A key still in use by a live
-	 * websocket session that is dropped here kicks that session.
+	 * set another key in its place first, then this one again. A key
+	 * still in use by a live websocket session that is dropped here
+	 * kicks that session.
 	 * Refused (400) when empty, when one is no Ed25519 public key, or
 	 * its fingerprint is malformed. A key on another device is a
 	 * conflict (409).
