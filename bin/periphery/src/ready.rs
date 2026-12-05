@@ -104,12 +104,18 @@ struct Readiness {
   /// token that reports before that time cannot decrease the number
   /// to zero.
   pending: Mutex<usize>,
+  /// `true` after [given_up]. Periphery then does not write the ready
+  /// marker again.
+  gave_up: AtomicBool,
   /// Set once every mount first reported ready, and never reset:
   /// a mount giving up later still leaves the contents which were
   /// served (see [wait_all_ready]).
   is_ready: AtomicBool,
-  /// Set once the first mount reported ready, and never reset: from
-  /// there, this host has contents of a mount ([wait_first_ready]).
+  /// `true` after the first mount reported ready, or after a pass of
+  /// a mount with `clear=true` stopped with an error and let files
+  /// with contents stay in its target ([Token::left_files]). The value
+  /// then stays `true`: this host has contents of a mount
+  /// ([wait_first_ready]).
   has_contents: AtomicBool,
   notify: Notify,
   /// Tells if the shutdown of the process started.
@@ -128,6 +134,7 @@ impl Readiness {
       refused: RefusedMarker::at(refused),
       follows_mounts,
       pending: Mutex::new(usize::MAX),
+      gave_up: AtomicBool::new(false),
       is_ready: AtomicBool::new(false),
       has_contents: AtomicBool::new(false),
       notify: Notify::new(),
@@ -152,6 +159,12 @@ impl Readiness {
   /// As a result, the steps of two mounts cannot occur at the same
   /// time.
   fn write_marker(&self) {
+    if self.gave_up.load(Ordering::SeqCst) {
+      info!(
+        "Periphery gave up on a mount | not writing the ready marker"
+      );
+      return;
+    }
     let ready = if self.follows_mounts {
       "All mounts are ready"
     } else {
@@ -172,8 +185,7 @@ impl Readiness {
   /// writes the ready marker when the marker waits for no more
   /// mounts.
   fn synced(&self, token: &Token) {
-    self.has_contents.store(true, Ordering::SeqCst);
-    self.notify.notify_waiters();
+    self.holds_contents();
     let mut pending = self.pending();
     *pending = pending.saturating_sub(1);
     if *pending == 0 {
@@ -186,13 +198,22 @@ impl Readiness {
     }
   }
 
+  /// Records that this host has contents of a mount
+  /// ([Readiness::has_contents]), and tells this to
+  /// [wait_first_ready].
+  fn holds_contents(&self) {
+    self.has_contents.store(true, Ordering::SeqCst);
+    self.notify.notify_waiters();
+  }
+
   /// Refer to [given_up].
   fn given_up(&self, what: &str, why: &str) {
     {
       // With the lock of the count, no mount writes the ready
-      // marker again after this removal.
-      let mut pending = self.pending();
-      *pending = pending.saturating_add(1);
+      // marker again after this removal. The count stays: it has
+      // the mount if it did not report ready.
+      let _pending = self.pending();
+      self.gave_up.store(true, Ordering::SeqCst);
       clear_marker_at("ready", &self.ready);
     }
     self.refused.refused(what, why, self.shutting_down);
@@ -493,6 +514,14 @@ fn write_marker_unless(
 /// Resolves once the first configured mount reported ready: from
 /// there, its secrets are on this host, whatever the other mounts do.
 /// Drives the `auto_shutdown` timer, with [wait_all_ready].
+///
+/// The function also resolves after a pass of a mount with
+/// `clear=true` stopped with an error, and files with contents stayed
+/// in its target ([Token::left_files]). The pass wrote these files, or
+/// found them from a previous start. These files stay on this host
+/// while Periphery tries the mount again. Such a pass of a mount with
+/// `clear=false` does not make the function resolve: the shutdown
+/// keeps the files of that mount.
 pub async fn wait_first_ready() {
   READINESS.wait_set(&READINESS.has_contents).await
 }
@@ -553,7 +582,7 @@ pub struct Token {
   /// declared mount ([Token::changed]).
   observer: Option<Observer>,
   /// The readiness which is told: this periphery's, or none for a
-  /// test's token ([Token::reported]), which only keeps what it is
+  /// test's token (`Token::reported`), which only keeps what it is
   /// told. A mount in the configuration of a Swarm secret driver
   /// also has none ([Token::of]).
   reports_to: Option<&'static Readiness>,
@@ -786,6 +815,30 @@ impl Token {
     self.results.fetch_add(1, Ordering::SeqCst);
     *self.failure.lock().unwrap_or_else(|e| e.into_inner()) =
       Some(why.to_string());
+  }
+
+  /// Records that a pass of the mount stopped with an error, and
+  /// files with contents stayed in its target on this host. The mount
+  /// did not complete a sync before, and it has `clear=true`. The pass
+  /// wrote these files, or found them from a previous start and kept
+  /// them. The files stay while Periphery tries the mount again.
+  /// Because of this, the time of `auto_shutdown` starts to count, as
+  /// for a mount that is ready ([wait_first_ready]). At the end of this
+  /// time, the shutdown clears the files. The ready marker continues
+  /// to wait for the mount.
+  ///
+  /// The sync loop does not use this function for a mount with
+  /// `clear=false` ([crate::mount::SyncLabel::clear_on_shutdown]). The
+  /// shutdown keeps the files of that mount, and Periphery tries the
+  /// mount again until it is ready.
+  ///
+  /// A token that reports to no [Readiness] makes no change: the
+  /// token of a declared mount, and of a mount of a Swarm secret
+  /// driver.
+  pub fn left_files(&self) {
+    if let Some(readiness) = self.reports_to {
+      readiness.holds_contents();
+    }
   }
 
   /// Gets the error of the last sync that stopped before the mount
@@ -1098,6 +1151,26 @@ mod tests {
     app.ready();
     assert!(!ready("gone"));
 
+    // The count has each mount one time, also a mount that gave up
+    // before its first sync. The log tells this number.
+    let beside = readiness(&dir.join("beside"), false);
+    beside.init(3);
+    beside.mount_given_up("environment file app", "app: gave up");
+    Token::of("environment file db", beside).ready();
+    assert_eq!(*beside.pending(), 2);
+    Token::of("environment file web", beside).ready();
+    assert_eq!(*beside.pending(), 1);
+    assert!(!ready("beside"));
+
+    // A mount that gave up after it was ready is not in the count,
+    // and the last of the others does not write the ready marker.
+    let served = readiness(&dir.join("served"), false);
+    served.init(2);
+    Token::of("filesystem conf", served).ready();
+    served.mount_given_up("filesystem conf", "conf: gave up");
+    Token::of("environment file app", served).ready();
+    assert!(!ready("served"));
+
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -1287,9 +1360,10 @@ mod tests {
 
   /// The two waits of the `auto_shutdown` timer. The first ends with
   /// the first mount that is ready, and the second when every mount
-  /// is. What is refused ends none of them: with no mount ready, this
-  /// host has no secrets to clear. A Swarm secret driver is ready at
-  /// its start.
+  /// is. What is refused ends none of them. After a pass that stopped
+  /// with an error and let files with contents stay, the first wait
+  /// completes ([Token::left_files]). A Swarm secret driver is ready
+  /// at its start.
   #[tokio::test]
   async fn the_auto_shutdown_waits_follow_the_mounts() {
     let dir = crate::tests::util::temp_root("ready-waits");
@@ -1332,11 +1406,365 @@ mod tests {
     Token::of("environment app", all).ready();
     assert_eq!(waits(all).await, (true, true));
 
-    // A Swarm secret driver.
+    // A mount with files from a pass that stopped with an error.
+    let wrote = readiness(&dir.join("wrote"), false);
+    wrote.init(1);
+    Token::of("environment app", wrote).left_files();
+    assert_eq!(waits(wrote).await, (true, false));
+
+    // A Swarm secret driver. Its mounts end no wait.
     let driver = readiness(&dir.join("driver"), true);
+    Token::of("environment app", driver).left_files();
     assert_eq!(waits(driver).await, (false, false));
     driver.init(1);
     assert_eq!(waits(driver).await, (false, true));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The passes `passes` of one mount with `clear=true`, in its sync
+  /// loop, for a Periphery with its markers in `dir`. `driver` is
+  /// `true` for a Swarm secret driver. The result tells if the loop
+  /// gave the error of a pass. It also tells which waits completed:
+  /// the wait for the first mount, and the wait for all mounts.
+  fn after(
+    dir: &Path,
+    driver: bool,
+    mount: &crate::hooks::MountRef,
+    passes: Vec<crate::mount::tests::ScriptedPass<'_>>,
+  ) -> (bool, bool, bool) {
+    after_with(dir, driver, mount, true, passes)
+  }
+
+  /// [after] for a mount with `clear=false`, in a Periphery that is
+  /// not a Swarm secret driver.
+  fn after_kept(
+    dir: &Path,
+    mount: &crate::hooks::MountRef,
+    passes: Vec<crate::mount::tests::ScriptedPass<'_>>,
+  ) -> (bool, bool, bool) {
+    after_with(dir, false, mount, false, passes)
+  }
+
+  /// [after] for a mount with `clear=true` if `clear_on_shutdown` is
+  /// `true`, and with `clear=false` if not.
+  fn after_with(
+    dir: &Path,
+    driver: bool,
+    mount: &crate::hooks::MountRef,
+    clear_on_shutdown: bool,
+    passes: Vec<crate::mount::tests::ScriptedPass<'_>>,
+  ) -> (bool, bool, bool) {
+    use crate::mount::{
+      Revocation,
+      tests::{hook_runs_at, not_granted},
+    };
+    let readiness = readiness(dir, driver);
+    readiness.init(1);
+    let token = Token::of("environment file app", readiness);
+    let gave_error = hook_runs_at(
+      token,
+      mount,
+      clear_on_shutdown,
+      passes,
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |_: &mut crate::hooks::SyncChanges| Ok(()),
+        cleared: false,
+        forget: || Ok(()),
+      },
+    )
+    .is_err();
+    (
+      gave_error,
+      readiness.has_contents.load(Ordering::SeqCst),
+      readiness.is_ready.load(Ordering::SeqCst),
+    )
+  }
+
+  /// Before the first sync of a mount with `clear=true`, a pass can
+  /// write files to the target on this host. The pass can then stop
+  /// with an error. Periphery tries the mount again, and the files
+  /// stay. After such a pass, the first wait of `auto_shutdown`
+  /// completes ([wait_first_ready]), as for a mount that is ready.
+  /// The ready marker continues to wait for the mount. The first pass
+  /// gives its error to [crate::mount::keep_mounted], which tries the
+  /// mount again. If Cicada rejected the mount before, the sync loop
+  /// tries again.
+  ///
+  /// After these passes, the wait does not complete:
+  ///
+  /// * a pass with an error and with no file that it wrote
+  /// * a pass that made only a directory and an empty file
+  /// * a pass of a Kubernetes object, which is not on this host
+  /// * a pass of a mount of a Swarm secret driver
+  /// * a pass of a mount with `clear=false`: the shutdown keeps the
+  ///   files of that mount
+  #[test]
+  fn a_failed_pass_that_wrote_files_ends_the_first_wait() {
+    use crate::{
+      filesystem::safe::WriteOutcome,
+      hooks::MountRef,
+      mount::tests::{ScriptedPass, not_granted},
+    };
+
+    let dir = crate::tests::util::temp_root("ready-wrote");
+    let file = MountRef::filesystem(
+      &crate::tests::util::filesystem_options(dir.join("app")),
+    );
+    let mut object = file.clone();
+    object.kind = cicada_client::api::ws::MountKind::KubernetesSecret;
+    // The first secret is in its file, and the second does not fit.
+    let wrote = || -> ScriptedPass<'static> {
+      Box::new(|changes| {
+        changes.record(
+          Path::new("DB_PASSWORD"),
+          WriteOutcome::Created,
+          9,
+        );
+        Err(anyhow::anyhow!("No space left on device (os error 28)"))
+      })
+    };
+    let refused = || -> ScriptedPass<'static> {
+      Box::new(|_| Err(not_granted()))
+    };
+
+    // The first pass of the mount.
+    assert_eq!(
+      after(&dir.join("first"), false, &file, vec![wrote()]),
+      (true, true, false)
+    );
+    // A pass after a refusal.
+    assert_eq!(
+      after(
+        &dir.join("refused"),
+        false,
+        &file,
+        vec![refused(), wrote()]
+      ),
+      (false, true, false)
+    );
+
+    // No file that the pass wrote.
+    assert_eq!(
+      after(
+        &dir.join("nothing"),
+        false,
+        &file,
+        vec![
+          refused(),
+          Box::new(|_| Err(anyhow::anyhow!("Core is unreachable")))
+        ]
+      ),
+      (false, false, false)
+    );
+    assert_eq!(
+      after(
+        &dir.join("empty"),
+        false,
+        &file,
+        vec![Box::new(|changes| {
+          changes.created(Path::new("conf"));
+          changes.record(
+            Path::new("conf/empty"),
+            WriteOutcome::Created,
+            0,
+          );
+          Err(anyhow::anyhow!(
+            "No space left on device (os error 28)"
+          ))
+        })]
+      ),
+      (true, false, false)
+    );
+    // A Kubernetes object.
+    assert_eq!(
+      after(&dir.join("object"), false, &object, vec![wrote()]),
+      (true, false, false)
+    );
+    // A Swarm secret driver, which is ready at its start.
+    assert_eq!(
+      after(&dir.join("driver"), true, &file, vec![wrote()]),
+      (true, false, true)
+    );
+    // A mount with clear=false: its files stay after the shutdown
+    // anyway, and the mount is tried again until it is ready.
+    assert_eq!(
+      after_kept(&dir.join("kept"), &file, vec![wrote()]),
+      (true, false, false)
+    );
+    assert_eq!(
+      after_kept(
+        &dir.join("kept-refused"),
+        &file,
+        vec![refused(), wrote()]
+      ),
+      (false, false, false)
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// Before the first sync of a mount with `clear=true`, a pass can
+  /// find files with contents in the target on this host, and keep
+  /// them. A previous start of Periphery wrote these files and did
+  /// not clear them. It stopped with no shutdown, or the mount had
+  /// `clear=false` then. If the pass then stops with an error, the
+  /// files stay while Periphery tries the mount again. After such a
+  /// pass, the first wait of `auto_shutdown` completes
+  /// ([wait_first_ready]), as after a pass that wrote files. The
+  /// ready marker continues to wait for the mount.
+  ///
+  /// After these passes, the wait does not complete:
+  ///
+  /// * a pass that removed a file with contents and kept no file
+  /// * a pass that started to write the file that it found, because a
+  ///   write that stops with an error can make the file empty
+  /// * a pass that wrote no contents in the file that it found
+  /// * a pass of a Kubernetes object, which is not on this host
+  /// * a pass of a mount of a Swarm secret driver
+  /// * a pass of a mount with `clear=false`: the shutdown keeps the
+  ///   files of that mount
+  #[test]
+  fn a_failed_pass_that_found_files_ends_the_first_wait() {
+    use crate::{
+      filesystem::safe::WriteOutcome,
+      hooks::MountRef,
+      mount::tests::{ScriptedPass, not_granted},
+    };
+
+    let dir = crate::tests::util::temp_root("ready-found");
+    let file = MountRef::filesystem(
+      &crate::tests::util::filesystem_options(dir.join("app")),
+    );
+    let mut object = file.clone();
+    object.kind = cicada_client::api::ws::MountKind::KubernetesSecret;
+    let full = || -> anyhow::Result<()> {
+      Err(anyhow::anyhow!("No space left on device (os error 28)"))
+    };
+    let (password, key) =
+      (Path::new("DB_PASSWORD"), Path::new("API_KEY"));
+    // The password has the value of the previous start, and the key
+    // is new and does not fit.
+    let unchanged = || -> ScriptedPass<'static> {
+      Box::new(move |changes| {
+        changes.seen(password, 9);
+        changes.writing(password);
+        changes.record(password, WriteOutcome::Unchanged, 9);
+        changes.writing(key);
+        full()
+      })
+    };
+    let refused = || -> ScriptedPass<'static> {
+      Box::new(|_| Err(not_granted()))
+    };
+
+    // The first pass of the mount, and a pass after a refusal.
+    assert_eq!(
+      after(&dir.join("first"), false, &file, vec![unchanged()]),
+      (true, true, false)
+    );
+    assert_eq!(
+      after(
+        &dir.join("refused"),
+        false,
+        &file,
+        vec![refused(), unchanged()]
+      ),
+      (false, true, false)
+    );
+    // The two files are from the previous start. The write of the key
+    // stops part way, before the pass gets to the password.
+    assert_eq!(
+      after(
+        &dir.join("before"),
+        false,
+        &file,
+        vec![Box::new(move |changes| {
+          changes.seen(key, 7);
+          changes.seen(password, 9);
+          changes.writing(key);
+          full()
+        })]
+      ),
+      (true, true, false)
+    );
+
+    // The pass removed a secret that Cicada does not have now.
+    assert_eq!(
+      after(
+        &dir.join("removed"),
+        false,
+        &file,
+        vec![Box::new(move |changes| {
+          changes.remove_entry(Path::new("OLD_KEY"), true);
+          changes.writing(key);
+          full()
+        })]
+      ),
+      (true, false, false)
+    );
+    // The password has a new value that does not fit: its write stops
+    // part way, and the file is empty.
+    assert_eq!(
+      after(
+        &dir.join("emptied"),
+        false,
+        &file,
+        vec![Box::new(move |changes| {
+          changes.seen(password, 9);
+          changes.writing(password);
+          full()
+        })]
+      ),
+      (true, false, false)
+    );
+    // The password has an empty value now.
+    assert_eq!(
+      after(
+        &dir.join("empty"),
+        false,
+        &file,
+        vec![Box::new(move |changes| {
+          changes.seen(password, 9);
+          changes.writing(password);
+          changes.record(
+            password,
+            WriteOutcome::Replaced {
+              previous_empty: false,
+            },
+            0,
+          );
+          changes.writing(key);
+          full()
+        })]
+      ),
+      (true, false, false)
+    );
+    // A Kubernetes object.
+    assert_eq!(
+      after(&dir.join("object"), false, &object, vec![unchanged()]),
+      (true, false, false)
+    );
+    // A Swarm secret driver, which is ready at its start.
+    assert_eq!(
+      after(&dir.join("driver"), true, &file, vec![unchanged()]),
+      (true, false, true)
+    );
+    // A mount with clear=false: its files stay after the shutdown
+    // anyway, and the mount is tried again until it is ready.
+    assert_eq!(
+      after_kept(&dir.join("kept"), &file, vec![unchanged()]),
+      (true, false, false)
+    );
+    assert_eq!(
+      after_kept(
+        &dir.join("kept-refused"),
+        &file,
+        vec![refused(), unchanged()]
+      ),
+      (false, false, false)
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
   }

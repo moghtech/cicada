@@ -1565,8 +1565,10 @@ struct Stopped {
   /// line. It is also `None` for the first rejected lists of a type
   /// with an optional rule.
   told: Option<Told>,
-  /// The task forgets the workloads of its type. Periphery cannot
-  /// follow them: their mounts stop, and their objects stay.
+  /// The task forgets the workloads of its type ([forget_kind]).
+  /// Periphery cannot follow them. If no other workload declares one
+  /// of their objects, its mount stops, and Periphery deletes the
+  /// object.
   forget: bool,
   /// The cause for the refused marker: the Role of Periphery has no
   /// list of a type with a necessary rule ([OwnerKind::optional]).
@@ -2335,8 +2337,8 @@ mod tests {
       (200, ""),
     ])
     .await;
-    let token =
-      crate::tests::util::temp_root("declared-watch").join("token");
+    let dir = crate::tests::util::TestDir::new("declared-watch");
+    let token = dir.join("token");
     std::fs::write(&token, "sa-token\n").unwrap();
     let kubernetes: &'static Kubernetes = Box::leak(Box::new(
       Kubernetes::new(&api, token, None, None).unwrap(),

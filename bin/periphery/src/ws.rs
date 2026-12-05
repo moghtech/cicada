@@ -210,7 +210,7 @@ async fn review_with(
 // = MOUNT TRIGGERS =
 // ==================
 
-/// Why a [MountTrigger::wait] returned.
+/// Why a [MountTrigger::wait_unless] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeReason {
   /// A change event (or reconnect / ForceSync) marked the mount
@@ -273,10 +273,10 @@ impl MountTrigger {
     self.wait_unless(max, &crate::should_shutdown)
   }
 
-  /// [MountTrigger::wait] for a mount that can stop while the
-  /// process continues. `stop` tells if the mount must stop (refer
-  /// to [crate::ready::Token::stopped]), and the result is then
-  /// [WakeReason::Shutdown].
+  /// Waits until this mount is dirty or until the mount must stop,
+  /// for a maximum time of `max`. `stop` tells if the mount must
+  /// stop (refer to [crate::ready::Token::stopped]), and the result
+  /// is then [WakeReason::Shutdown].
   pub fn wait_unless(
     &self,
     max: Duration,
@@ -316,9 +316,9 @@ impl MountTrigger {
   }
 
   /// Clears the dirty flag, returning whether it was set: a
-  /// [MountTrigger::wait] that never blocks, for a FUSE mount, which
-  /// has no sync loop to wake but must learn of the changes its
-  /// shared snapshots cannot outlive (see
+  /// [MountTrigger::wait_unless] that never blocks, for a FUSE
+  /// mount, which has no sync loop to wake but must learn of the
+  /// changes its shared snapshots cannot outlive (see
   /// [crate::filesystem::fuse]).
   pub fn take_dirty(&self) -> bool {
     std::mem::take(
@@ -327,8 +327,9 @@ impl MountTrigger {
   }
 
   /// Marks this mount dirty directly, waking a concurrent
-  /// [MountTrigger::wait]. Used by the local change watcher —
-  /// pushed change events route through their interest instead.
+  /// [MountTrigger::wait_unless]. Used by the local change
+  /// watcher — pushed change events route through their interest
+  /// instead.
   pub fn wake(&self) {
     wake(&self.0);
   }
@@ -519,7 +520,7 @@ mod tests {
       (200, "not json"),
     ])
     .await;
-    let dir = crate::tests::util::temp_root("ws-review");
+    let dir = crate::tests::util::TestDir::new("ws-review");
     let token_path = dir.join("token");
     std::fs::write(&token_path, "sa-token\n").unwrap();
     let kubernetes =

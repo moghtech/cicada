@@ -246,10 +246,26 @@ fn auto_shutdown_duration(
 /// If a mount does not get ready, whatever the cause, the others keep
 /// their secrets on this host. So the delay already counts from the
 /// first mount that is ready, and starts again when every mount is
-/// (Max, 2026-12-03). With no mount ready there is nothing to clear:
-/// Periphery then waits (Core unreachable, onboarding pending). The
-/// result tells from when the delay counted, for the line of the
-/// shutdown.
+/// (Max, 2026-12-03).
+///
+/// A pass of a mount with `clear=true` can also stop with an error
+/// and let files with contents stay on this host. The pass wrote
+/// these files, or found them from a previous start that did not
+/// clear them. Periphery then tries the mount again, and the files
+/// stay. Because of this, the time also counts from such a pass (Max,
+/// 2026-12-04, [ready::Token::left_files]). The time does not count
+/// from such a pass of a mount with `clear=false`. The shutdown keeps
+/// the files of that mount, and Periphery tries the mount again until
+/// it is ready (Max, 2026-12-05).
+///
+/// If no mount is ready and no such pass occurs, Periphery waits. For
+/// example, it cannot connect to Core, or it waits for the
+/// onboarding. The files of a previous start that no pass found then
+/// stay until Periphery stops.
+///
+/// When Periphery gives up on a mount, it clears that mount and does
+/// not wait for the delay ([mount::mounts]). The result tells from
+/// when the delay counted, for the line of the shutdown.
 async fn auto_shutdown_after(
   duration: Option<Duration>,
 ) -> &'static str {
@@ -279,7 +295,7 @@ async fn auto_shutdown_timer(
       first_ready.await;
       tokio::time::sleep(duration).await;
     } => {
-      return "since the first mount became ready, and Periphery did not become healthy";
+      return "since the first mount became ready or left files after an error, and Periphery did not become healthy";
     }
   }
   info!(

@@ -674,8 +674,8 @@ pub fn file(source: &Source) -> Result<Zeroizing<Vec<u8>>, String> {
   )
 }
 
-/// Refer to [file]. The waits end at `deadline`, and `started` tells
-/// if the mounts of this Periphery started.
+/// Refer to [fn@file]. The waits end at `deadline`, and `started`
+/// tells if the mounts of this Periphery started.
 fn file_within(
   source: &Source,
   deadline: Instant,

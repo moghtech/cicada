@@ -4,7 +4,8 @@
 //! a filesystem's files into a `Secret` or a `ConfigMap`
 //! (`kind=kubernetes` filesystem mounts, see
 //! [crate::filesystem::kubernetes]), and restarting the workloads
-//! reading them (`rollout=` hooks, see [crate::hooks::rollout]).
+//! reading them (`rollout=` hooks, see
+//! [crate::hooks::RolloutAction]).
 //!
 //! The API is reached the way a pod reaches its own cluster: the
 //! server from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`,
@@ -2971,17 +2972,21 @@ mod tests {
   use super::*;
   use crate::{
     hooks::testing::{received, serve, serve_tls},
-    tests::util::tls::{
-      PLATFORM_ROOT_B_CHILD, ROOT_A, ROOT_B, run_trusting_root_b,
+    tests::util::{
+      TestDir,
+      tls::{
+        PLATFORM_ROOT_B_CHILD, ROOT_A, ROOT_B, run_trusting_root_b,
+      },
     },
   };
 
-  fn token_file(name: &str) -> PathBuf {
-    let dir =
-      crate::tests::util::temp_root(&format!("kubernetes-{name}"));
+  /// A token file in a new directory. The directory stays until the
+  /// [TestDir] drops.
+  fn token_file(name: &str) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(&format!("kubernetes-{name}"));
     let path = dir.join("token");
     std::fs::write(&path, "sa-token\n").unwrap();
-    path
+    (dir, path)
   }
 
   impl Kubernetes {
@@ -3100,14 +3105,34 @@ mod tests {
     Box::leak(json.into_boxed_str())
   }
 
-  fn client(api: &str, name: &str) -> Kubernetes {
-    Kubernetes::new(
-      api,
-      token_file(name),
-      None,
-      Some(String::from("apps")),
-    )
-    .unwrap()
+  /// A [Kubernetes] client of a test, with the directory of its
+  /// token file. The directory stays until the client drops, because
+  /// the client reads the token at each request.
+  struct TestClient {
+    kubernetes: Kubernetes,
+    _token: TestDir,
+  }
+
+  impl std::ops::Deref for TestClient {
+    type Target = Kubernetes;
+
+    fn deref(&self) -> &Kubernetes {
+      &self.kubernetes
+    }
+  }
+
+  fn client(api: &str, name: &str) -> TestClient {
+    let (dir, token) = token_file(name);
+    TestClient {
+      kubernetes: Kubernetes::new(
+        api,
+        token,
+        None,
+        Some(String::from("apps")),
+      )
+      .unwrap(),
+      _token: dir,
+    }
   }
 
   /// Every request carries the token from the file and names the
@@ -3720,7 +3745,7 @@ mod tests {
   /// request, a device or a directory to be read as a token.
   #[tokio::test]
   async fn the_token_file_is_a_small_regular_file() {
-    let dir = crate::tests::util::temp_root("kubernetes-token-kinds");
+    let dir = TestDir::new("kubernetes-token-kinds");
     let client = |path: PathBuf| {
       Kubernetes::new("http://127.0.0.1:1", path, None, None).unwrap()
     };
@@ -3737,7 +3762,7 @@ mod tests {
     .expect("reading a FIFO token file blocked")
     .unwrap_err();
     assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
-    let e = client(dir.clone()).token().await.unwrap_err();
+    let e = client(dir.to_path_buf()).token().await.unwrap_err();
     assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
 
     let token = dir.join("token");
@@ -3751,7 +3776,6 @@ mod tests {
     std::fs::write(&token, "x".repeat(TOKEN_FILE_LIMIT + 1)).unwrap();
     let e = client(token).token().await.unwrap_err();
     assert!(format!("{e:#}").contains("larger than"), "{e:#}");
-    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// The token is read from its file on every request, so a
@@ -3759,7 +3783,7 @@ mod tests {
   #[tokio::test]
   async fn the_token_is_read_on_every_request() {
     let (api, mut seen) = serve(vec![(404, "{}"), (404, "{}")]).await;
-    let token = token_file("rotation");
+    let (_dir, token) = token_file("rotation");
     let kubernetes =
       Kubernetes::new(&api, token.clone(), None, None).unwrap();
     kubernetes.get_object(&target()).await.unwrap();
@@ -3891,7 +3915,7 @@ mod tests {
   /// means the system roots.
   #[test]
   fn api_urls_and_ca_bundles_are_checked() {
-    let token = token_file("urls");
+    let (_dir, token) = token_file("urls");
     assert!(
       Kubernetes::new("ftp://x", token.clone(), None, None).is_err()
     );
@@ -3980,7 +4004,7 @@ mod tests {
     std::fs::write(&root_a, ROOT_A).unwrap();
     let root_b = dir.join("root-b.pem");
     std::fs::write(&root_b, ROOT_B).unwrap();
-    let token = token_file("ca-only");
+    let (_dir, token) = token_file("ca-only");
     let missing = r#"{"kind":"Status","code":404}"#;
     // One answer more than the reached clients take: a client
     // trusting what it should not gets one too, and a 404.

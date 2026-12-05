@@ -72,6 +72,7 @@ pub fn mount(
       kind: "tmpfs",
       name: &options.name,
       mount: &mount_ref,
+      clear_on_shutdown: options.clear_on_shutdown,
     },
     options.transport,
     options.sync_interval,

@@ -130,12 +130,17 @@ impl Mount {
 /// How a sync loop names itself: `desc` prefixes its logs (eg.
 /// `[TMPFS] Filesystem app`), `kind` and `name` field the span of
 /// each pass, and `mount` is what the change hooks are told about
-/// when a pass changed the contents.
+/// when a pass changed the contents. The label also tells if the
+/// shutdown clears the target ([Self::clear_on_shutdown]).
 pub struct SyncLabel<'a> {
   pub desc: &'a str,
   pub kind: &'static str,
   pub name: &'a str,
   pub mount: &'a MountRef,
+  /// `true` if the shutdown clears the target of the mount
+  /// (`clear=true`, [Mount::clear]). The value is `false` for a
+  /// Kubernetes object: the shutdown does not change the object.
+  pub clear_on_shutdown: bool,
 }
 
 /// What a mount does when Core no longer serves what it delivers,
@@ -271,7 +276,11 @@ pub fn run_sync_loop(
 #[allow(clippy::too_many_arguments)]
 fn sync_loop(
   SyncLabel {
-    desc, kind, name, ..
+    desc,
+    kind,
+    name,
+    mount,
+    clear_on_shutdown,
   }: SyncLabel<'_>,
   transport: crate::options::Transport,
   sync_interval: Duration,
@@ -319,6 +328,7 @@ fn sync_loop(
   // wake (a change event, the reconcile interval), or the short
   // wait after a failure.
   let mut wake = "startup";
+  let on_host = target_on_host(mount);
   loop {
     if stop() {
       break;
@@ -358,6 +368,27 @@ fn sync_loop(
       }
       result
     };
+
+    // A pass that stopped with an error leaves the files with
+    // contents it wrote on the host while the mount is tried again:
+    // by this loop after a refusal it answered, else by
+    // keep_mounted. It also leaves those it found and kept, which an
+    // earlier start left (a crash, so no clear; or a start with
+    // clear=false). For a mount with clear=true, the auto_shutdown
+    // delay counts from here as from a mount that is ready, so these
+    // files do not stay for as long as the process runs (Max,
+    // 2026-12-04): the shutdown at its end clears them. A mount with
+    // clear=false keeps its files at the shutdown anyway: it is tried
+    // again until it is ready, and starts no delay here (Max,
+    // 2026-12-05). The ready marker still waits.
+    if result.is_err()
+      && !synced
+      && on_host
+      && clear_on_shutdown
+      && (pending.wrote_contents() || pending.found_contents())
+    {
+      ready.left_files();
+    }
 
     let revoked_now = match &result {
       Err(error) => {
@@ -587,6 +618,23 @@ fn sync_loop(
     };
   }
   Ok(())
+}
+
+/// Tells if the target of `mount` is on this host: a file, or a
+/// directory. A Kubernetes object is in the cluster, and the shutdown
+/// does not change it. A FUSE mount and an application loader write no
+/// file, and have no sync loop.
+fn target_on_host(mount: &MountRef) -> bool {
+  use cicada_client::api::ws::MountKind;
+  match mount.kind {
+    MountKind::Tmpfs | MountKind::EnvFile | MountKind::SecretDir => {
+      true
+    }
+    MountKind::KubernetesSecret
+    | MountKind::KubernetesConfigMap
+    | MountKind::Fuse
+    | MountKind::Loader => false,
+  }
 }
 
 /// The words for a refusal of Core ([refusal_words]). The first
@@ -1683,20 +1731,12 @@ pub async fn mounts() -> anyhow::Result<()> {
   for mount in accepted {
     let ready = crate::ready::Token::new(mount.label());
     handles.push(tokio::task::spawn_blocking(move || {
-      let label = mount.label();
-      // Told when the thread ends, also with a panic: a mount that
-      // ended with no cleanup of its own is cleared before the
-      // process stops (see clear_unfinished).
-      let unfinished = Unfinished::of(mount.mountpoint());
-      let name = format!("{label} at {:?}", mount.mountpoint());
-      keep_mounted(
-        &label,
-        mount.transport(),
+      keep_configured(
+        mount,
         ready,
-        |pending| unfinished.run(|| mount.run(ready, pending)),
-        |giving_up| crate::ready::mount_given_up(&name, giving_up),
+        |pending| mount.run(ready, pending),
+        crate::ready::mount_given_up,
       )
-      .then_some(name)
     }));
   }
 
@@ -1770,10 +1810,11 @@ pub async fn mounts() -> anyhow::Result<()> {
   }
 
   // Each thread of a mount of the configuration ended. A mount that
-  // ended with no cleanup of its own completed no sync, or it gave
-  // up, or its thread stopped with a panic. With clear=true, its
-  // target must not keep the secrets of a previous start, or what a
-  // pass wrote before its error.
+  // ended with no cleanup of its own completed no sync, or its
+  // thread stopped with a panic (one that gave up was cleared by its
+  // thread, see keep_configured). With clear=true, its target must
+  // not keep the secrets of a previous start, or what a pass wrote
+  // before its error.
   if let Err(e) = tokio::task::spawn_blocking(clear_unfinished).await
   {
     error!(
@@ -1793,6 +1834,41 @@ pub async fn mounts() -> anyhow::Result<()> {
     info!("No mounts are active, exiting...");
     Ok(())
   }
+}
+
+/// Keeps one mount of the configuration in operation in its thread
+/// ([keep_mounted]). `run` starts the mount one time. The result is
+/// the name of the mount if Periphery gave up on it. `given_up` gets
+/// this name, and the message with the cause.
+///
+/// Periphery clears the target of such a mount immediately, with the
+/// conditions of [clear_unfinished]. A pass possibly wrote secrets
+/// before its error, and the other mounts can continue for as long as
+/// Periphery operates. A declared mount does the same in its thread
+/// ([crate::declared]).
+fn keep_configured(
+  mount: Mount,
+  ready: &crate::ready::Token,
+  mut run: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+  given_up: impl FnOnce(&str, &str),
+) -> Option<String> {
+  let label = mount.label();
+  let name = format!("{label} at {:?}", mount.mountpoint());
+  // Told when the thread ends, also with a panic: a mount that
+  // ended with no cleanup of its own is cleared before the process
+  // stops (see clear_unfinished).
+  let unfinished = Unfinished::of(mount.mountpoint());
+  let gave_up = keep_mounted(
+    &label,
+    mount.transport(),
+    ready,
+    |pending| unfinished.run(|| run(pending)),
+    |giving_up| given_up(&name, giving_up),
+  );
+  if gave_up {
+    unfinished.clear(mount);
+  }
+  gave_up.then_some(name)
 }
 
 /// Tells if the mounts of the configuration end the process when
@@ -1982,6 +2058,10 @@ static UNFINISHED: Mutex<BTreeSet<PathBuf>> =
 /// `clear=false`. A run with an error has no cleanup. Such a mount
 /// completed no sync, or it gave up ([keep_mounted]). A thread that
 /// stops with a panic in a run has no cleanup too.
+///
+/// The thread of a mount that gave up clears the mount
+/// ([Unfinished::clear]). The mountpoint of that mount does not go
+/// into [UNFINISHED].
 struct Unfinished {
   mountpoint: &'static Path,
   /// TRUE while the last run of the mount has no cleanup.
@@ -2009,6 +2089,14 @@ impl Unfinished {
     let result = run();
     self.open.set(result.is_err());
     result
+  }
+
+  /// Clears `mount`, the mount of this record, with the conditions of
+  /// [clear_unfinished]. This is the cleanup of the mount.
+  fn clear(&self, mount: Mount) {
+    let mountpoint = self.mountpoint.to_path_buf();
+    clear_unfinished_of(&[mount], &BTreeSet::from([mountpoint]));
+    self.open.set(false);
   }
 }
 
@@ -2321,7 +2409,29 @@ pub(crate) mod tests {
     let options = crate::tests::util::filesystem_options(
       PathBuf::from("/nonexistent/scripted"),
     );
-    let mount = MountRef::filesystem(&options);
+    hook_runs_at(
+      ready,
+      &MountRef::filesystem(&options),
+      options.clear_on_shutdown,
+      passes,
+      revocation,
+    )
+  }
+
+  /// [hook_runs_of] for the mount `mount`: a test gives a different
+  /// type of mount. `clear_on_shutdown` is `true` for a mount with
+  /// `clear=true` ([SyncLabel::clear_on_shutdown]).
+  pub(crate) fn hook_runs_at<'a>(
+    ready: &crate::ready::Token,
+    mount: &MountRef,
+    clear_on_shutdown: bool,
+    passes: Vec<ScriptedPass<'a>>,
+    revocation: Revocation<
+      impl FnMut() -> anyhow::Result<()>,
+      impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+      impl FnMut() -> anyhow::Result<()>,
+    >,
+  ) -> anyhow::Result<usize> {
     let trigger = crate::ws::register_trigger(None, false);
     let total = passes.len();
     let mut passes = passes.into_iter();
@@ -2332,7 +2442,8 @@ pub(crate) mod tests {
         desc: "[TEST] scripted",
         kind: "test",
         name: "scripted",
-        mount: &mount,
+        mount,
+        clear_on_shutdown,
       },
       Transport::Ws,
       Duration::from_millis(5),
@@ -4453,42 +4564,90 @@ pub(crate) mod tests {
     // has an error on each try, and after a run with no error.
     let supervised =
       |name: &str, result: fn() -> anyhow::Result<()>| {
-        let mountpoint = path(name);
+        let mount = Mount::Environment(Box::leak(Box::new(
+          EnvironmentMountOptions::parse(&format!(
+            "app/prod|mount={}",
+            path(name).display()
+          ))
+          .unwrap(),
+        )));
         let token = crate::ready::Token::unreported(name);
-        let record = Unfinished::of(mountpoint);
-        let gave_up = keep_mounted_with(
-          name,
-          Transport::Ws,
+        let gave_up = keep_configured(
+          mount,
           token,
           |_| {
-            record.run(|| {
-              token.stop();
-              result()
-            })
+            token.stop();
+            result()
           },
-          |_| {},
-          &|| true,
+          |_, _| {},
         );
-        drop(record);
-        (gave_up, listed(mountpoint))
+        (gave_up.is_some(), listed(path(name)))
       };
     assert_eq!(supervised("in-backoff", failed), (false, true));
     assert_eq!(supervised("synced", || Ok(())), (false, false));
-    // A mount that gave up.
+    // A mount that gave up: its thread did the cleanup.
     assert_eq!(
       supervised("gave-up", || Err(
         anyhow::anyhow!("is not a path inside the filesystem")
           .context(crate::filesystem::Unrecoverable)
       )),
-      (true, true)
+      (true, false)
     );
 
     let mut unfinished =
       UNFINISHED.lock().unwrap_or_else(|e| e.into_inner());
-    for name in ["started", "stuck", "again", "in-backoff", "gave-up"]
-    {
+    for name in ["started", "stuck", "again", "in-backoff"] {
       unfinished.remove(path(name));
     }
+  }
+
+  /// The thread of a mount that gives up clears the target of the
+  /// mount. A pass wrote a secret there before its error, and the
+  /// other mounts possibly continue. With `clear=false`, the target
+  /// keeps the secret. `given_up` gets the name of the mount before
+  /// the clear.
+  #[test]
+  fn a_mount_that_gives_up_is_cleared_by_its_thread() {
+    let root = crate::tests::util::temp_root("mount-gave-up");
+    let gives_up = |name: &str, options: &str| {
+      let dir = root.join(name);
+      let secret = dir.join("DB_PASSWORD");
+      let options: &'static EnvironmentMountOptions =
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(&format!(
+            "app/prod|kind=dir|mount={}{options}",
+            dir.display()
+          ))
+          .unwrap(),
+        ));
+      let told = std::cell::RefCell::new(None);
+      let name = keep_configured(
+        Mount::Environment(options),
+        crate::ready::Token::unreported(name),
+        |_| {
+          crate::environment::ensure_target(options)?;
+          crate::environment::adopted_by_a_sync(&dir);
+          std::fs::write(&secret, "hunter2")?;
+          Err(
+            anyhow::anyhow!("Failed to set owner")
+              .context(crate::filesystem::Unrecoverable),
+          )
+        },
+        |name, why| {
+          let held = std::fs::read_to_string(&secret).unwrap();
+          *told.borrow_mut() =
+            Some((name.to_string(), why.to_string(), held));
+        },
+      );
+      let (told, why, held) = told.into_inner().unwrap();
+      assert_eq!(name, Some(told));
+      assert!(why.contains("Failed to set owner"), "{why}");
+      assert_eq!(held, "hunter2");
+      std::fs::read_to_string(&secret).unwrap()
+    };
+    assert_eq!(gives_up("cleared", ""), "");
+    assert_eq!(gives_up("kept", "|clear=false"), "hunter2");
+    std::fs::remove_dir_all(&root).unwrap();
   }
 
   /// The shutdown-budget fallback used to clear every configured

@@ -479,9 +479,15 @@ pub(super) fn apply_into(
         ) {
           hold_parent(&mut holds)?;
         }
+        // What the prune found in the file counts no more: a write
+        // that stops part way leaves it empty.
+        changes.writing(rel);
         let outcome = write_preserving_inode(
           &parent, name, &node.data, uid, gid, perm,
         )
+        // A write that stops before it changes the file keeps its
+        // contents, and they count again.
+        .inspect_err(|_| changes.write_stopped(&parent, name, rel))
         .with_context(|| format!("Failed to write {rel:?}"))?;
         changes.record(rel, outcome, node.data.len());
       }
@@ -764,6 +770,139 @@ mod tests {
     );
     assert!(!pending.fires(true));
     assert!(pending.fires(false));
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A file with contents that the prune found counts until the apply
+  /// starts to write it ([SyncChanges::found_contents]). A write that
+  /// stops with an error can make the file empty. After the prune, a
+  /// user can put a symbolic link at the position of a file, and the
+  /// apply rejects it. The mount is an rw mount, because the test
+  /// puts the links in it.
+  ///
+  /// In the first pass, the file of the previous start has the same
+  /// contents. The apply rejects the link of a new file before it
+  /// gets to the directory of the file of the previous start: that
+  /// file stays. In the subsequent pass, the link is at the position
+  /// of the file of the previous start: no file with contents stays.
+  #[test]
+  fn found_contents_count_until_the_write_of_the_file() {
+    let root = temp_root("found");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let link = |name: &str| {
+      let _ = std::fs::remove_file(root.join(name));
+      std::os::unix::fs::symlink(
+        root.join("elsewhere"),
+        root.join(name),
+      )
+      .unwrap();
+    };
+    let pass = |desired: &HashMap<PathBuf, RemoteNode>,
+                planted: &str| {
+      let mut pending = SyncChanges::default();
+      prune_into(
+        &dir,
+        Path::new(""),
+        desired,
+        true,
+        None,
+        &mut pending,
+      )
+      .unwrap();
+      link(planted);
+      apply_into(&dir, desired, uid, gid, true, None, &mut pending)
+        .unwrap_err();
+      pending
+    };
+    // A previous start wrote d/a.txt, and stopped with no clear.
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d/a.txt"), "a").unwrap();
+
+    // Parents before children: the apply gets to b.txt before
+    // d/a.txt.
+    let pending = pass(
+      &HashMap::from([
+        (PathBuf::from("d"), remote(folder(), 2)),
+        (PathBuf::from("d/a.txt"), remote(file(0o644, "a"), 3)),
+        (PathBuf::from("b.txt"), remote(file(0o644, "b"), 4)),
+      ]),
+      "b.txt",
+    );
+    assert!(pending.found_contents());
+    assert!(!pending.wrote_contents());
+    assert_eq!(
+      std::fs::read_to_string(root.join("d/a.txt")).unwrap(),
+      "a"
+    );
+
+    std::fs::remove_file(root.join("b.txt")).unwrap();
+    let pending = pass(
+      &HashMap::from([
+        (PathBuf::from("d"), remote(folder(), 2)),
+        (PathBuf::from("d/a.txt"), remote(file(0o644, "new a"), 3)),
+      ]),
+      "d/a.txt",
+    );
+    assert!(!pending.found_contents());
+    assert!(!pending.wrote_contents());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A write can stop before it changes a file that the prune found.
+  /// The file then keeps its contents, and it counts again
+  /// ([SyncChanges::write_stopped]).
+  ///
+  /// Here, the file of the previous start has two names (a hard
+  /// link). Because of this, it is not the file of the mount, and the
+  /// apply replaces its name through a staging file. A directory with
+  /// the name of the staging file stops the replace before it changes
+  /// the file. The mount is an rw mount, because the test puts the
+  /// link and the directory in it.
+  #[test]
+  fn a_found_file_counts_again_after_a_write_that_does_not_change_it()
+  {
+    let root = temp_root("found-kept");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // A previous start wrote d/a.txt, and stopped with no clear.
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d/a.txt"), "a").unwrap();
+    let desired = HashMap::from([
+      (PathBuf::from("d"), remote(folder(), 2)),
+      (PathBuf::from("d/a.txt"), remote(file(0o644, "new a"), 3)),
+    ]);
+
+    let mut pending = SyncChanges::default();
+    prune_into(
+      &dir,
+      Path::new(""),
+      &desired,
+      true,
+      None,
+      &mut pending,
+    )
+    .unwrap();
+    std::fs::hard_link(root.join("d/a.txt"), root.join("a.link"))
+      .unwrap();
+    std::fs::create_dir(root.join("d/.a.txt.cicada-sync")).unwrap();
+    let err =
+      apply_into(&dir, &desired, uid, gid, true, None, &mut pending)
+        .unwrap_err();
+    assert!(
+      format!("{err:#}").contains("stale temp file"),
+      "{err:#}"
+    );
+    assert_eq!(
+      std::fs::read_to_string(root.join("d/a.txt")).unwrap(),
+      "a"
+    );
+    assert!(pending.found_contents());
+    assert!(!pending.wrote_contents());
 
     std::fs::remove_dir_all(&root).unwrap();
   }

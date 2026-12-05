@@ -107,10 +107,10 @@ async fn auto_shutdown_counts_from_the_first_ready_mount() {
       tokio::time::timeout(DELAY * 100, timer).await.ok()?;
     Some((start.elapsed().as_secs(), since))
   };
-  let first = "since the first mount became ready, and Periphery did not become healthy";
+  let first = "since the first mount became ready or left files after an error, and Periphery did not become healthy";
   let all = "since all mounts became ready";
 
-  // No mount is ready: nothing to clear.
+  // No mount is ready, and no pass with an error left files.
   let mut timer =
     Box::pin(auto_shutdown_timer(Some(DELAY), pending(), pending()));
   assert_eq!(fired(&mut timer).await, None);

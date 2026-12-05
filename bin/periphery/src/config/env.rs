@@ -21,9 +21,10 @@ use mogh_config::{EnvSource, LoaderDebug, LoaderEnv};
 /// `CICADA_EXTEND_CONFIG_ARRAYS`). No config path by default (the
 /// defaults, with the environment; the images set `/config`), and a
 /// `cicada:` source is refused (D15, see
-/// [super::load_periphery_config]). `CICADA_LOGGING_LEVEL`, read
-/// before the config files too, makes the loading print which files
-/// and variables (by name only) it loads at `debug` or `trace`.
+/// [super::load_periphery_config_reporting]).
+/// `CICADA_LOGGING_LEVEL`, read before the config files too, makes
+/// the loading print which files and variables (by name only) it
+/// loads at `debug` or `trace`.
 pub(super) fn loader_env() -> LoaderEnv {
   LoaderEnv::new("CICADA_").debug(LoaderDebug::LoggingLevel)
 }

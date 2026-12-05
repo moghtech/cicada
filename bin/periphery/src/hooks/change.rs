@@ -3,11 +3,12 @@
 
 use std::{
   collections::HashSet,
+  ffi::OsStr,
   fmt,
   path::{Path, PathBuf},
 };
 
-use crate::filesystem::safe::WriteOutcome;
+use crate::filesystem::safe::{Dir, Kind, WriteOutcome};
 
 /// The changes made to a mount's target since the hooks last heard
 /// of it, recorded by the writers (env file, secret directory, tmpfs
@@ -44,6 +45,13 @@ pub struct SyncChanges {
   /// `true` if a sync made the target itself: a Kubernetes object
   /// that was not there ([SyncChanges::made_target]).
   made: bool,
+  /// `true` if a write put contents in a file of the target after the
+  /// last report of the changes ([SyncChanges::wrote_contents]).
+  wrote_contents: bool,
+  /// The target-relative paths of the files with contents that a pass
+  /// found and kept, after the last report of the changes
+  /// ([SyncChanges::found_contents]).
+  found_paths: HashSet<PathBuf>,
 }
 
 impl SyncChanges {
@@ -60,17 +68,85 @@ impl SyncChanges {
     let before = !self.written_paths.contains(path);
     match outcome {
       WriteOutcome::Unchanged => {
-        self.held_contents |= before && wanted_len > 0
+        self.held_contents |= before && wanted_len > 0;
+        if before && wanted_len > 0 {
+          self.found_paths.insert(path.to_path_buf());
+        }
       }
       WriteOutcome::Created => {
         self.written += 1;
+        self.wrote_contents |= wanted_len > 0;
+        self.found_paths.remove(path);
         self.written_paths.insert(path.to_path_buf());
       }
       WriteOutcome::Replaced { previous_empty } => {
         self.written += 1;
+        self.wrote_contents |= wanted_len > 0;
         self.held_contents |= before && !previous_empty;
+        self.found_paths.remove(path);
         self.written_paths.insert(path.to_path_buf());
       }
+    }
+  }
+
+  /// Tells if a write put contents in a file of the target (a key of
+  /// a Kubernetes object) after the last report of the changes. A
+  /// directory that a sync made, a file that a sync made empty, and a
+  /// removal do not count.
+  pub fn wrote_contents(&self) -> bool {
+    self.wrote_contents
+  }
+
+  /// Tells if a file of the target has contents that a pass found and
+  /// kept after the last report of the changes. No write of this
+  /// Periphery recorded these contents: for example, a previous start
+  /// wrote them and then stopped with no clear. The pass did not
+  /// change the file, or it wrote the same contents again
+  /// ([WriteOutcome::Unchanged]).
+  ///
+  /// A file that a pass removed does not count. A file that a pass
+  /// wrote does not count: [SyncChanges::wrote_contents] tells about
+  /// it. A write that stops with an error can make the file empty.
+  /// Because of this, a file stops to count when a pass starts to
+  /// write it ([SyncChanges::writing]). If the write stops with an
+  /// error and the file has contents after it, the file counts again
+  /// ([SyncChanges::write_stopped]).
+  pub fn found_contents(&self) -> bool {
+    !self.found_paths.is_empty()
+  }
+
+  /// Records that a pass starts to write the file at `path` (relative
+  /// to the target). From this point, the contents that the pass
+  /// found in the file do not count ([SyncChanges::found_contents]).
+  /// A write that stops with an error can make the file empty. The
+  /// write records its result ([SyncChanges::record]), or its error
+  /// ([SyncChanges::write_stopped]).
+  pub fn writing(&mut self, path: &Path) {
+    self.found_paths.remove(path);
+  }
+
+  /// Records the file at `path` (relative to the target) after its
+  /// write stopped with an error. The file has the name `name` in
+  /// `dir`. If it is a regular file with contents after the error, it
+  /// counts ([SyncChanges::found_contents]).
+  ///
+  /// A write can stop before it changes the file: for example, it
+  /// cannot open the file, or a replace cannot write its staging
+  /// file. The file then keeps its contents. A write can also stop
+  /// after it wrote the file, when it cannot set the owner. A write
+  /// that stops while it changes the file makes the file empty, and
+  /// an empty file does not count.
+  pub fn write_stopped(
+    &mut self,
+    dir: &Dir,
+    name: &OsStr,
+    path: &Path,
+  ) {
+    if dir
+      .stat(name)
+      .is_ok_and(|stat| stat.kind == Kind::File && stat.size > 0)
+    {
+      self.found_paths.insert(path.to_path_buf());
     }
   }
 
@@ -83,8 +159,11 @@ impl SyncChanges {
   /// The entry at `path` looked at and kept, with the size of a
   /// regular file (0 for anything else).
   pub fn seen(&mut self, path: &Path, size: u64) {
-    self.held_contents |=
-      size > 0 && !self.written_paths.contains(path);
+    let found = size > 0 && !self.written_paths.contains(path);
+    self.held_contents |= found;
+    if found {
+      self.found_paths.insert(path.to_path_buf());
+    }
   }
 
   /// The entry at `path` removed, knowing whether it held contents
@@ -94,6 +173,7 @@ impl SyncChanges {
     self.removed += 1;
     self.held_contents |=
       held_contents && !self.written_paths.contains(path);
+    self.found_paths.retain(|found| !found.starts_with(path));
   }
 
   /// Whether periphery wrote the entry at `path` (relative to the
@@ -150,6 +230,18 @@ impl SyncChanges {
     self.moved += other.moved;
     self.held_contents |= other.held_contents;
     self.made |= other.made;
+    self.wrote_contents |= other.wrote_contents;
+    // What `other` wrote is not found any more, and what it found
+    // after a write of these is no contents from before.
+    for path in &other.written_paths {
+      self.found_paths.remove(path);
+    }
+    self.found_paths.extend(
+      other
+        .found_paths
+        .into_iter()
+        .filter(|path| !self.written_paths.contains(path)),
+    );
     self.written_paths.extend(other.written_paths);
     self.moved_paths.extend(other.moved_paths);
   }
@@ -307,6 +399,181 @@ mod tests {
     pending.record(Path::new("a"), REWRITTEN, 3);
     assert!(pending.held_contents);
     assert_eq!(pending.written, 2);
+  }
+
+  /// Only a write that put contents in a file counts. Contents that
+  /// were in the file before, a directory, an empty file, a removal,
+  /// and a move do not.
+  #[test]
+  fn only_a_write_with_contents_wrote_contents() {
+    for (outcome, len, wrote) in [
+      (WriteOutcome::Created, 3, true),
+      (REFILLED, 3, true),
+      (REWRITTEN, 3, true),
+      (WriteOutcome::Created, 0, false),
+      (REWRITTEN, 0, false),
+      (WriteOutcome::Unchanged, 3, false),
+    ] {
+      assert_eq!(
+        changes(&[(outcome, len)]).wrote_contents(),
+        wrote,
+        "{outcome:?}, {len} bytes"
+      );
+    }
+    let mut other = SyncChanges::default();
+    other.created(Path::new("d"));
+    other.remove_entry(Path::new("a"), true);
+    other.moved_to(Path::new("b"));
+    other.seen(Path::new("c"), 7);
+    assert_eq!(other.changed(), 3);
+    assert!(!other.wrote_contents());
+    // The flag stays until the changes are reported.
+    other.merge(changes(&[(WriteOutcome::Created, 3)]));
+    other.record(Path::new("e"), WriteOutcome::Unchanged, 3);
+    assert!(other.wrote_contents());
+  }
+
+  /// Contents that a pass found count while their file keeps them.
+  /// These files count: a file that a pass found and kept, and a file
+  /// in which a write put the same contents again. A file that a pass
+  /// removed, wrote, or started to write does not count. Also, the
+  /// contents that a write of this Periphery put in a file do not
+  /// count: [SyncChanges::wrote_contents] tells about them. The
+  /// conditions that start the change hooks do not change
+  /// ([SyncChanges::held_contents]).
+  #[test]
+  fn found_contents_count_while_the_file_keeps_them() {
+    let a = Path::new("a");
+    let found = |steps: &dyn Fn(&mut SyncChanges)| {
+      let mut changes = SyncChanges::default();
+      steps(&mut changes);
+      (changes.found_contents(), changes.held_contents)
+    };
+
+    // Found and kept, or written again with the same contents.
+    assert_eq!(found(&|c| c.seen(a, 3)), (true, true));
+    assert_eq!(
+      found(&|c| c.record(a, WriteOutcome::Unchanged, 3)),
+      (true, true)
+    );
+    assert_eq!(
+      found(&|c| {
+        c.seen(a, 3);
+        c.writing(a);
+        c.record(a, WriteOutcome::Unchanged, 3);
+      }),
+      (true, true)
+    );
+    // Empty files.
+    assert_eq!(found(&|c| c.seen(a, 0)), (false, false));
+    assert_eq!(
+      found(&|c| c.record(a, WriteOutcome::Unchanged, 0)),
+      (false, false)
+    );
+
+    // A write that started: it can stop part way, which makes the
+    // file empty.
+    assert_eq!(
+      found(&|c| {
+        c.seen(a, 3);
+        c.writing(a);
+      }),
+      (false, true)
+    );
+    // Contents that a write changed, also to no contents.
+    for len in [3, 0] {
+      let mut changes = SyncChanges::default();
+      changes.seen(a, 3);
+      changes.writing(a);
+      changes.record(a, REWRITTEN, len);
+      assert!(!changes.found_contents(), "{len} bytes");
+      assert!(changes.held_contents);
+      assert_eq!(changes.wrote_contents(), len > 0);
+    }
+    // The write of a single file target records its result, with no
+    // call of `writing` before it.
+    for outcome in [REWRITTEN, WriteOutcome::Created] {
+      assert_eq!(
+        found(&|c| {
+          c.record(a, WriteOutcome::Unchanged, 3);
+          c.record(a, outcome, 0);
+        }),
+        (false, true),
+        "{outcome:?}"
+      );
+    }
+    // Removed: the file itself, or a directory with the file.
+    assert_eq!(
+      found(&|c| {
+        c.seen(a, 3);
+        c.remove_entry(a, true);
+      }),
+      (false, true)
+    );
+    assert_eq!(
+      found(&|c| {
+        c.seen(Path::new("d/a"), 3);
+        c.seen(Path::new("da"), 3);
+        c.remove_entry(Path::new("d"), true);
+      }),
+      (true, true)
+    );
+    assert_eq!(
+      found(&|c| {
+        c.seen(Path::new("d/a"), 3);
+        c.remove_entry(Path::new("d"), true);
+      }),
+      (false, true)
+    );
+    // A removal of a file with contents is no file that stays.
+    assert_eq!(found(&|c| c.remove_entry(a, true)), (false, true));
+
+    // The contents of a write of this Periphery, which a subsequent
+    // pass finds.
+    let mut own = changes(&[(WriteOutcome::Created, 3)]);
+    own.seen(Path::new("0"), 3);
+    own.record(Path::new("0"), WriteOutcome::Unchanged, 3);
+    assert!(!own.found_contents());
+    assert!(own.wrote_contents());
+
+    // What a prune found, merged with a write that came after it.
+    let mut pruned = SyncChanges::default();
+    pruned.seen(Path::new("0"), 3);
+    pruned.seen(Path::new("1"), 3);
+    pruned.merge(changes(&[(REWRITTEN, 3)]));
+    assert!(pruned.found_contents());
+    pruned.merge(changes(&[(REWRITTEN, 3), (REWRITTEN, 3)]));
+    assert!(!pruned.found_contents());
+  }
+
+  /// After a write stopped with an error, a file counts if it has
+  /// contents ([SyncChanges::write_stopped]). The write can stop
+  /// before it changes the file, and the file then keeps the contents
+  /// that the pass found. An empty file, a file that is not there, a
+  /// symbolic link, and a directory do not count.
+  #[test]
+  fn a_file_counts_after_a_stopped_write_while_it_has_contents() {
+    let root = crate::tests::util::temp_root("write-stopped");
+    let dir = Dir::open(&root).unwrap();
+    std::fs::write(root.join("kept"), "abc").unwrap();
+    std::fs::write(root.join("empty"), "").unwrap();
+    std::os::unix::fs::symlink(root.join("kept"), root.join("link"))
+      .unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    let counts = |name: &str| {
+      let mut changes = SyncChanges::default();
+      changes.seen(Path::new(name), 3);
+      changes.writing(Path::new(name));
+      changes.write_stopped(&dir, OsStr::new(name), Path::new(name));
+      changes.found_contents()
+    };
+
+    assert!(counts("kept"));
+    for name in ["empty", "gone", "link", "dir"] {
+      assert!(!counts(name), "{name}");
+    }
+
+    std::fs::remove_dir_all(&root).unwrap();
   }
 
   #[test]

@@ -207,6 +207,7 @@ pub fn mount(
       kind: options.format.label(),
       name: &options.name,
       mount: &mount_ref,
+      clear_on_shutdown: options.clear_on_shutdown,
     },
     options.transport,
     options.sync_interval,
@@ -410,7 +411,7 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
 /// filesystem mount. An env file must be in a directory on a tmpfs
 /// ([tmpfs::ensure_ram_parent]). A secret directory that is not on a
 /// tmpfs gets a tmpfs of its own, but only at the first write
-/// ([write]), after Cicada served the mount: the start covers no
+/// ([fn@write]), after Cicada served the mount: the start covers no
 /// directory with a tmpfs (refer to [Step]). Periphery writes no
 /// secret to a disk.
 ///
@@ -449,7 +450,7 @@ pub(crate) fn ensure_target(
 enum Step {
   /// The start of the mount ([ensure_target]): no tmpfs is mounted.
   Start,
-  /// A write, after Cicada served the mount ([write]): a secret
+  /// A write, after Cicada served the mount ([fn@write]): a secret
   /// directory that is not on a tmpfs gets one.
   Write,
 }
@@ -731,6 +732,15 @@ fn write(
         gid,
         options.file_mode,
       )
+      // A write that stops with an error can keep the contents of the
+      // file: they stay on this host while the mount is tried again.
+      .inspect_err(|_| {
+        changes.write_stopped(
+          &target.parent,
+          &target.name,
+          Path::new(""),
+        )
+      })
       .with_context(|| format!("Failed to write {mountpoint:?}"))?;
       changes.record(Path::new(""), outcome, env_file.len());
       // Each sync makes sure of the record: the write can make a
@@ -886,6 +896,7 @@ fn mount_kubernetes(
       kind: options.format.label(),
       name: &options.name,
       mount: &mount_ref,
+      clear_on_shutdown: options.clear_on_shutdown,
     },
     options.transport,
     options.sync_interval,
@@ -1544,6 +1555,9 @@ fn write_dir_into(
     if !present.contains(&file.name) {
       ensure_writable(&mut hold, dir, mountpoint)?;
     }
+    // What the prune found in the file counts no more: a write that
+    // stops part way leaves it empty.
+    changes.writing(Path::new(&file.name));
     let outcome = write_preserving_inode(
       dir,
       &file.name,
@@ -1552,6 +1566,11 @@ fn write_dir_into(
       gid,
       file_mode,
     )
+    // A write that stops before it changes the file keeps its
+    // contents, and they count again.
+    .inspect_err(|_| {
+      changes.write_stopped(dir, &file.name, Path::new(&file.name))
+    })
     .with_context(|| format!("Failed to write {:?}", file.name))?;
     changes.record(Path::new(&file.name), outcome, file.value.len());
   }
@@ -2605,6 +2624,51 @@ mod tests {
     crate::tests::util::remove_tree(&root).unwrap();
   }
 
+  /// A previous start wrote the env file, and the file has two names
+  /// (a hard link). Because of this, it is not the file of the mount,
+  /// and the write replaces its name through a staging file. A
+  /// directory with the name of the staging file stops the write
+  /// before it changes the file. The file keeps its contents, and it
+  /// counts ([SyncChanges::write_stopped]): the contents stay on this
+  /// host while Periphery tries the mount again.
+  #[test]
+  fn an_env_file_that_a_stopped_write_keeps_counts() {
+    let root = temp_root("env-file-kept");
+    let file = root.join("app.env");
+    std::fs::write(&file, "A=0\n").unwrap();
+    std::fs::hard_link(&file, root.join("app.env.link")).unwrap();
+    std::fs::create_dir(root.join(".app.env.cicada-sync")).unwrap();
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind=file|mount={}",
+          file.display()
+        ))
+        .unwrap(),
+      ));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    let mut changes = SyncChanges::default();
+    let err = write(
+      options,
+      &Content::EnvFile(Zeroizing::new(String::from("A=1\n"))),
+      uid,
+      gid,
+      &mut changes,
+    )
+    .unwrap_err();
+    assert!(
+      format!("{err:#}").contains("stale temp file"),
+      "{err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "A=0\n");
+    assert!(changes.found_contents());
+    assert!(!changes.wrote_contents());
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
   /// An env file that is not in the mount root, where the operator
   /// has a symbolic link: the start of the mount refuses it for good,
   /// and so does each pass. The link and the file at its end stay as
@@ -2857,6 +2921,106 @@ mod tests {
     assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
     assert_eq!(std::fs::read_to_string(&site).unwrap(), "server {}");
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 1);
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// Root or `CAP_SYS_ADMIN` is necessary: start the test as root, or
+  /// in a user namespace
+  /// (`unshare -rm <test binary> --ignored --exact ...`). The test
+  /// uses a secret directory on a full tmpfs, with a file that a
+  /// previous start wrote and did not clear. The tmpfs can contain
+  /// 8 KiB. The directory is adjacent to the test binary.
+  ///
+  /// A pass finds the file with the same value, and keeps it. A new
+  /// secret is too large for the tmpfs, and the pass stops: the file
+  /// counts ([SyncChanges::found_contents]). The subsequent pass
+  /// writes a value that is too large into the file. The write stops,
+  /// and the file is empty: it does not count.
+  ///
+  /// In the last pass, the file has two names (a hard link). Because
+  /// of this, the write replaces its name through a staging file. The
+  /// staging file is too large for the tmpfs, and the write stops
+  /// before it changes the file. The file keeps its value, and it
+  /// counts again ([SyncChanges::write_stopped]).
+  #[test]
+  #[ignore]
+  fn a_found_file_counts_while_a_full_tmpfs_keeps_it() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-env-full-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let path = std::ffi::CString::new(
+      base.clone().into_os_string().into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+      unsafe {
+        libc::mount(
+          c"tmpfs".as_ptr(),
+          path.as_ptr(),
+          c"tmpfs".as_ptr(),
+          0,
+          c"size=8k".as_ptr() as *const libc::c_void,
+        )
+      },
+      0,
+      "{}",
+      std::io::Error::last_os_error()
+    );
+    let mountpoint = base.join("app");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let small = mountpoint.join("A_SMALL");
+    let (uid, gid) = crate::options::owner(None, None);
+    let big = "x".repeat(20_000);
+    let pass = |secrets: &[(&str, &str)]| {
+      let mut changes = SyncChanges::default();
+      let error = write_dir_into(
+        &Dir::open(&mountpoint).unwrap(),
+        &mountpoint,
+        &files(secrets),
+        uid,
+        gid,
+        0o400,
+        &mut changes,
+      )
+      .unwrap_err();
+      assert!(
+        format!("{error:#}").contains("os error 28"),
+        "{error:#}"
+      );
+      changes
+    };
+
+    std::fs::write(&small, "small-value").unwrap();
+    let changes =
+      pass(&[("A_SMALL", "small-value"), ("B_BIG", &big)]);
+    assert!(changes.found_contents());
+    assert!(!changes.wrote_contents());
+    assert_eq!(
+      std::fs::read_to_string(&small).unwrap(),
+      "small-value"
+    );
+    assert!(!mountpoint.join("B_BIG").exists());
+
+    let changes = pass(&[("A_SMALL", &big)]);
+    assert!(!changes.found_contents());
+    assert!(!changes.wrote_contents());
+    assert_eq!(std::fs::read_to_string(&small).unwrap(), "");
+
+    std::fs::write(&small, "small-value").unwrap();
+    std::fs::hard_link(&small, base.join("A_LINK")).unwrap();
+    let changes = pass(&[("A_SMALL", &big)]);
+    assert!(changes.found_contents());
+    assert!(!changes.wrote_contents());
+    assert_eq!(
+      std::fs::read_to_string(&small).unwrap(),
+      "small-value"
+    );
+
+    assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
     std::fs::remove_dir_all(&base).unwrap();
   }
 

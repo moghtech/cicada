@@ -620,7 +620,17 @@ impl<'a> Syncer<'a> {
             &node,
             self.uid,
             self.gid,
-          )?;
+          )
+          // A write that stops with an error can keep the contents
+          // of the file: they stay on this host while the mount is
+          // tried again.
+          .inspect_err(|_| {
+            changes.write_stopped(
+              &target.parent,
+              &target.name,
+              Path::new(""),
+            )
+          })?;
           changes.record(
             Path::new(""),
             outcome,
@@ -1180,6 +1190,54 @@ mod tests {
       assert!(super::super::clear::clear(&second));
       assert_eq!(read(&second), "");
     }
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// A previous start wrote the file target, and the file has two
+  /// names (a hard link). Because of this, it is not the file of the
+  /// mount, and the write replaces its name through a staging file. A
+  /// directory with the name of the staging file stops the write
+  /// before it changes the file. The file keeps its contents, and it
+  /// counts ([SyncChanges::write_stopped]).
+  #[test]
+  fn a_file_target_that_a_stopped_write_keeps_counts() {
+    let base = temp_root("kept-file-target");
+    if !on_tmpfs(Dir::open(&base).unwrap().as_file()).unwrap() {
+      eprintln!(
+        "the temp dir is no tmpfs, which a file target needs"
+      );
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let mountpoint = base.join("leaf.pem");
+    std::fs::write(&mountpoint, "previous").unwrap();
+    std::fs::hard_link(&mountpoint, base.join("leaf.pem.link"))
+      .unwrap();
+    std::fs::create_dir(base.join(".leaf.pem.cicada-sync")).unwrap();
+    let options = FilesystemMountOptions {
+      rw: false,
+      ..options(mountpoint.clone())
+    };
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let node = || remote(file(0o600, "from cicada"), 2);
+
+    let mut changes = SyncChanges::default();
+    let err = Syncer::new(&options, uid, gid)
+      .sync_with(&mut ServedFile(&node, Vec::new()), &mut changes)
+      .err()
+      .expect("the staging directory stops the write");
+    assert!(
+      format!("{err:#}").contains("stale temp file"),
+      "{err:#}"
+    );
+    assert_eq!(
+      std::fs::read_to_string(&mountpoint).unwrap(),
+      "previous"
+    );
+    assert!(changes.found_contents());
+    assert!(!changes.wrote_contents());
 
     crate::tests::util::remove_tree(&base).unwrap();
   }

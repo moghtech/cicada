@@ -20,13 +20,40 @@ use crate::{
 /// A fresh, empty directory for one test: `cicada-<name>-<pid>` in
 /// the temp dir, emptied first (a run that failed leaves its own
 /// behind). Tests run in parallel, so `name` must be unique across
-/// the crate: callers prefix it with their module.
+/// the crate: callers prefix it with their module. A [TestDir]
+/// removes the directory at the end of the test.
 pub fn temp_root(name: &str) -> PathBuf {
   let root =
     temp_base().join(format!("cicada-{name}-{}", std::process::id()));
   let _ = remove_tree(&root);
   std::fs::create_dir_all(&root).unwrap();
   root
+}
+
+/// A directory from [temp_root] that this value removes when it
+/// drops. A test that stops with a panic also drops its values, and
+/// the value removes the directory.
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+  /// Makes the directory from [temp_root] for `name`.
+  pub fn new(name: &str) -> TestDir {
+    TestDir(temp_root(name))
+  }
+}
+
+impl std::ops::Deref for TestDir {
+  type Target = Path;
+
+  fn deref(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for TestDir {
+  fn drop(&mut self) {
+    let _ = remove_tree(&self.0);
+  }
 }
 
 /// Gets the directory for the directories of [temp_root]. Periphery

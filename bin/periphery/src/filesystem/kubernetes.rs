@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// File contents already read, keyed by node id (see
-/// [crate::filesystem::tmpfs::sync::fetch::ContentCache], whose
+/// `crate::filesystem::tmpfs::sync::fetch::ContentCache`, whose
 /// rules these are), and the names warned about once.
 #[derive(Default)]
 struct Cache {
@@ -133,6 +133,7 @@ pub fn mount(
       kind: "kubernetes",
       name: &options.name,
       mount: &mount_ref,
+      clear_on_shutdown: options.clear_on_shutdown,
     },
     options.transport,
     options.sync_interval,
