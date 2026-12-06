@@ -296,6 +296,10 @@ describe("DevicePage post-quantum keys", () => {
       "Post-quantum enrolled",
       "Not post-quantum enrolled",
     ]);
+    // Only the enrolled key has a fingerprint to copy.
+    expect(
+      screen.getAllByRole("button", { name: "Copy post-quantum fingerprint" }),
+    ).toHaveLength(1);
     // Still the saved key's, given with its fingerprint.
     fireEvent.change(keyInputs()[1], {
       target: { value: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
@@ -303,6 +307,33 @@ describe("DevicePage post-quantum keys", () => {
     expect(
       screen.getAllByTestId("post-quantum-status").map((s) => s.textContent),
     ).toEqual(["Post-quantum enrolled", "Not post-quantum enrolled"]);
+  });
+
+  it("copies the fingerprint of an enrolled key", async () => {
+    // The clipboard exists only in a secure context.
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window, "isSecureContext", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      member("device:read", "device:credential");
+      serve(TWO_KEYS);
+      await renderPage();
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Copy post-quantum fingerprint",
+        }),
+      );
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(FINGERPRINT));
+    } finally {
+      delete (window as { isSecureContext?: boolean }).isSecureContext;
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
   });
 
   it("saves a key with its fingerprint, which enrolls it", async () => {

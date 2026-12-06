@@ -540,6 +540,9 @@ describe("OnboardingKeyPage config", () => {
     expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
       /^Post-quantum enrolled$/,
     );
+    expect(
+      screen.getByRole("button", { name: "Copy post-quantum fingerprint" }),
+    ).toBeVisible();
     fireEvent.change(input, {
       target: { value: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
     });
@@ -564,6 +567,10 @@ describe("OnboardingKeyPage config", () => {
     expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
       /^Not post-quantum enrolled$/,
     );
+    // No fingerprint to copy.
+    expect(
+      screen.queryByRole("button", { name: "Copy post-quantum fingerprint" }),
+    ).toBeNull();
     fireEvent.change(screen.getByLabelText("Public key"), {
       target: { value: `${PUBLIC}.x` },
     });

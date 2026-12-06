@@ -202,6 +202,14 @@ describe("OnboardingKeysPage post-quantum keys", () => {
     );
     expect(await status("loose")).toBeNull();
     expect(within(await rowOf("loose")).getByText("Key pair")).toBeVisible();
+    // Only the enrolled key has a fingerprint to copy.
+    const copy = async (name: string) =>
+      within(await rowOf(name)).queryByRole("button", {
+        name: "Copy post-quantum fingerprint",
+      });
+    expect(await copy("runners")).toBeVisible();
+    expect(await copy("mixed")).toBeNull();
+    expect(await copy("loose")).toBeNull();
   });
 });
 

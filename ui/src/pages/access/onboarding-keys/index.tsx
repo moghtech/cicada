@@ -5,13 +5,12 @@ import {
   Page,
   CidrWhitelistInput,
   ExpiresIn,
-  PostQuantumStatus,
 } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
 import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
-import { postQuantumLabel } from "@/lib/signing-key";
+import { PostQuantumEnrollment } from "@/components/post-quantum-enrollment";
 import { Types } from "cicada_client";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
@@ -92,9 +91,9 @@ export default function OnboardingKeysPage() {
                       which Core tells with onboarding_key:read (the
                       public key and its fingerprint cleared without). */}
                   {row.original.public_key && (
-                    <PostQuantumStatus fingerprint={row.original.post_quantum}>
-                      {postQuantumLabel(row.original.post_quantum)}
-                    </PostQuantumStatus>
+                    <PostQuantumEnrollment
+                      fingerprint={row.original.post_quantum}
+                    />
                   )}
                 </Group>
               ),
