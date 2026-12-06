@@ -1849,8 +1849,8 @@ impl AuthImpl for CicadaAuthImpl {
   /// `signed_request_post_quantum_signatures` (default `enrolled`):
   /// for every credential which signs requests, users' signing keys
   /// ([signing_key::find_verify_signing_key], and the auth server's
-  /// own create: whether a generated key is stored enrolled) as well
-  /// as device, onboarding and recovery keys
+  /// own create: whether a public key without its fingerprint is
+  /// rejected) as well as device, onboarding and recovery keys
   /// ([middleware::get_client_from_auth]).
   fn signing_key_post_quantum_signatures(
     &self,
@@ -1933,9 +1933,9 @@ impl AuthImpl for CicadaAuthImpl {
   /// name and whitelist, and normalized the public key, an Ed25519
   /// key, or generated the pair). `post_quantum` is the fingerprint
   /// of its ML-DSA-65 key where it was registered with one (or the
-  /// auth server generated it while only enrolled keys are taken):
-  /// stored with it, the key is enrolled from the start. Unique among every credential's
-  /// public key (the `credential_public_keys` registry: 409).
+  /// auth server generated the pair): stored with it, the key is
+  /// enrolled from the start. Unique among every credential's public
+  /// key (the `credential_public_keys` registry: 409).
   /// Workload users are refused (403) here as well as by the auth
   /// server: they only act through the short lived tokens of their
   /// exchanges.

@@ -164,6 +164,7 @@ A key is **enrolled** for post-quantum signatures when Cicada holds the fingerpr
 
 - The key signs its first request with both keys. Cicada then writes an `Update` record (`EnrollPostQuantumKey`) to the [audit log](../access-control/audit-logs.md).
 - You add the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../integrations/api.md#signing-keys)).
+- Cicada makes the key. For a signing key in the UI, this is the default.
 
 Periphery, the [application loader](../delivery/application-loader.md), the [Terraform provider](../integrations/terraform.md), and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
 
@@ -187,10 +188,11 @@ With `enrolled`, a key that is not enrolled authenticates with only its Ed25519 
 
 - A device key that you added without its fingerprint.
 - A signing key that you added with only its public key.
+- A signing key that you made in the UI when **Post-quantum enrolled** was off.
 
 The UI shows which keys are enrolled. When all keys in use are enrolled, set `required`. Cicada then accepts only enrolled keys. If a key becomes enrolled while the websocket of its device is open, Cicada examines the websocket again in less than one minute.
 
-- More than one client can use the same signing key. When one of them signs with the two keys, all of them must sign with the two keys. Some clients sign with only the Ed25519 key, for example the TypeScript client in a runtime without ML-DSA-65, or a script. Give such a client a different signing key, or set `optional`.
+- More than one client can use the same signing key. When one of them signs with the two keys, all of them must sign with the two keys. Some clients sign with only the Ed25519 key, for example the TypeScript client in a runtime without ML-DSA-65, or a script. Give such a client a different signing key, or set `optional`. In the UI, turn off **Post-quantum enrolled** when you make this key.
 - Unless the setting is `optional`, Cicada closes a device websocket that started with only the Ed25519 signature when the key becomes enrolled.
 - Before you set `required`, make sure that all keys in use are enrolled. With `enrolled`, the first request of a key with the two signatures enrolls the key. With `required`, Cicada rejects with `400` a key that you add without its fingerprint.
 - `init_admin_signing_key` also accepts `<public key>.<fingerprint>`, and Cicada then makes the key enrolled. With `required`, Cicada rejects a key without the fingerprint at startup. Cicada then does not make the admin user or the key, and writes the cause to the log.

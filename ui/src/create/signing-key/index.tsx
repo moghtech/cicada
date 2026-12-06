@@ -14,7 +14,9 @@ import { expiresTimestamp, restoredExpiresDraft } from "@/lib/expires";
 import { useInvalidate } from "@/lib/hooks";
 import {
   draftPublicKey,
+  ENROLLED_LABEL,
   KEY_HINTS,
+  newSigningKeyRequest,
   signingKeySnippet,
   type SnippetKind,
 } from "@/lib/signing-key";
@@ -25,6 +27,7 @@ import {
   Group,
   SegmentedControl,
   Stack,
+  Switch,
   Text,
   Textarea,
 } from "@mantine/core";
@@ -33,6 +36,7 @@ import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { useState } from "react";
 import { MoghAuth } from "cicada_client";
+import { generateSigningKey } from "mogh_auth_client";
 import {
   CREDENTIAL_BASICS,
   CREDENTIAL_EXPIRES_OPTIONS,
@@ -40,17 +44,28 @@ import {
   type CredentialBasics,
 } from "../credential-fields";
 
-type SigningKeyDraft = CredentialBasics & { public_key: string };
+type SigningKeyDraft = CredentialBasics & {
+  public_key: string;
+  /** Without a public key: Core makes the pair and stores it
+   * enrolled, or the browser makes it and Core gets the public key
+   * alone (`newSigningKeyRequest`). */
+  enrolled: boolean;
+};
 
-const EMPTY_DRAFT: SigningKeyDraft = { ...CREDENTIAL_BASICS, public_key: "" };
+const EMPTY_DRAFT: SigningKeyDraft = {
+  ...CREDENTIAL_BASICS,
+  public_key: "",
+  enrolled: true,
+};
 
 /** Create a signing key over the auth api: a key pair whose public
  * key Core keeps, the private key signing each request. A public key
  * followed by the fingerprint of its post-quantum key
- * (`<public key>.<fingerprint>`) registers the key enrolled. Core
- * needs a recent login for it (the auth api's reauthentication prompt
- * otherwise: the login page and back), so the form keeps its draft.
- * No Shift+N: the api key form next to it has that. */
+ * (`<public key>.<fingerprint>`) registers the key enrolled. Without
+ * one a new pair is made, enrolled by default ([ENROLLED_LABEL]).
+ * Core needs a recent login for it (the auth api's reauthentication
+ * prompt otherwise: the login page and back), so the form keeps its
+ * draft. No Shift+N: the api key form next to it has that. */
 export default function CreateSigningKey() {
   return (
     <CreateDraftPopover
@@ -68,7 +83,7 @@ export default function CreateSigningKey() {
 
 /** What the form shows once the key exists. */
 interface Created {
-  /** Only when Core generated the pair: shown this once. */
+  /** Only when Core or the browser made the pair: shown this once. */
   private_key?: string;
 }
 
@@ -83,27 +98,37 @@ function CreateSigningKeyForm({
 }) {
   const inv = useInvalidate();
   const [created, setCreated] = useState<Created | null>(null);
-  // A generated private key lives on in `created` for the display
-  // only: useManageAuth forgets a settled request, so the mutation
-  // (and the query client's cache) let go of it at once.
-  const { mutate, isPending } = useManageAuth("CreateSigningKey", {
-    onSuccess: (response: MoghAuth.Types.CreateSigningKeyResponse) => {
+  // A new private key lives on in `created` for the display only:
+  // useManageAuth forgets a settled request, so the mutation (and the
+  // query client's cache) let go of it at once. The answer is taken
+  // after `mutateAsync`, where the private key of a pair the browser
+  // made is too (the request doesn't carry it).
+  const { mutateAsync, isPending } = useManageAuth("CreateSigningKey", {
+    onSuccess: () => {
       notifications.show({
         message: "Created signing key.",
         color: "green",
       });
       inv(["ListSigningKeys"], ["GetCounts"]);
       setDraft(EMPTY_DRAFT);
-      setCreated({ private_key: response.private_key || undefined });
     },
   });
+  const initialPublicKey = draftPublicKey(
+    draft.public_key,
+    KEY_HINTS.signingKey,
+  );
+  // The switch only decides for a new pair: a given public key is
+  // enrolled when it carries its fingerprint.
+  const [newPair, setNewPair] = useState(!initialPublicKey.trim());
   const form = useForm<SigningKeyDraft>({
     mode: "uncontrolled",
     // The draft keeps the public key once it is one (`draftPublicKey`):
     // a private key pasted in its place never reaches localStorage.
     initialValues: {
       ...restoredExpiresDraft(EMPTY_DRAFT, draft, CREDENTIAL_EXPIRES_OPTIONS),
-      public_key: draftPublicKey(draft.public_key, KEY_HINTS.signingKey),
+      public_key: initialPublicKey,
+      // Only `false` turns it off: anything else is the default.
+      enrolled: draft.enrolled !== false,
     },
     validateInputOnChange: ["public_key"],
     validate: {
@@ -113,11 +138,13 @@ function CreateSigningKeyForm({
       public_key: (public_key: string) =>
         publicKeyError(public_key, KEY_HINTS.signingKey),
     },
-    onValuesChange: (values) =>
+    onValuesChange: (values) => {
+      setNewPair(!values.public_key.trim());
       setDraft({
         ...values,
         public_key: draftPublicKey(values.public_key, KEY_HINTS.signingKey),
-      }),
+      });
+    },
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
@@ -137,13 +164,38 @@ function CreateSigningKeyForm({
         <form
           {...props}
           onSubmit={form.onSubmit(
-            ({ name, expires, cidr_whitelist, public_key }) =>
-              mutate({
-                name,
-                expires: expiresTimestamp(expires),
-                cidr_whitelist,
-                public_key: publicKeyValue(public_key),
-              }),
+            async ({ name, expires, cidr_whitelist, public_key, enrolled }) => {
+              let request: Awaited<ReturnType<typeof newSigningKeyRequest>>;
+              try {
+                request = await newSigningKeyRequest({
+                  publicKey: publicKeyValue(public_key),
+                  enrolled,
+                  generate: generateSigningKey,
+                });
+              } catch (e) {
+                form.setFieldError(
+                  "enrolled",
+                  e instanceof Error ? e.message : String(e),
+                );
+                return;
+              }
+              try {
+                const response: MoghAuth.Types.CreateSigningKeyResponse =
+                  await mutateAsync({
+                    name,
+                    expires: expiresTimestamp(expires),
+                    cidr_whitelist,
+                    public_key: request.public_key,
+                  });
+                // The private key Core made, or the one the browser made.
+                setCreated({
+                  private_key: response.private_key || request.private_key,
+                });
+              } catch {
+                // useManageAuth showed the failure (or sent the user to
+                // log in again).
+              }
+            },
           )}
         />
       )}
@@ -156,7 +208,7 @@ function CreateSigningKeyForm({
       <Textarea
         {...form.getInputProps("public_key")}
         label="Public key"
-        description={`${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: Core generates the pair and shows the private key once.`}
+        description={`${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: a new pair is made, and its private key shown once.`}
         placeholder="MCowBQYDK2VwAyEA…(.<fingerprint>) or -----BEGIN PUBLIC KEY-----"
         autosize
         minRows={2}
@@ -164,6 +216,18 @@ function CreateSigningKeyForm({
         styles={{ input: { fontFamily: "monospace" } }}
         key={form.key("public_key")}
       />
+      {newPair && (
+        <Switch
+          {...form.getInputProps("enrolled", { type: "checkbox" })}
+          key={form.key("enrolled")}
+          label={ENROLLED_LABEL}
+          description={
+            form.getValues().enrolled
+              ? "Core makes the pair and keeps the fingerprint of its post-quantum key. By default it then only accepts requests signed with both keys, as Cicada's clients sign."
+              : "Your browser makes the pair, and Core gets the public key alone: for a client which signs with the Ed25519 key alone, eg. in a runtime without ML-DSA-65. Its first request signed with both keys enrolls it. Where Core only accepts enrolled keys, it refuses this one."
+          }
+        />
+      )}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
@@ -176,8 +240,8 @@ function CreateSigningKeyForm({
   );
 }
 
-/** The new key: the private key when Core generated it (never
- * retrievable again), and how a client uses it. */
+/** The new key: the private key when Core or the browser made the
+ * pair (never retrievable again), and how a client uses it. */
 function CreatedSigningKey({
   created,
   close,

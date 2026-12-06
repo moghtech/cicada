@@ -1,8 +1,11 @@
+import { generateSigningKey, signingKeys } from "mogh_auth_client";
 import { publicKeyError } from "mogh_ui";
 import { describe, expect, it } from "vitest";
 import {
+  BROWSER_KEY_PAIR_ERROR,
   draftPublicKey,
   KEY_HINTS,
+  newSigningKeyRequest,
   requiredPublicKeyError,
   signingKeySnippet,
 } from "./signing-key";
@@ -155,5 +158,85 @@ describe("draftPublicKey", () => {
     expect(draftPublicKey(PRIVATE, KEY_HINTS.signingKey)).toBe("");
     expect(draftPublicKey(PRIVATE_PEM, KEY_HINTS.device)).toBe("");
     expect(draftPublicKey("MCowBQYDK2Vw", KEY_HINTS.device)).toBe("");
+  });
+});
+
+describe("newSigningKeyRequest", () => {
+  /** A `generate` the request must not call. */
+  const notCalled = async () => {
+    throw new Error("No key pair is made when Core makes it or one is given");
+  };
+  const FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+
+  it("sends a given public key as it is, whether enrolled or not", async () => {
+    for (const enrolled of [true, false]) {
+      for (const publicKey of [PUBLIC, `${PUBLIC}.${FINGERPRINT}`]) {
+        expect(
+          await newSigningKeyRequest({
+            publicKey,
+            enrolled,
+            generate: notCalled,
+          }),
+        ).toEqual({ public_key: publicKey });
+      }
+    }
+  });
+
+  it("leaves the public key empty for Core to make an enrolled pair", async () => {
+    expect(
+      await newSigningKeyRequest({
+        publicKey: "",
+        enrolled: true,
+        generate: notCalled,
+      }),
+    ).toEqual({ public_key: "" });
+  });
+
+  it("makes a pair which is not enrolled in the browser, and sends its public key alone", async () => {
+    const request = await newSigningKeyRequest({
+      publicKey: "",
+      enrolled: false,
+      generate: generateSigningKey,
+    });
+    // Base64 spki der of an Ed25519 key, without `.<fingerprint>`.
+    expect(request.public_key).toMatch(/^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$/);
+    // The private key shown once is the one of that public key.
+    expect((await signingKeys(request.private_key!)).publicKey).toBe(
+      request.public_key,
+    );
+    // Also where the fingerprint is known (a runtime with ML-DSA-65).
+    expect(
+      await newSigningKeyRequest({
+        publicKey: "",
+        enrolled: false,
+        generate: async () => ({
+          privateKey: "private",
+          publicKey: "public",
+          postQuantumFingerprint: "fingerprint",
+          hybridPublicKey: "public.fingerprint",
+        }),
+      }),
+    ).toEqual({ public_key: "public", private_key: "private" });
+  });
+
+  it("says what to do where the browser can't make the pair", async () => {
+    const unsupported = new DOMException(
+      "Unrecognized algorithm name",
+      "NotSupportedError",
+    );
+    const error = await newSigningKeyRequest({
+      publicKey: "",
+      enrolled: false,
+      generate: async () => {
+        throw unsupported;
+      },
+    }).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(BROWSER_KEY_PAIR_ERROR);
+    expect((error as Error).cause).toBe(unsupported);
+    expect(BROWSER_KEY_PAIR_ERROR).toMatch(/https/);
+    expect(BROWSER_KEY_PAIR_ERROR).toMatch(
+      /openssl genpkey -algorithm ed25519 -out cicada\.key/,
+    );
   });
 });

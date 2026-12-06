@@ -2,14 +2,25 @@ import { installDomShims, renderApp } from "@/test/render";
 import { draftStorageKey } from "@/lib/drafts";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { signingKeys } from "mogh_auth_client";
 import { PUBLIC_KEY_FINGERPRINT_DESCRIPTION } from "mogh_ui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { CICADA_BASE_URL } from "@/lib/base-url";
+import { BROWSER_KEY_PAIR_ERROR, ENROLLED_LABEL } from "@/lib/signing-key";
 import CreateSigningKey from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   manage: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  generate: vi.fn<() => Promise<{ privateKey: string; publicKey: string }>>(),
 }));
 
 // mogh_ui's `useManageAuth` posts through the auth client.
@@ -19,6 +30,8 @@ vi.mock("mogh_auth_client", async (importOriginal) => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
   MoghAuthClient: () => ({ manage: mocks.manage }),
   isReauthenticationRequired: () => false,
+  // The real one (`beforeEach`), unless a test makes it fail.
+  generateSigningKey: () => mocks.generate(),
 }));
 vi.mock("@mantine/notifications", () => ({
   notifications: { show: vi.fn() },
@@ -51,6 +64,13 @@ const X25519_PUBLIC =
 const DRAFT_KEY = draftStorageKey("test-user", "create-signing-key-draft-v1");
 
 beforeAll(installDomShims);
+beforeEach(async () => {
+  const actual =
+    await vi.importActual<typeof import("mogh_auth_client")>(
+      "mogh_auth_client",
+    );
+  mocks.generate.mockImplementation(actual.generateSigningKey);
+});
 afterEach(() => {
   vi.clearAllMocks();
 });
@@ -74,6 +94,11 @@ const submit = () =>
   screen.getAllByRole("button", { name: "Create Signing Key" }).at(-1)!;
 
 const publicKeyInput = () => screen.getByLabelText("Public key");
+
+// Its name runs on with the description, which the label holds.
+const ENROLLED_NAME = new RegExp(`^${ENROLLED_LABEL}`);
+const enrolledSwitch = () =>
+  screen.getByRole("switch", { name: ENROLLED_NAME });
 
 describe("CreateSigningKey", () => {
   it("shows a generated private key once, with the snippet", async () => {
@@ -144,8 +169,8 @@ describe("CreateSigningKey", () => {
 
   it("tells a pasted X25519 public key that signing keys are Ed25519 keys", async () => {
     await openForm();
-    // The hint offers Core's own pair.
-    expect(screen.getByText(/Empty: Core generates the pair/)).toBeVisible();
+    // The hint offers a new pair.
+    expect(screen.getByText(/Empty: a new pair is made/)).toBeVisible();
     fireEvent.change(publicKeyInput(), { target: { value: X25519_PUBLIC } });
 
     expect(
@@ -210,6 +235,117 @@ describe("CreateSigningKey post-quantum key", () => {
   });
 });
 
+describe("CreateSigningKey post-quantum enrolled", () => {
+  it("is on by default: Core makes the pair, enrolled", async () => {
+    mocks.manage.mockResolvedValue({ private_key: PRIVATE });
+    await openForm();
+    expect(enrolledSwitch()).toBeChecked();
+    expect(screen.getByText(/Core makes the pair/)).toBeVisible();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+
+    await waitFor(() =>
+      expect(mocks.manage).toHaveBeenCalledWith(
+        "CreateSigningKey",
+        expect.objectContaining({ public_key: "" }),
+      ),
+    );
+    expect(mocks.generate).not.toHaveBeenCalled();
+    expect(await screen.findByLabelText("Private key")).toHaveValue(PRIVATE);
+  });
+
+  it("off: the browser makes the pair, Core gets its public key alone, and the private key is shown once", async () => {
+    mocks.manage.mockResolvedValue({});
+    await openForm();
+    fireEvent.click(enrolledSwitch());
+    expect(enrolledSwitch()).not.toBeChecked();
+    expect(screen.getByText(/Your browser makes the pair/)).toBeVisible();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+
+    await waitFor(() => expect(mocks.manage).toHaveBeenCalledTimes(1));
+    const [variant, params] = mocks.manage.mock.calls[0] as [
+      string,
+      { public_key: string },
+    ];
+    expect(variant).toBe("CreateSigningKey");
+    // Base64 spki der of an Ed25519 key, without `.<fingerprint>`.
+    expect(params.public_key).toMatch(/^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$/);
+    // The private key shown is the browser's, of the public key sent.
+    const shown = (await screen.findByLabelText(
+      "Private key",
+    )) as HTMLTextAreaElement;
+    expect((await signingKeys(shown.value)).publicKey).toBe(params.public_key);
+    expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
+    expect(screen.getByTestId("signing-key-snippet")).toHaveTextContent(
+      `CICADA_SIGNING_KEY="${shown.value}"`,
+    );
+  });
+
+  it("is only there for a new pair: a given public key decides itself", async () => {
+    mocks.manage.mockResolvedValue({});
+    await openForm();
+    fireEvent.click(enrolledSwitch());
+    fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("switch", { name: ENROLLED_NAME }),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.manage).toHaveBeenCalledWith(
+        "CreateSigningKey",
+        expect.objectContaining({ public_key: PUBLIC }),
+      ),
+    );
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it("says what to do where the browser can't make the pair, and sends nothing", async () => {
+    mocks.generate.mockRejectedValue(
+      new DOMException("Unrecognized algorithm name", "NotSupportedError"),
+    );
+    await openForm();
+    fireEvent.click(enrolledSwitch());
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+
+    expect(await screen.findByText(BROWSER_KEY_PAIR_ERROR)).toBeVisible();
+    expect(mocks.manage).not.toHaveBeenCalled();
+    // Turned on again: Core makes it.
+    mocks.manage.mockResolvedValue({ private_key: PRIVATE });
+    fireEvent.click(enrolledSwitch());
+    await waitFor(() =>
+      expect(
+        screen.queryByText(BROWSER_KEY_PAIR_ERROR),
+      ).not.toBeInTheDocument(),
+    );
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.manage).toHaveBeenCalledWith(
+        "CreateSigningKey",
+        expect.objectContaining({ public_key: "" }),
+      ),
+    );
+  });
+
+  it("stays off in the draft", async () => {
+    await openForm();
+    fireEvent.click(enrolledSwitch());
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!).enrolled).toBe(false),
+    );
+    const open = () =>
+      screen.getAllByRole("button", { name: "Create Signing Key" })[0];
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText(/^Name/)).toHaveValue("terraform");
+    expect(enrolledSwitch()).not.toBeChecked();
+  });
+});
+
 describe("CreateSigningKey private key", () => {
   it("is shown from the form's state only: the mutation lets go of it", async () => {
     mocks.read.mockResolvedValue({ title: "Cicada" });
@@ -253,6 +389,7 @@ describe("CreateSigningKey draft", () => {
           expires: "90 days",
           cidr_whitelist: [],
           public_key: "",
+          enrolled: true,
         }),
       );
       for (const [, value] of spy.mock.calls) {
