@@ -13,7 +13,7 @@ import { ICONS } from "@/lib/icons";
 import { holds, manages, type MyAccess, useMyAccess } from "@/lib/access";
 import { refuseNoGroups } from "@/lib/principal-groups";
 import { keyedByParam } from "@/lib/keyed-page";
-import { draftPublicKey, KEY_HINTS } from "@/lib/signing-key";
+import { draftPublicKey, KEY_HINTS, postQuantumLabel } from "@/lib/signing-key";
 import {
   ActionIcon,
   Badge,
@@ -665,7 +665,9 @@ function SavedKeyDetails({ publicKey }: { publicKey: Types.DevicePublicKey }) {
   const expired = !!expires_at && new Date(expires_at).getTime() <= Date.now();
   return (
     <Group gap="xs" wrap="nowrap">
-      <PostQuantumStatus fingerprint={post_quantum} />
+      <PostQuantumStatus fingerprint={post_quantum}>
+        {postQuantumLabel(post_quantum)}
+      </PostQuantumStatus>
       <span>
         Added {new Date(created_at).toLocaleString()}
         {expires_at && (
@@ -805,16 +807,6 @@ function RecoveryKeysSection({
               accessorKey: "expires_at",
               cell: ({ row }) => (
                 <ExpiresIn expires={row.original.expires_at} />
-              ),
-            },
-            {
-              // Core generates the pair, and stores it enrolled.
-              header: () => (
-                <span style={{ whiteSpace: "nowrap" }}>Post-Quantum</span>
-              ),
-              id: "post_quantum",
-              cell: ({ row }) => (
-                <PostQuantumStatus fingerprint={row.original.post_quantum} />
               ),
             },
           ]}

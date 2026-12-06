@@ -194,8 +194,12 @@ describe("OnboardingKeysPage post-quantum keys", () => {
     renderApp(<OnboardingKeysPage />);
     const status = async (name: string) =>
       within(await rowOf(name)).queryByTestId("post-quantum-status");
-    expect(await status("runners")).toHaveTextContent("Enrolled");
-    expect(await status("mixed")).toHaveTextContent("Not enrolled");
+    expect(await status("runners")).toHaveTextContent(
+      /^Post-quantum enrolled$/,
+    );
+    expect(await status("mixed")).toHaveTextContent(
+      /^Not post-quantum enrolled$/,
+    );
     expect(await status("loose")).toBeNull();
     expect(within(await rowOf("loose")).getByText("Key pair")).toBeVisible();
   });

@@ -51,6 +51,14 @@ export function draftPublicKey(value: string, hints: PublicKeyHints): string {
   return publicKeyError(value, hints) ? "" : value;
 }
 
+/** The text of mogh_ui's `PostQuantumStatus` where no header says what
+ * the key is enrolled for. */
+export function postQuantumLabel(
+  fingerprint: string | null | undefined,
+): string {
+  return fingerprint ? "Post-quantum enrolled" : "Not post-quantum enrolled";
+}
+
 /** `publicKeyError` for a field which needs a key. */
 export function requiredPublicKeyError(
   value: string,

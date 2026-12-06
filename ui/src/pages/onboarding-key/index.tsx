@@ -10,7 +10,11 @@ import { holds, manages, useMyAccess } from "@/lib/access";
 import { refuseNoGroups } from "@/lib/principal-groups";
 import { useDraft } from "@/lib/drafts";
 import { keyedByParam } from "@/lib/keyed-page";
-import { KEY_HINTS, requiredPublicKeyError } from "@/lib/signing-key";
+import {
+  KEY_HINTS,
+  postQuantumLabel,
+  requiredPublicKeyError,
+} from "@/lib/signing-key";
 import { Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -239,7 +243,11 @@ function OnboardingKeyPage() {
                                 ).publicKey === onboardingKey.public_key && (
                                   <PostQuantumStatus
                                     fingerprint={onboardingKey.post_quantum}
-                                  />
+                                  >
+                                    {postQuantumLabel(
+                                      onboardingKey.post_quantum,
+                                    )}
+                                  </PostQuantumStatus>
                                 )}
                               </span>
                             }

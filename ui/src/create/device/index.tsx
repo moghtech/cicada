@@ -141,7 +141,7 @@ function CreateDeviceForm({
       <TextInput
         {...form.getInputProps("public_key")}
         label="Public Key"
-        description="As the device logs it when it starts, with the fingerprint of its post-quantum key. Leave empty to connect the device with a recovery key."
+        description="Leave empty to connect the device with a recovery key."
         placeholder="Enter key"
         key={form.key("public_key")}
       />

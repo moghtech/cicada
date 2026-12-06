@@ -136,9 +136,6 @@ describe("CreateDevice", () => {
 
   it("creates the device with its key enrolled, as Periphery logs it", async () => {
     await openForm();
-    expect(
-      screen.getByText(/with the fingerprint of its post-quantum key/),
-    ).toBeVisible();
     fireEvent.change(publicKeyInput(), {
       target: { value: `${PUBLIC}.${FINGERPRINT}` },
     });

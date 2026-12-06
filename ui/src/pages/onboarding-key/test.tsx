@@ -538,7 +538,7 @@ describe("OnboardingKeyPage config", () => {
     renderPage();
     const input = await screen.findByLabelText("Public key");
     expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
-      "Enrolled",
+      /^Post-quantum enrolled$/,
     );
     fireEvent.change(input, {
       target: { value: `${OTHER_PUBLIC}.${OTHER_FINGERPRINT}` },
@@ -562,7 +562,7 @@ describe("OnboardingKeyPage config", () => {
     serve([onboardingKey({})]);
     renderPage();
     expect(await screen.findByTestId("post-quantum-status")).toHaveTextContent(
-      "Not enrolled",
+      /^Not post-quantum enrolled$/,
     );
     fireEvent.change(screen.getByLabelText("Public key"), {
       target: { value: `${PUBLIC}.x` },

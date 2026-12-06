@@ -293,8 +293,8 @@ describe("DevicePage post-quantum keys", () => {
     await screen.findByRole("button", { name: "Add key" });
     const statuses = screen.getAllByTestId("post-quantum-status");
     expect(statuses.map((status) => status.textContent)).toEqual([
-      "Enrolled",
-      "Not enrolled",
+      "Post-quantum enrolled",
+      "Not post-quantum enrolled",
     ]);
     // Still the saved key's, given with its fingerprint.
     fireEvent.change(keyInputs()[1], {
@@ -302,7 +302,7 @@ describe("DevicePage post-quantum keys", () => {
     });
     expect(
       screen.getAllByTestId("post-quantum-status").map((s) => s.textContent),
-    ).toEqual(["Enrolled", "Not enrolled"]);
+    ).toEqual(["Post-quantum enrolled", "Not post-quantum enrolled"]);
   });
 
   it("saves a key with its fingerprint, which enrolls it", async () => {
@@ -342,42 +342,6 @@ describe("DevicePage post-quantum keys", () => {
       ),
     );
     expect(mocks.write).not.toHaveBeenCalled();
-  });
-
-  it("shows the recovery keys enrolled", async () => {
-    member("device:read", "device:credential");
-    serve();
-    mocks.read.mockImplementation(async (type) => {
-      switch (type) {
-        case "GetCoreInfo":
-          return { title: "Cicada" };
-        case "GetMyAccess":
-          return { admin: false, grants: mocks.grants };
-        case "GetDevice":
-          return DEVICE;
-        case "ListRecoveryKeys":
-          return [
-            {
-              id: "rec1",
-              device: "dev1",
-              public_key: OTHER_PUBLIC,
-              post_quantum: OTHER_FINGERPRINT,
-              created_at: "2026-10-03T10:00:00Z",
-            },
-          ];
-        default:
-          throw new Error(`unexpected read ${type}`);
-      }
-    });
-    await renderPage();
-    // A column of the recovery keys table.
-    expect(await screen.findByText("Post-Quantum")).toBeInTheDocument();
-    await screen.findByRole("button", { name: "Add key" });
-    // The recovery key (its section comes first), then the device's
-    // one key, which is not enrolled.
-    expect(
-      screen.getAllByTestId("post-quantum-status").map((s) => s.textContent),
-    ).toEqual(["Enrolled", "Not enrolled"]);
   });
 });
 
