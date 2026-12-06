@@ -188,7 +188,9 @@ export function CicadaClient(url: string, options: InitOptions) {
     key: options.type === "api-key" ? options.params.key : undefined,
     secret: options.type === "api-key" ? options.params.secret : undefined,
     keys: signed
-      ? parsedKeys(options.params.privateKey, options.type === "device")
+      ? signingKeys(options.params.privateKey, {
+          inline: options.type === "device",
+        })
       : undefined,
     clientType,
   };
@@ -440,7 +442,7 @@ export function CicadaClient(url: string, options: InitOptions) {
       return await signedWrite<DeviceRecord>(
         "/write/CreateDevice",
         body,
-        signerAs(parsedKeys(onboardingKey, false), "OnboardingKey"),
+        signerAs(signingKeys(onboardingKey), "OnboardingKey"),
         'This runtime has no ML-DSA-65, which an onboarding key needs. Unless Core\'s signed_request_post_quantum_signatures is "required", onboard with a platform token here (onboardingToken), or add the public key of this device (publicKey()) to Cicada by hand',
       );
     }
@@ -494,7 +496,7 @@ export function CicadaClient(url: string, options: InitOptions) {
     return await signedWrite<DeviceRecord>(
       "/write/RecoverDevice",
       body,
-      signerAs(parsedKeys(options.recoveryKey, false), "RecoveryKey"),
+      signerAs(signingKeys(options.recoveryKey), "RecoveryKey"),
       'This runtime has no ML-DSA-65, which a recovery key needs. Unless Core\'s signed_request_post_quantum_signatures is "required", add the public key of this device (publicKey()) by hand, on its page in Cicada',
     );
   };
@@ -618,15 +620,4 @@ export function CicadaClient(url: string, options: InitOptions) {
  */
 function registered(keys: SigningKeys): string {
   return keys.postQuantum ? hybridPublicKey(keys) : keys.publicKey;
-}
-
-/**
- * The key pair of `privateKey`, parsed once and awaited by the requests
- * signed with it: a key which doesn't parse rejects them, not the
- * process (the rejection is handled where it is awaited).
- */
-function parsedKeys(privateKey: string, inline: boolean): Promise<SigningKeys> {
-  const keys = signingKeys(privateKey, { inline });
-  keys.catch(() => {});
-  return keys;
 }
