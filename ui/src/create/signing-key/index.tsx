@@ -72,7 +72,6 @@ export default function CreateSigningKey() {
       label="Create Signing Key"
       width={520}
       shortcut={false}
-      scroll={false}
       draftKey="create-signing-key-draft-v1"
       emptyDraft={EMPTY_DRAFT}
     >
@@ -221,11 +220,7 @@ function CreateSigningKeyForm({
           {...form.getInputProps("enrolled", { type: "checkbox" })}
           key={form.key("enrolled")}
           label={ENROLLED_LABEL}
-          description={
-            form.getValues().enrolled
-              ? "Core makes the pair and keeps the fingerprint of its post-quantum key. By default it then only accepts requests signed with both keys, as Cicada's clients sign."
-              : "Your browser makes the pair, and Core gets the public key alone: for a client which signs with the Ed25519 key alone, eg. in a runtime without ML-DSA-65. Its first request signed with both keys enrolls it. Where Core only accepts enrolled keys, it refuses this one."
-          }
+          description="Only disable for clients which cannot sign with ML-DSA-65."
         />
       )}
       <Button
@@ -275,12 +270,6 @@ function CreatedSigningKey({
       }
       onDone={close}
     >
-      <Text size="sm" c="dimmed">
-        Clients sign each request with the private key and the post-quantum key
-        derived from it, which are never sent. A request is signed for the
-        address the client reaches Core at, which has to be Core&apos;s host or
-        one of its extra_hosts.
-      </Text>
       <Group justify="space-between">
         <SegmentedControl
           size="xs"

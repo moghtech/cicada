@@ -1,3 +1,4 @@
+import { CreatePopover } from "@/components/create-draft-popover";
 import InlineCode from "@/components/inline-code";
 import ResourceSelector from "@/components/resource-selector";
 import { mayCreateUnder } from "@/lib/environment";
@@ -8,13 +9,11 @@ import {
   useRead,
   useWrite,
 } from "@/lib/hooks";
-import { Button, Popover, Stack, TextInput } from "@mantine/core";
+import { Button, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
-import { useShiftKeyListener } from "mogh_ui";
 
 export default function CreateEnvironment({
   parent,
@@ -28,30 +27,14 @@ export default function CreateEnvironment({
    * button holds it. */
   disableKeyboardShortcut?: boolean;
 }) {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => !disableKeyboardShortcut && open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="400"
-      onChange={toggle}
-      trapFocus
+    <CreatePopover
+      label="Create Environment"
+      width={400}
+      shortcut={!disableKeyboardShortcut}
     >
-      <Popover.Target>
-        <Button leftSection={<Plus size="1rem" />} onClick={toggle}>
-          Create Environment
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateEnvironmentForm close={close} lockedParent={parent} />
-      </Popover.Dropdown>
-    </Popover>
+      {(close) => <CreateEnvironmentForm close={close} lockedParent={parent} />}
+    </CreatePopover>
   );
 }
 
@@ -127,7 +110,7 @@ function CreateEnvironmentForm({
         placeholder="Enter name"
         description={
           <>
-            Lives at <InlineCode>{location}</InlineCode>.
+            Path: <InlineCode>{location}</InlineCode>.
           </>
         }
         key={form.key("name")}

@@ -90,7 +90,6 @@ export default function CreateEncryptionKey({
           : "create-encryption-key-draft-v5"
       }
       emptyDraft={EMPTY_DRAFT}
-      scroll={false}
     >
       {(props) => <CreateEncryptionKeyForm {...props} lock={lock} />}
     </CreateDraftPopover>

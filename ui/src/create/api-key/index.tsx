@@ -25,7 +25,6 @@ export default function CreateApiKey() {
     <CreateDraftPopover
       label="Create Api Key"
       width={450}
-      scroll={false}
       draftKey="create-api-key-draft-v1"
       emptyDraft={CREDENTIAL_BASICS}
     >

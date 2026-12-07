@@ -1,7 +1,10 @@
 import {
   ActionIcon,
   Button,
+  Combobox,
+  createTheme,
   Group,
+  MantineThemeProvider,
   Popover,
   Text,
   Tooltip,
@@ -13,7 +16,25 @@ import { HoldOpen, useHoldOpen, useShiftKeyListener } from "mogh_ui";
 import { type ReactNode } from "react";
 
 /**
+ * The pickers of a create form (every Combobox: selects, multi
+ * selects, mogh_ui's `SearchPicker`). Each picker renders its dropdown
+ * in the form, not in a portal: a click in a portal is outside the
+ * popover, and that closes it. Fixed positioning takes the dropdown
+ * out of the form's scroll box: the dropdown shows over the popover's
+ * edge, and the form does not scroll to hold it.
+ */
+const FORM_THEME = createTheme({
+  components: {
+    Combobox: Combobox.extend({
+      defaultProps: { withinPortal: false, floatingStrategy: "fixed" },
+    }),
+  },
+});
+
+/**
  * A create form in a popover, opened by a button labelled `label`.
+ * A form taller than the dropdown scrolls in it, and the form's
+ * pickers open over the dropdown's edge ([FORM_THEME]).
  * While the form shows a value only once (mogh_ui's `RevealOnce` with
  * `confirmSaved`, eg. a new secret), the popover holds open
  * (`HoldOpen`): neither a click outside, Escape nor its button closes
@@ -23,7 +44,6 @@ export function CreatePopover({
   label,
   width = 500,
   shortcut = true,
-  scroll = true,
   children,
 }: {
   /** The button opening the form, eg. "Create Provider". */
@@ -32,8 +52,6 @@ export function CreatePopover({
   /** Shift+N opens the form; off on a page where another create
    * button holds the shortcut. */
   shortcut?: boolean;
-  /** The dropdown scrolls when the form outgrows it. */
-  scroll?: boolean;
   children: (close: () => void) => ReactNode;
 }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -64,9 +82,13 @@ export function CreatePopover({
       <Popover.Dropdown
         p="1rem"
         mah="calc(100vh - 300px)"
-        style={scroll ? { overflowY: "auto" } : undefined}
+        style={{ overflowY: "auto" }}
       >
-        <HoldOpen.Provider value={setHeld}>{children(close)}</HoldOpen.Provider>
+        <MantineThemeProvider theme={FORM_THEME}>
+          <HoldOpen.Provider value={setHeld}>
+            {children(close)}
+          </HoldOpen.Provider>
+        </MantineThemeProvider>
       </Popover.Dropdown>
     </Popover>
   );
@@ -85,7 +107,6 @@ export default function CreateDraftPopover<D>({
   draftKey,
   emptyDraft,
   shortcut,
-  scroll,
   children,
 }: {
   /** The button opening the form, eg. "Create Provider". */
@@ -96,8 +117,6 @@ export default function CreateDraftPopover<D>({
   /** Shift+N opens the form; off on a page where another create
    * button holds the shortcut. */
   shortcut?: boolean;
-  /** The dropdown scrolls when the form outgrows it. */
-  scroll?: boolean;
   children: (props: {
     close: () => void;
     draft: D;
@@ -106,12 +125,7 @@ export default function CreateDraftPopover<D>({
 }) {
   const [draft, setDraft] = useDraft<D>(draftKey, emptyDraft);
   return (
-    <CreatePopover
-      label={label}
-      width={width}
-      shortcut={shortcut}
-      scroll={scroll}
-    >
+    <CreatePopover label={label} width={width} shortcut={shortcut}>
       {(close) => children({ close, draft, setDraft })}
     </CreatePopover>
   );
