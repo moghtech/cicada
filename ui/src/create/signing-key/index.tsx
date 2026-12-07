@@ -28,7 +28,6 @@ import {
   SegmentedControl,
   Stack,
   Switch,
-  Text,
   Textarea,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
