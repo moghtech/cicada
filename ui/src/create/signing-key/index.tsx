@@ -252,9 +252,14 @@ function CreatedSigningKey({
     <RevealOnce
       confirmSaved
       message={
-        created.private_key
-          ? "Save the private key. It cannot be retrieved again later: Core only keeps the public key."
-          : "Core stored your public key. Sign requests with its private key, which stays on your machine."
+        created.private_key ? (
+          <>
+            Copy the private key. <b>It will not be shown again:</b> Cicada only
+            keeps the public key.
+          </>
+        ) : (
+          "Cicada stored your public key. Sign requests with its private key."
+        )
       }
       values={
         created.private_key
