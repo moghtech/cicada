@@ -19,7 +19,6 @@ const sidebars: SidebarsConfig = {
     },
     "environments",
     "filesystems",
-    "templates",
     "encryption",
     "providers",
     "checkpoints",
