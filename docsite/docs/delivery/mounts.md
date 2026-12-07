@@ -183,7 +183,7 @@ On top of the [environment spec parameters](#environment-spec-parameters), envir
 
 ## Filesystem mounts
 
-A filesystem mount syncs the files of a [filesystem](../filesystems.md), with their templates interpolated with the environments named by `env=` (see [Templates](../filesystems.md#templates)). They are delivered as required by the consuming application:
+A filesystem mount syncs the files of a [filesystem](../filesystems.md), with their templates interpolated with the environments named by `env=` (see [Templates](../filesystems.md#templating)). They are delivered as required by the consuming application:
 
 | Kind                   | Written as                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------- |

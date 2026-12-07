@@ -4,7 +4,7 @@ Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) lib
 
 ## Paths
 
-A `cicada://` path can specify either a [combination of environments](../environments.md#combining-environments) or an [interpolated file](../filesystems.md#templates).
+A `cicada://` path can specify either a [combination of environments](../environments.md#combining-environments) or an [interpolated file](../filesystems.md#templating).
 
 | Path                                                  | Description                                                                                                                                                                                                                                                                                                             |
 | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

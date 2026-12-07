@@ -9,7 +9,7 @@ const quickLinks = [
   { label: "Connect Devices", to: "/docs/setup/connect-devices" },
   { label: "Secrets and Environments", to: "/docs/environments" },
   { label: "Filesystems", to: "/docs/filesystems" },
-  { label: "Templates", to: "/docs/filesystems#templates" },
+  { label: "Templates", to: "/docs/filesystems#templating" },
   { label: "Mounting on Devices", to: "/docs/delivery/mounts" },
   { label: "Access Control", to: "/docs/access-control" },
   { label: "Encryption Keys", to: "/docs/encryption" },

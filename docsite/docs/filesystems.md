@@ -1,6 +1,6 @@
 # Filesystems
 
-A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](#templates) and Cicada will interpolate them on delivery. You manage them in the Cicada UI or using [Terraform](./integrations/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
+A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](#templating) and Cicada will interpolate them on delivery. You manage them in the Cicada UI or using [Terraform](./integrations/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
 
 Ideally applications load files directly over the Cicada API, but that needs [support in the application](./delivery/application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories. See [Mounting on Devices](./delivery/mounts.md).
 
@@ -11,7 +11,7 @@ Each folder or file can carry its own settings, while the filesystem holds the d
 | Setting                  | Default                                                                            | Meaning                                                                                                                                                                                                       | Set on                   |
 | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
 | **Checkpointing mode**   | `Enabled` (filesystem), `Inherit` (nodes)                                          | Whether edits to the file automatically record version history, see [Checkpoints](./checkpoints.md).                                                                                                          | filesystem, folder, file |
-| **Interpolation mode**   | `Brackets` (filesystem), `Inherit` (nodes)                                         | The secret reference format, ie. `[[SECRET_NAME]]` vs `{{SECRET_NAME}}` vs `${SECRET_NAME}`. See [Templates](#templates). `Brackets`, `CurlyBrackets`, `EnvVar`, `Disabled`, or `Inherit` (node only).        | filesystem, folder, file |
+| **Interpolation mode**   | `Brackets` (filesystem), `Inherit` (nodes)                                         | The secret reference format, ie. `[[SECRET_NAME]]` vs `{{SECRET_NAME}}` vs `${SECRET_NAME}`. See [Templating](#templating). `Brackets`, `CurlyBrackets`, `EnvVar`, `Disabled`, or `Inherit` (node only).        | filesystem, folder, file |
 | **Checkpoint retention** | Empty                                                                              | The number of checkpoints that Cicada keeps for each file, see [Retention](./checkpoints.md#retention). An empty value uses the value of the containing folder, then the filesystem, then the Cicada default. | filesystem, folder, file |
 | **Permission**           | **Read-only**: `0500` (folders) / `0400` (files)<br/>**Writable**: `0700` / `0600` | The permission mode applied to files on delivery. The owner is set by the mount's `uid` / `gid`, see [Local file permissions](./delivery/mounts.md#local-file-permissions).                                   | file, folder             |
 
@@ -223,7 +223,7 @@ A Cicada source syncs its files in one of two ways, chosen per filesystem with `
 | **Raw** (the default) | empty                                                                         | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                         |
 | **Rendered**          | remote environments, by id or path, applied in order with later ones winning. | The remote Cicada interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
 
-## Templates
+## Templating
 
 Files in filesystems can reference [secrets](./environments.md) by name. On delivery, the references are **interpolated** with the environments selected on the [mount](./delivery/mounts.md).
 

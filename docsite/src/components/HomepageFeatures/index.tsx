@@ -51,7 +51,7 @@ const FeatureList: FeatureItem[] = [
   {
     title: "Secret Interpolation",
     icon: Braces,
-    to: "/docs/filesystems#templates",
+    to: "/docs/filesystems#templating",
     description: (
       <>
         Reference secrets inline from any config file, and layer one or more

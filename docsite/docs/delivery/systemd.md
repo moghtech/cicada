@@ -118,7 +118,7 @@ wg show wg0          # Show the interface up with the peers from Cicada
 
 - Rotating `PRIVATE_KEY` or `OFFICE_PSK` in Cicada updates `wg0.conf` moments later and the hook applies it, with the tunnels re-handshaking on the new keys.
 - `wg syncconf` only applies changes to the `[Interface]` key, the listen port, and the peers. Auto applying changed `Address`, `MTU`, `DNS`, or `PostUp` requires a full restart hook: `exec=systemctl restart wg-quick@wg0`.
-- The `[Peer]` sections can also vary per gateway, either by moving `wg0.conf` into folders on the filesystem (mounted with `path=gw1`), or by [templating](../filesystems.md#templates) the peers section and adding more secrets in the child environment.
+- The `[Peer]` sections can also vary per gateway, either by moving `wg0.conf` into folders on the filesystem (mounted with `path=gw1`), or by [templating](../filesystems.md#templating) the peers section and adding more secrets in the child environment.
 
 ### Vector
 
@@ -436,4 +436,4 @@ nomad node status       # the clients, ready
 - A rotated `NOMAD_CONSUL_TOKEN` changes `/etc/nomad.d/nomad.hcl` alone, so only Nomad restarts.
 - Nomad can run without Consul. Drop its folders, mounts, hook, and the `consul` block, and give the Nomad agents a `server_join` block to find the servers.
 
-See [Environments](../environments.md), [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](../filesystems.md#templates), and [Change hooks](./change-hooks.md) for more information.
+See [Environments](../environments.md), [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](../filesystems.md#templating), and [Change hooks](./change-hooks.md) for more information.
