@@ -136,6 +136,8 @@ services:
         condition: service_healthy
 ```
 
+When the Docker daemon starts, for example after a reboot, it does not obey `depends_on` from compose files. A [`container=` hook](../delivery/change-hooks.md#restart-containers-that-started-before-the-first-sync) restarts any containers that started before the first sync finished populating the files.
+
 :::info
 Services / containers with `read_only: true` need to give the marker directory a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
 :::

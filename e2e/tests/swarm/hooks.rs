@@ -240,14 +240,37 @@ fn service_hooks_and_the_container_guard() {
     a.wait_ready(60 * SECS) && b.wait_ready(60 * SECS),
     || format!("{}\n{}", tail(a.log()), tail(b.log())),
   );
+  // A new Periphery has no record of a clear. Its first sync fills
+  // the files: this is a refill, and the time of the refill has no
+  // start. The container= hook restarts the container that started
+  // before the first sync. The service= hooks do not run for a refill.
+  let refilled = wait::until(20 * SECS, SECS / 4, || {
+    (!hook_runs(&core, "swarm-e2e-a").is_empty()).then_some(())
+  });
   std::thread::sleep(3 * SECS);
+  let first_runs = hook_runs(&core, "swarm-e2e-a");
   checks.check(
-    "the first sync restarts nothing, and reports no run",
-    swarm.force_update("stack_app") == 0
-      && hook_runs(&core, "swarm-e2e-a").is_empty()
+    "the first sync restarts no service, and the container= hook restarts the container that started before it",
+    refilled.is_some()
+      && swarm.force_update("stack_app") == 0
+      && first_runs.len() == 1
+      && first_runs[0]["hook"]
+        == "app/prod|container=label:cicada.reload=true|timeout=1"
+      && first_runs[0]["error"].is_null()
+      && output_of(&first_runs[0]).contains(
+        "container plain started at "
+      )
+      && output_of(&first_runs[0])
+        .contains(", while the mounts had no contents")
+      && output_of(&first_runs[0])
+        .contains("restart container plain: done")
+      && swarm.manager.started_at("plain") != plain_started
+      && swarm.manager.started_at(&guarded) == guarded_started
       && hook_runs(&core, "swarm-e2e-b").is_empty(),
-    || format!("{:?}", hook_runs(&core, "swarm-e2e-a")),
+    || format!("{first_runs:#?}"),
   );
+  // The change below restarts the container again.
+  let plain_started = swarm.manager.started_at("plain");
 
   // ==== a change: one restart for both, as the service rolls ====
   update_secret(&core, &db_password, "pw2");
@@ -274,8 +297,9 @@ fn service_hooks_and_the_container_guard() {
       )
     },
   );
+  // The refill of the first sync and the five hooks of the change.
   wait::until(20 * SECS, SECS / 4, || {
-    (hook_runs(&core, "swarm-e2e-a").len() >= 5
+    (hook_runs(&core, "swarm-e2e-a").len() >= 6
       && !hook_runs(&core, "swarm-e2e-b").is_empty())
     .then_some(())
   });
@@ -376,19 +400,21 @@ fn service_hooks_and_the_container_guard() {
       )
     },
   );
+  // The first run is the refill of the first sync (see above).
   let guard_runs = runs_of(
     &runs_a,
     "app/prod|container=label:cicada.reload=true|timeout=1",
   );
   checks.check(
     "the run says which container it left alone, and names service= for it",
-    guard_runs.len() == 1
-      && guard_runs[0]["error"].is_null()
-      && output_of(guard_runs[0]).contains(
-        "is a task of the Swarm service stack_task, not restarted | use service=stack_task"
-      )
-      && output_of(guard_runs[0])
-        .contains("restart container plain: done"),
+    guard_runs.len() == 2
+      && guard_runs.iter().all(|run| {
+        run["error"].is_null()
+          && output_of(run).contains(
+            "is a task of the Swarm service stack_task, not restarted | use service=stack_task"
+          )
+          && output_of(run).contains("restart container plain: done")
+      }),
     || format!("{guard_runs:#?}"),
   );
 

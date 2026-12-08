@@ -8,7 +8,10 @@
 //! target. Without a record, the refill after a Periphery restart
 //! could not be told from the refill after a shutdown clear, which
 //! is no change (the apps kept what they read), and the apps
-//! restarted into the empty target would never hear of it.
+//! restarted into the empty target would never hear of it. A refill
+//! after a shutdown clear goes only to the `container=` hooks, for
+//! the containers that started while the target had no contents
+//! ([crate::hooks::HookTrigger::Refill]).
 //!
 //! Beside the target rather than in it: an app lists a secret
 //! directory or a tmpfs whole, and reads an env file whole, so the
@@ -68,8 +71,8 @@ pub fn recorded(mountpoint: &Path) -> bool {
 /// directory does not exist yet was never written, and needs no
 /// record. Neither does one the clear then finds nothing to empty
 /// in (a mount refused from its start): the loop removes the
-/// record again ([forget]), so its first sync runs no hook after a
-/// restart either (see [crate::mount::run_sync_loop]).
+/// record again ([forget]), so its first sync after a restart is a
+/// refill and not a change (see [crate::mount::run_sync_loop]).
 pub fn record(mountpoint: &Path) -> anyhow::Result<()> {
   record_below(mountpoint, &periphery_config().default_mount_root)
 }

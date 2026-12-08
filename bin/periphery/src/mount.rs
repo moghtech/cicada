@@ -3,7 +3,7 @@ use std::{
   os::unix::ffi::OsStrExt as _,
   path::{Path, PathBuf},
   sync::{Mutex, OnceLock, TryLockError},
-  time::{Duration, Instant},
+  time::{Duration, Instant, SystemTime},
 };
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
@@ -15,7 +15,7 @@ use crate::{
     environment_mount_options, filesystem_mount_options,
     periphery_config,
   },
-  hooks::{MountRef, SyncChanges},
+  hooks::{HookTrigger, MountRef, Refill, SyncChanges},
   options::{EnvironmentMountOptions, FilesystemMountOptions},
 };
 
@@ -66,20 +66,25 @@ impl Mount {
   }
 
   /// Clears the mount's contents (see [clear_all]), for a mount
-  /// configured to clear on shutdown.
+  /// configured to clear on shutdown. A clear that removed contents
+  /// records its time in the same directory as the target, for the
+  /// refill after the next start (refer to
+  /// [crate::filesystem::cleared]).
   fn clear(&self) {
-    match self {
-      Mount::Filesystem(options) => {
-        if matches!(options.kind, crate::options::MountKind::Tmpfs) {
-          crate::filesystem::tmpfs::clear::clear(
-            &options.local_mountpoint,
-          );
+    crate::filesystem::cleared::clear_and_record(
+      self.mountpoint(),
+      || match self {
+        Mount::Filesystem(options) => {
+          matches!(options.kind, crate::options::MountKind::Tmpfs)
+            && crate::filesystem::tmpfs::clear::clear(
+              &options.local_mountpoint,
+            )
         }
-      }
-      Mount::Environment(options) => {
-        crate::environment::clear(options);
-      }
-    }
+        Mount::Environment(options) => {
+          crate::environment::clear(options)
+        }
+      },
+    );
   }
 
   fn clear_on_shutdown(&self) -> bool {
@@ -174,8 +179,10 @@ pub struct Revocation<P, C, F> {
   /// object), read before the loop starts. The refill is then a
   /// change the apps must hear of, though it is this process's
   /// first sync: they were restarted into the emptied target. The
-  /// shutdown clear leaves no record, so the refill after it runs
-  /// no hook (see [SyncChanges::fires]).
+  /// shutdown clear does not write this record. It records only its
+  /// time ([crate::filesystem::cleared]). The refill after it is a
+  /// change only for the containers that started while the target
+  /// was empty ([HookTrigger::Refill]).
   pub cleared: bool,
   /// Removes that record: once a pass synced the target, and after
   /// a clear which emptied nothing where none was before it (the
@@ -231,6 +238,18 @@ pub struct Revocation<P, C, F> {
 /// (see [SyncChanges::fires]). The apps waiting for the mount were
 /// not started on it, and a hook would start them: a container the
 /// deploy left created is started by its restart.
+///
+/// The first sync that fills a target on the device with no contents
+/// is a refill ([HookTrigger::Refill]). The loop tells the hooks of
+/// it, with the time in which the target was empty. This time starts
+/// at the record of the shutdown clear before this start
+/// ([crate::filesystem::cleared]). It stops at the end of the sync. A
+/// `container=` hook then restarts the containers that started in
+/// that time.
+///
+/// A container that does not run is not one of them: for example, a
+/// container that the deploy made and did not start. The first sync
+/// removes the record.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sync_loop(
   label: SyncLabel<'_>,
@@ -258,11 +277,11 @@ pub fn run_sync_loop(
     sync,
     on_synced,
     revocation,
-    || {
+    |trigger| {
       // The change hooks of the configuration select its mounts. A
       // declared mount has its own restarts (see crate::declared).
       if !ready.declared() {
-        crate::hooks::changed(mount)
+        crate::hooks::changed(mount, trigger)
       }
     },
     || ready.stopped(),
@@ -270,9 +289,10 @@ pub fn run_sync_loop(
 }
 
 /// [run_sync_loop], with what it does outside the mount given:
-/// `notify` tells the change hooks the mount changed, and the loop
-/// ends once `stop` holds (the shutdown). The tests count the hook
-/// runs, and end the loop once their passes ran.
+/// `notify` tells the change hooks the mount changed (with
+/// [HookTrigger::Sync], or [HookTrigger::Refill] for a refill), and
+/// the loop ends once `stop` holds (the shutdown). The tests count
+/// the hook runs, and end the loop once their passes ran.
 #[allow(clippy::too_many_arguments)]
 fn sync_loop(
   SyncLabel {
@@ -299,7 +319,7 @@ fn sync_loop(
     impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
     impl FnMut() -> anyhow::Result<()>,
   >,
-  mut notify: impl FnMut(),
+  mut notify: impl FnMut(HookTrigger),
   stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
   let mut synced = false;
@@ -329,6 +349,13 @@ fn sync_loop(
   // wait after a failure.
   let mut wake = "startup";
   let on_host = target_on_host(mount);
+  // When the shutdown clear before this start emptied the target, for
+  // the refill of the first sync (see crate::filesystem::cleared).
+  let emptied = if on_host {
+    crate::filesystem::cleared::read(&mount.mountpoint)
+  } else {
+    None
+  };
   loop {
     if stop() {
       break;
@@ -368,6 +395,11 @@ fn sync_loop(
       }
       result
     };
+    // For a refill, the target was empty until the end of this pass.
+    let refill = on_host.then(|| Refill {
+      since: emptied,
+      until: SystemTime::now(),
+    });
 
     // A pass that stopped with an error leaves the files with
     // contents it wrote on the host while the mount is tried again:
@@ -468,7 +500,7 @@ fn sync_loop(
             ready.changed(&changed, !synced);
           }
           if changed.fires(!synced) && !crate::should_shutdown() {
-            notify();
+            notify(HookTrigger::Sync);
           }
         }
         // Nothing to empty: the target is as it was, and no app saw
@@ -517,6 +549,7 @@ fn sync_loop(
       transport,
       crate::should_shutdown(),
       recorded,
+      refill,
     )? {
       Pass::Failed {
         unreachable: true,
@@ -570,17 +603,41 @@ fn sync_loop(
         }
         // Outside the pass's span on purpose: a hook run is
         // coalesced over several mounts and has no single parent.
-        if notifies {
-          debug!(
-            "{desc}: contents changed ({changes}), notifying the change hooks"
-          );
-          notify();
-        } else if first
-          && changes.changed() > 0
-          && !crate::should_shutdown()
+        match notifies {
+          Some(trigger @ HookTrigger::Refill(_)) => {
+            debug!(
+              "{desc}: first sync filled a target with no contents ({changes}), notifying the change hooks of the refill"
+            );
+            notify(trigger);
+          }
+          Some(trigger) => {
+            debug!(
+              "{desc}: contents changed ({changes}), notifying the change hooks"
+            );
+            notify(trigger);
+          }
+          None
+            if first
+              && changes.changed() > 0
+              && !crate::should_shutdown() =>
+          {
+            debug!(
+              "{desc}: first sync changed a cleared or fresh target ({changes}), not notifying the change hooks"
+            );
+          }
+          None => {}
+        }
+        // The target has the contents of Cicada: the time of the
+        // clear before this start says nothing more. A record left
+        // behind gives a subsequent refill an earlier start, and the
+        // hook restarts more containers, not fewer.
+        if first
+          && on_host
+          && let Err(e) =
+            crate::filesystem::cleared::forget(&mount.mountpoint)
         {
-          debug!(
-            "{desc}: first sync changed a cleared or fresh target ({changes}), not notifying the change hooks"
+          warn!(
+            "{desc}: Failed to remove the record of the clear before this start | {e:#}"
           );
         }
         // After the hooks were told: a crash in between leaves the
@@ -847,12 +904,13 @@ fn possibly_wrote(error: &anyhow::Error, changed: bool) -> bool {
 enum Pass {
   /// Synced. `changes` are the ones reported by this pass (its own
   /// and those failed passes left pending), `first` whether it was
-  /// the mount's first successful sync, `notify` whether the
-  /// change hooks are told.
+  /// the mount's first successful sync. `notify` is the report to the
+  /// change hooks, if there is one: [HookTrigger::Sync] for a change,
+  /// [HookTrigger::Refill] for a refill.
   Synced {
     changes: SyncChanges,
     first: bool,
-    notify: bool,
+    notify: Option<HookTrigger>,
   },
   /// Failed after the first success: the loop keeps going, the
   /// changes stay pending. `unreachable`: Core could not be
@@ -878,6 +936,12 @@ enum Pass {
 /// target, the refill is news to them. After a failure a retry
 /// comes soon, except when Core is unreachable over the websocket,
 /// whose reconnect wakes the loop instead.
+///
+/// A first sync that is not a change for the hooks is a refill, if it
+/// wrote contents to a target with no contents. The hooks then get
+/// `refill` ([HookTrigger::Refill]). It is `None` for a target that
+/// is not on the device: the shutdown does not clear it.
+#[allow(clippy::too_many_arguments)]
 fn after_pass(
   synced: &mut bool,
   answered: bool,
@@ -886,6 +950,7 @@ fn after_pass(
   transport: crate::options::Transport,
   shutting_down: bool,
   revoked: bool,
+  refill: Option<Refill>,
 ) -> anyhow::Result<Pass> {
   if result.is_err() {
     // The pods that waited for a new object get their help in the
@@ -908,7 +973,15 @@ fn after_pass(
       let first = !*synced;
       *synced = true;
       let changes = std::mem::take(pending);
-      let notify = changes.fires(first && !revoked) && !shutting_down;
+      let notify = if shutting_down {
+        None
+      } else if changes.fires(first && !revoked) {
+        Some(HookTrigger::Sync)
+      } else if first && !revoked && changes.wrote_contents() {
+        refill.map(HookTrigger::Refill)
+      } else {
+        None
+      };
       Ok(Pass::Synced {
         changes,
         first,
@@ -2420,7 +2493,9 @@ pub(crate) mod tests {
 
   /// [hook_runs_of] for the mount `mount`: a test gives a different
   /// type of mount. `clear_on_shutdown` is `true` for a mount with
-  /// `clear=true` ([SyncLabel::clear_on_shutdown]).
+  /// `clear=true` ([SyncLabel::clear_on_shutdown]). A refill
+  /// ([HookTrigger::Refill]) is not a hook run here: only a
+  /// `container=` hook runs for it. [hook_notices_at] gives it.
   pub(crate) fn hook_runs_at<'a>(
     ready: &crate::ready::Token,
     mount: &MountRef,
@@ -2432,11 +2507,39 @@ pub(crate) mod tests {
       impl FnMut() -> anyhow::Result<()>,
     >,
   ) -> anyhow::Result<usize> {
+    let notices = hook_notices_at(
+      ready,
+      mount,
+      clear_on_shutdown,
+      passes,
+      revocation,
+    )?;
+    Ok(
+      notices
+        .iter()
+        .filter(|trigger| !matches!(trigger, HookTrigger::Refill(_)))
+        .count(),
+    )
+  }
+
+  /// [hook_runs_at], with each report to the change hooks, in
+  /// sequence.
+  pub(crate) fn hook_notices_at<'a>(
+    ready: &crate::ready::Token,
+    mount: &MountRef,
+    clear_on_shutdown: bool,
+    passes: Vec<ScriptedPass<'a>>,
+    revocation: Revocation<
+      impl FnMut() -> anyhow::Result<()>,
+      impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+      impl FnMut() -> anyhow::Result<()>,
+    >,
+  ) -> anyhow::Result<Vec<HookTrigger>> {
     let trigger = crate::ws::register_trigger(None, false);
     let total = passes.len();
     let mut passes = passes.into_iter();
     let ran = std::cell::Cell::new(0);
-    let runs = std::cell::Cell::new(0);
+    let notices = std::cell::RefCell::new(Vec::new());
     sync_loop(
       SyncLabel {
         desc: "[TEST] scripted",
@@ -2456,10 +2559,10 @@ pub(crate) mod tests {
       },
       || {},
       revocation,
-      || runs.set(runs.get() + 1),
+      |trigger| notices.borrow_mut().push(trigger),
       || ran.get() >= total,
     )?;
-    Ok(runs.get())
+    Ok(notices.into_inner())
   }
 
   /// Core's 403 for what a mount delivers, which the scripted
@@ -2695,6 +2798,72 @@ pub(crate) mod tests {
     assert_eq!(forgotten.get(), 1, "the record goes once");
   }
 
+  /// The first sync of a target with no contents tells the hooks of
+  /// the refill, one time. The time starts at the record of the clear
+  /// before the start, and stops at the end of the sync. The first
+  /// sync removes the record. Without a record, the time has no
+  /// start. A subsequent change is a change for each hook.
+  #[test]
+  fn the_refill_starts_at_the_record_of_the_clear() {
+    let dir = crate::tests::util::TestDir::new("refill-record");
+    let options =
+      crate::tests::util::filesystem_options(dir.join("app"));
+    let mount = MountRef::filesystem(&options);
+    let record = dir.join(".app.cicada-cleared");
+    let filled = |changes: &mut SyncChanges| {
+      changes.record(Path::new("A"), WriteOutcome::Created, 3);
+      Ok(())
+    };
+    let changed = |changes: &mut SyncChanges| {
+      changes.record(
+        Path::new("A"),
+        WriteOutcome::Replaced {
+          previous_empty: false,
+        },
+        4,
+      );
+      Ok(())
+    };
+    let revocation = || Revocation {
+      probe: || Ok(()),
+      clear: |_: &mut SyncChanges| Ok(()),
+      cleared: false,
+      forget: || Ok(()),
+    };
+    for recorded in [true, false] {
+      if recorded {
+        std::fs::write(&record, "2027-01-15T08:00:00.5Z\n").unwrap();
+      }
+      let before = SystemTime::now();
+      let notices = hook_notices_at(
+        crate::ready::Token::reported("scripted"),
+        &mount,
+        true,
+        vec![
+          Box::new(filled),
+          Box::new(|_| Ok(())),
+          Box::new(changed),
+        ],
+        revocation(),
+      )
+      .unwrap();
+      let [HookTrigger::Refill(refill), HookTrigger::Sync] =
+        notices[..]
+      else {
+        panic!("{notices:?}");
+      };
+      let since = recorded.then(|| {
+        SystemTime::UNIX_EPOCH
+          + Duration::from_millis(1_800_000_000_500)
+      });
+      assert_eq!(refill.since, since);
+      assert!(
+        before <= refill.until && refill.until <= SystemTime::now()
+      );
+      assert!(!record.exists(), "the first sync removes the record");
+    }
+  }
+
   /// A mount Core refuses from its start holds nothing to clear, so
   /// the clear changes nothing: no hook runs for it, the record
   /// written ahead of it goes at once, and the pass which fills the
@@ -2705,6 +2874,12 @@ pub(crate) mod tests {
   /// first change after the fill. The clear used to count as a
   /// change whatever it found: one hook run at the refused start,
   /// and one more at the fill.
+  ///
+  /// The fill is a refill ([HookTrigger::Refill]), which this test
+  /// does not count. A refill restarts only a container that started
+  /// while the mount had no contents. A container that the deploy
+  /// made and did not start does not run, and the refill does not
+  /// start it.
   #[test]
   fn a_mount_refused_from_its_start_runs_no_hook() {
     use std::cell::Cell;
@@ -3466,8 +3641,19 @@ pub(crate) mod tests {
       transport,
       shutting_down,
       false,
+      device_refill(),
     )
     .unwrap()
+  }
+
+  /// The refill that the passes of these tests give: a target on the
+  /// device, with no record of a clear.
+  fn device_refill() -> Option<Refill> {
+    Some(Refill {
+      since: None,
+      until: SystemTime::UNIX_EPOCH
+        + Duration::from_secs(1_800_000_000),
+    })
   }
 
   fn created(pending: &mut SyncChanges, path: &str) {
@@ -3489,6 +3675,7 @@ pub(crate) mod tests {
       Transport::Ws,
       false,
       false,
+      device_refill(),
     )
     .unwrap_err();
     assert_eq!(err.to_string(), "boom");
@@ -3496,16 +3683,18 @@ pub(crate) mod tests {
     assert_eq!(pending.written, 1);
 
     // The first success filled a fresh target: not a change the
-    // applications missed.
+    // applications missed, but a refill. Only the containers that
+    // started while the target was empty missed it.
     created(&mut pending, "b");
     let Pass::Synced {
       changes,
       first: true,
-      notify: false,
+      notify: Some(HookTrigger::Refill(told)),
     } = pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false)
     else {
-      panic!("the first sync of a fresh target notified");
+      panic!("the first sync of a fresh target was not a refill");
     };
+    assert_eq!(Some(told), device_refill());
     assert_eq!(changes.written, 2);
     assert!(synced);
     assert_eq!(pending, SyncChanges::default());
@@ -3547,21 +3736,103 @@ pub(crate) mod tests {
       pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
       Pass::Synced {
         first: false,
-        notify: true,
+        notify: Some(HookTrigger::Sync),
         ..
       }
     ));
     assert!(matches!(
       pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
-      Pass::Synced { notify: false, .. }
+      Pass::Synced { notify: None, .. }
+    ));
+    // A subsequent pass into an empty file is a change, and not a
+    // refill.
+    pending.record(
+      Path::new("d"),
+      WriteOutcome::Replaced {
+        previous_empty: true,
+      },
+      1,
+    );
+    assert!(matches!(
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
+      Pass::Synced {
+        notify: Some(HookTrigger::Sync),
+        ..
+      }
     ));
 
     // Never while shutting down.
     created(&mut pending, "c");
     assert!(matches!(
       pass(&mut synced, &mut pending, Ok(()), Transport::Ws, true),
-      Pass::Synced { notify: false, .. }
+      Pass::Synced { notify: None, .. }
     ));
+  }
+
+  /// A first sync is a refill only if it wrote contents to a target
+  /// on the device that had none. A pass that wrote only empty files
+  /// changed nothing that an application reads. A target that is not
+  /// on the device (a Kubernetes object) has no refill: the shutdown
+  /// does not clear it. A first sync while Periphery stops tells
+  /// nothing. A revocation clear before the start makes the refill a
+  /// change for each hook.
+  #[test]
+  fn a_refill_is_a_first_sync_that_wrote_contents() {
+    let first_sync = |pending: &mut SyncChanges,
+                      refill: Option<Refill>,
+                      shutting_down: bool,
+                      revoked: bool| {
+      let Pass::Synced {
+        first: true,
+        notify,
+        ..
+      } = after_pass(
+        &mut false,
+        false,
+        pending,
+        Ok(()),
+        Transport::Ws,
+        shutting_down,
+        revoked,
+        refill,
+      )
+      .unwrap()
+      else {
+        panic!("expected a first sync");
+      };
+      notify
+    };
+    let mut empty = SyncChanges::default();
+    empty.record(Path::new("a"), WriteOutcome::Created, 0);
+    assert_eq!(
+      first_sync(&mut empty, device_refill(), false, false),
+      None
+    );
+
+    let full = || {
+      let mut full = SyncChanges::default();
+      full.record(
+        Path::new("a"),
+        WriteOutcome::Replaced {
+          previous_empty: true,
+        },
+        3,
+      );
+      full
+    };
+    assert_eq!(
+      first_sync(&mut full(), device_refill(), false, false),
+      device_refill().map(HookTrigger::Refill)
+    );
+    assert_eq!(first_sync(&mut full(), None, false, false), None);
+    assert_eq!(
+      first_sync(&mut full(), device_refill(), true, false),
+      None
+    );
+    assert_eq!(
+      first_sync(&mut full(), device_refill(), false, true),
+      Some(HookTrigger::Sync)
+    );
   }
 
   /// A refusal answered before any pass synced keeps the loop going
@@ -3578,6 +3849,7 @@ pub(crate) mod tests {
       Transport::Ws,
       false,
       false,
+      device_refill(),
     )
     .unwrap();
     assert!(matches!(
@@ -3597,13 +3869,16 @@ pub(crate) mod tests {
       Transport::Ws,
       false,
       false,
+      device_refill(),
     )
     .unwrap();
+    // The refusal left the target with no contents: the containers
+    // that started before the access came back get the refill.
     assert!(matches!(
       filled,
       Pass::Synced {
         first: true,
-        notify: false,
+        notify: Some(HookTrigger::Refill(_)),
         ..
       }
     ));
@@ -3620,7 +3895,7 @@ pub(crate) mod tests {
       pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
       Pass::Synced {
         first: true,
-        notify: true,
+        notify: Some(HookTrigger::Sync),
         ..
       }
     ));
@@ -3652,7 +3927,7 @@ pub(crate) mod tests {
     assert_eq!(pending.moved, 1);
     let Pass::Synced {
       changes,
-      notify: true,
+      notify: Some(HookTrigger::Sync),
       ..
     } = pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false)
     else {

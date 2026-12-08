@@ -324,6 +324,7 @@ services:
 
 - Because the tmpfs survives Periphery restarts, the container's view of the file stays stable.
 - The Periphery images ship a healthcheck that reports healthy once **every** configured mount has completed its first successful sync, so dependent containers gate startup with `depends_on: condition: service_healthy`.
+- When the Docker daemon starts, it does not obey `depends_on` from compose files. Add a [`container=` hook](./change-hooks.md#restart-containers-that-started-before-the-first-sync) to restart any containers that started before the first sync finished populating the files.
 - A Docker Swarm service can load the files through a [local volume](./swarm.mdx#files-on-a-volume), but services mainly get their configuration through [Swarm secrets](./swarm.mdx#swarm-secrets).
 
 ## Syncing

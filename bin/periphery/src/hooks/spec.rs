@@ -363,6 +363,52 @@ impl ActionSpec {
     }
   }
 
+  /// Tells if the hook runs for a refill
+  /// ([super::HookTrigger::Refill]). Only a `container=` hook runs for
+  /// it. The engine gives the time that each container started. The
+  /// hook restarts the containers that started while the target had
+  /// no contents. The other hooks have no such time to compare.
+  pub fn acts_on_refill(&self) -> bool {
+    match self {
+      ActionSpec::Container(_) => true,
+      #[cfg(test)]
+      ActionSpec::Test(_) => true,
+      ActionSpec::Service(_)
+      | ActionSpec::Http(_)
+      | ActionSpec::Exec(_)
+      | ActionSpec::Kill(_)
+      | ActionSpec::Rollout(_) => false,
+    }
+  }
+
+  /// Tells if a run for the refill `refill` has work to do. It has
+  /// work if a target started in the time of the refill. It also has
+  /// work if the engine did not tell when a target started. The
+  /// result is `Ok(false)` if no target started in that time. The
+  /// dispatcher then does not start the run (refer to
+  /// [super::run_once]).
+  ///
+  /// An error starts the run, and the run tells the error. A hook that
+  /// does not run for a refill ([ActionSpec::acts_on_refill]) has no
+  /// work.
+  pub async fn refill_needed(
+    &self,
+    refill: &super::Refill,
+  ) -> anyhow::Result<bool> {
+    match self {
+      ActionSpec::Container(action) => {
+        action.refill_needed(refill).await
+      }
+      #[cfg(test)]
+      ActionSpec::Test(_) => Ok(true),
+      ActionSpec::Service(_)
+      | ActionSpec::Http(_)
+      | ActionSpec::Exec(_)
+      | ActionSpec::Kill(_)
+      | ActionSpec::Rollout(_) => Ok(false),
+    }
+  }
+
   /// A change of a mount the hook selects is on disk: told as the
   /// dispatcher takes the change's report, before the wave it joins
   /// runs. For an action which compares what it finds at its run

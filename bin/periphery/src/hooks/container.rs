@@ -28,10 +28,24 @@
 //! signal reaches a task like any other container. A container
 //! named is not looked up: a task's name ends with its id, which no
 //! hook names for long.
+//!
+//! For a refill (refer to [super::Refill]), the hook restarts only the
+//! containers that started while the targets had no contents. The
+//! inspect of each container (`GET /containers/{id}/json`) gives the
+//! time that it started. A socket proxy must let Periphery get the
+//! inspect (`CONTAINERS=1`), also for a container that the spec names.
+//! If the engine does not give the time, the hook does not restart the
+//! container, and it gives a warning. A refill does not start a
+//! container that does not run: for example, a person stopped it.
+//! This is important when the time of the refill has no start: the
+//! start time of each stopped container is then in that time.
 
 use std::{
-  fmt, os::unix::fs::FileTypeExt as _, path::PathBuf, sync::OnceLock,
-  time::Duration,
+  fmt,
+  os::unix::fs::FileTypeExt as _,
+  path::PathBuf,
+  sync::OnceLock,
+  time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, anyhow};
@@ -39,8 +53,9 @@ use cicada_client::reqwest::{self, Client, Response, StatusCode};
 use serde::Deserialize;
 
 use super::{
-  HookChange, ParseContext, RunOutput,
+  HookChange, HookTrigger, ParseContext, Refill, RunOutput,
   http::{body_start, excerpt},
+  show_time,
   signal::{Signal, parse_signal},
   spec::HookParams,
 };
@@ -373,6 +388,102 @@ struct ApiError {
   message: String,
 }
 
+/// The inspect of a container, as far as a refill reads it.
+#[derive(Deserialize)]
+struct Inspected {
+  #[serde(rename = "State", default)]
+  state: InspectedState,
+}
+
+#[derive(Default, Deserialize)]
+struct InspectedState {
+  /// The status of the container, for example `running`, `created`
+  /// or `exited`.
+  #[serde(rename = "Status", default)]
+  status: String,
+  /// `true` if the container runs. Docker also gives `true` while it
+  /// waits to start the container again (`restarting`).
+  #[serde(rename = "Running", default)]
+  running: bool,
+  /// `true` while the engine waits to start the container again,
+  /// because of its restart policy.
+  #[serde(rename = "Restarting", default)]
+  restarting: bool,
+  /// The time that the container started, in RFC 3339. Docker and
+  /// Podman give the zero time of Go (`0001-01-01T00:00:00Z`) for a
+  /// container that did not start.
+  #[serde(rename = "StartedAt", default)]
+  started_at: String,
+}
+
+/// When a container started, from its inspect
+/// ([ContainerAction::started]).
+#[derive(Debug, PartialEq, Eq)]
+enum StartTime {
+  /// The container runs, or the engine waits to start it again. It
+  /// started at this time.
+  At(SystemTime),
+  /// The container does not run. The text is its status, for example
+  /// `exited`. A refill does not start the container.
+  Stopped(String),
+  /// The engine has no such container.
+  Gone,
+  /// The engine did not give the time. `denied` is `true` for a
+  /// status of 403, for example from a socket proxy. `why` is the
+  /// response.
+  Untold { denied: bool, why: String },
+}
+
+/// Reads the start time of a container from the state of its
+/// inspect (`state`).
+fn start_time(state: &InspectedState) -> StartTime {
+  if !state.running && !state.restarting {
+    return StartTime::Stopped(state.status.clone());
+  }
+  let text = &state.started_at;
+  match chrono::DateTime::parse_from_rfc3339(text) {
+    Ok(at) if at.timestamp() > 0 => {
+      StartTime::At(SystemTime::from(at))
+    }
+    Ok(_) => StartTime::Untold {
+      denied: false,
+      why: format!("the start time {text:?} is the zero time"),
+    },
+    Err(e) => StartTime::Untold {
+      denied: false,
+      why: format!("the start time {text:?} is not a time: {e}"),
+    },
+  }
+}
+
+/// Gives the warning that the engine did not give the time that the
+/// container `name` started. `why` is the response. If `denied` is
+/// `true`, the warning also gives the procedure for a socket proxy.
+/// `verb` is the name of the hook operation, for example `restart`.
+fn warn_untold(name: &str, why: &str, denied: bool, verb: &str) {
+  if denied {
+    warn!(
+      "[HOOK] container: cannot tell when {name} started ({why}), nothing to {verb} for the refill | a socket proxy must allow the inspect (tecnativa/docker-socket-proxy: CONTAINERS=1)"
+    );
+  } else {
+    warn!(
+      "[HOOK] container: cannot tell when {name} started ({why}), nothing to {verb} for the refill"
+    );
+  }
+}
+
+/// The text of a response with the status `status` and the error
+/// message `message` ([error_message]). A response with no body has
+/// its status as the message. The text then shows the status one
+/// time.
+fn answered(status: StatusCode, message: String) -> String {
+  if message == status.to_string() {
+    message
+  } else {
+    format!("{status}: {message}")
+  }
+}
+
 /// Reads the stop timeout of a container hook, in seconds: the
 /// value of `timeout=` or of `t=` (`key`). A value that is not a
 /// time is an error, with the name that the spec gives.
@@ -485,7 +596,7 @@ impl ContainerAction {
 
   pub async fn run(
     &self,
-    _change: &HookChange,
+    change: &HookChange,
     output: &RunOutput,
   ) -> anyhow::Result<()> {
     let containers = match (self.resolve().await?, &self.target) {
@@ -524,6 +635,14 @@ impl ContainerAction {
       });
       return Ok(());
     }
+    // A refill: only the containers that started while the targets
+    // had no contents read them empty.
+    let containers = match change.trigger {
+      HookTrigger::Refill(refill) => {
+        self.started_in(&refill, containers, output).await?
+      }
+      HookTrigger::Sync | HookTrigger::Event => containers,
+    };
     // One after another, a rolling restart of label-matched
     // replicas. Each request carries its own timeout, which bounds
     // the attempt (the dispatcher sets none for container).
@@ -548,6 +667,152 @@ impl ContainerAction {
     // A retry hits the ones that succeeded again: a spare restart
     // beats a container left on stale configuration.
     failed.map_or(Ok(()), Err)
+  }
+
+  /// Tells if a run for the refill `refill` has work to do (refer to
+  /// [super::spec::ActionSpec::refill_needed]). The run then tells the
+  /// result for each container: this function writes no log line at
+  /// the info level.
+  ///
+  /// If the engine rejects the list of a `label:` target, the list
+  /// gives a warning ([ContainerAction::resolve]). If the engine
+  /// rejects the inspect of a container (status 403), this function
+  /// gives the warning. For example, an operator selected a socket
+  /// proxy that does not let Periphery get the inspect. A run cannot
+  /// find more, and a report at each start of Periphery has no use.
+  /// The result is then `false`.
+  pub(super) async fn refill_needed(
+    &self,
+    refill: &Refill,
+  ) -> anyhow::Result<bool> {
+    let containers = match self.resolve().await? {
+      Listed::Found(containers) => containers,
+      Listed::Refused(_) => return Ok(false),
+    };
+    for container in &containers {
+      match self.started(&container.id).await? {
+        StartTime::At(at) if refill.contains(at) => return Ok(true),
+        StartTime::Untold { denied: true, why } => {
+          warn_untold(&container.name, &why, true, &self.verb())
+        }
+        StartTime::Untold { denied: false, .. } => return Ok(true),
+        StartTime::At(_)
+        | StartTime::Stopped(_)
+        | StartTime::Gone => {}
+      }
+    }
+    Ok(false)
+  }
+
+  /// Gets the containers of `containers` that started in the time of
+  /// the refill `refill`: these containers read an empty target. For
+  /// each other container, the function gives the cause in the log
+  /// and in `output`: the hook does not restart it.
+  async fn started_in(
+    &self,
+    refill: &Refill,
+    containers: Vec<Found>,
+    output: &RunOutput,
+  ) -> anyhow::Result<Vec<Found>> {
+    let verb = self.verb();
+    let mut started = Vec::new();
+    for container in containers {
+      let name = container.name.clone();
+      match self.started(&container.id).await? {
+        StartTime::At(at) if refill.contains(at) => {
+          debug!(
+            "[HOOK] container: {name} started at {} while the mounts had no contents",
+            show_time(at)
+          );
+          output.push(format!(
+            "container {name} started at {}, while the mounts had no contents",
+            show_time(at)
+          ));
+          started.push(container);
+        }
+        StartTime::At(at) => {
+          let when = if at < refill.until {
+            "before the mounts were cleared"
+          } else {
+            "after the mounts were filled"
+          };
+          info!(
+            "[HOOK] container: {name} started at {}, {when}: nothing to {verb}",
+            show_time(at)
+          );
+          output.push(format!(
+            "container {name} started at {}, {when}: nothing to {verb}",
+            show_time(at)
+          ));
+        }
+        StartTime::Stopped(status) => {
+          let status = if status.is_empty() {
+            "not running".to_string()
+          } else {
+            status
+          };
+          info!(
+            "[HOOK] container: {name} is {status}, nothing to {verb}"
+          );
+          output.push(format!(
+            "container {name} is {status}, nothing to {verb}"
+          ));
+        }
+        StartTime::Gone => {
+          info!(
+            "[HOOK] container: no such container: {name}, nothing to {verb}"
+          );
+          output.push(format!("no such container: {name}"));
+        }
+        StartTime::Untold { denied, why } => {
+          warn_untold(&name, &why, denied, &verb);
+          output.push(format!(
+            "cannot tell when container {name} started ({why}), not acted on"
+          ));
+        }
+      }
+    }
+    Ok(started)
+  }
+
+  /// Gets the time that the container `id` started, from its inspect
+  /// (`GET /containers/{id}/json`). The result is an error if the
+  /// engine sends no response, or a response with a status of 5xx. A
+  /// run then tries again.
+  async fn started(&self, id: &str) -> anyhow::Result<StartTime> {
+    let url = self.url(&format!("/containers/{id}/json"));
+    let response =
+      self.client.get(&url).send().await.map_err(|e| {
+        anyhow!(
+          "container: failed to inspect {id} | {}",
+          e.without_url()
+        )
+      })?;
+    let status = response.status();
+    match status.as_u16() {
+      200 => {}
+      404 => return Ok(StartTime::Gone),
+      400..=499 => {
+        return Ok(StartTime::Untold {
+          denied: status == StatusCode::FORBIDDEN,
+          why: answered(status, error_message(response).await),
+        });
+      }
+      _ => {
+        return Err(anyhow!(
+          "container: inspecting {id} failed | {status}: {}",
+          error_message(response).await
+        ));
+      }
+    }
+    let inspected =
+      response.json::<Inspected>().await.map_err(|e| {
+        anyhow!(
+          "container: unexpected inspect of {id} | {}",
+          e.without_url()
+        )
+      })?;
+    Ok(start_time(&inspected.state))
   }
 
   /// How long a restart request may take: the stop timeout plus
@@ -613,11 +878,7 @@ impl ContainerAction {
     if !status.is_success() {
       let message = error_message(response).await;
       // An answer without a body has its status for a message.
-      let answer = if message == status.to_string() {
-        message.clone()
-      } else {
-        format!("{status}: {message}")
-      };
+      let answer = answered(status, message.clone());
       return match status.as_u16() {
         403 => {
           match &self.target {
@@ -1192,6 +1453,253 @@ mod tests {
       );
     }
     assert!(requests.try_recv().is_err());
+  }
+
+  /// A time of these tests: `secs` seconds after 2027-01-15T08:00:00Z.
+  fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs)
+  }
+
+  /// The inspect of a container that runs and that started at [at]
+  /// `secs`, as the engine sends it.
+  fn inspect_at(secs: u64) -> &'static str {
+    Box::leak(
+      format!(
+        r#"{{"Id":"x","State":{{"Status":"running","Running":true,"StartedAt":"{}"}}}}"#,
+        show_time(at(secs))
+      )
+      .into_boxed_str(),
+    )
+  }
+
+  /// The refill of these tests: the mounts were empty from [at] 10 to
+  /// [at] 20.
+  fn refill_change() -> HookChange {
+    HookChange {
+      mounts: Vec::new(),
+      trigger: HookTrigger::Refill(Refill {
+        since: Some(at(10)),
+        until: at(20),
+      }),
+    }
+  }
+
+  /// Docker gives the start time in UTC, Podman with the offset of the
+  /// host. The two engines give the zero time of Go for a container
+  /// that did not start. A container that does not run has no start
+  /// time for a refill: its status gives the cause. Docker tells that
+  /// a container runs while it waits to start it again.
+  #[test]
+  fn start_times_of_docker_and_podman() {
+    let read = |json: &str| {
+      start_time(
+        &serde_json::from_str::<Inspected>(json).unwrap().state,
+      )
+    };
+    let started = SystemTime::UNIX_EPOCH
+      + Duration::new(1_800_000_015, 123_456_789);
+    assert_eq!(
+      read(
+        r#"{"State":{"Status":"running","Running":true,"Restarting":false,"StartedAt":"2027-01-15T08:00:15.123456789Z"}}"#
+      ),
+      StartTime::At(started)
+    );
+    assert_eq!(
+      read(
+        r#"{"State":{"Status":"running","Running":true,"StartedAt":"2027-01-15T09:00:15.123456789+01:00"}}"#
+      ),
+      StartTime::At(started)
+    );
+    assert_eq!(
+      read(
+        r#"{"State":{"Status":"restarting","Running":true,"Restarting":true,"StartedAt":"2027-01-15T08:00:15.123456789Z"}}"#
+      ),
+      StartTime::At(started)
+    );
+    assert_eq!(
+      read(
+        r#"{"State":{"Status":"created","Running":false,"StartedAt":"0001-01-01T00:00:00Z"}}"#
+      ),
+      StartTime::Stopped("created".to_string())
+    );
+    assert_eq!(
+      read(
+        r#"{"State":{"Status":"exited","Running":false,"StartedAt":"2027-01-15T08:00:15Z"}}"#
+      ),
+      StartTime::Stopped("exited".to_string())
+    );
+    assert_eq!(read("{}"), StartTime::Stopped(String::new()));
+    for started in ["0001-01-01T00:00:00Z", "", "yesterday"] {
+      let json = format!(
+        r#"{{"State":{{"Status":"running","Running":true,"StartedAt":"{started}"}}}}"#
+      );
+      assert!(
+        matches!(
+          read(&json),
+          StartTime::Untold { denied: false, .. }
+        ),
+        "{started:?}"
+      );
+    }
+  }
+
+  /// A refill restarts only the containers that started while the
+  /// mounts had no contents. For each other container, the run gives
+  /// the cause:
+  /// - The container started before the clear or after the sync.
+  /// - The container does not run.
+  /// - The engine does not have the container.
+  /// - The engine did not give the start time. This gives a warning,
+  ///   with the procedure for a socket proxy.
+  ///
+  /// A container that stopped after it started in that time stays
+  /// stopped.
+  #[tokio::test]
+  async fn a_refill_restarts_only_the_containers_started_while_empty()
+  {
+    const LIST: &str = r#"[
+      {"Id":"aaaa","Names":["/before"]},
+      {"Id":"bbbb","Names":["/during"]},
+      {"Id":"cccc","Names":["/after"]},
+      {"Id":"dddd","Names":["/created"]},
+      {"Id":"eeee","Names":["/stopped"]},
+      {"Id":"ffff","Names":["/gone"]},
+      {"Id":"gggg","Names":["/denied"]}
+    ]"#;
+    let (base, mut requests) = serve(vec![
+      (200, LIST),
+      (200, inspect_at(5)),
+      (200, inspect_at(15)),
+      (200, inspect_at(25)),
+      (
+        200,
+        r#"{"State":{"Status":"created","Running":false,"StartedAt":"0001-01-01T00:00:00Z"}}"#,
+      ),
+      (
+        200,
+        r#"{"State":{"Status":"exited","Running":false,"StartedAt":"2027-01-15T08:00:15Z"}}"#,
+      ),
+      (404, r#"{"message":"No such container: ffff"}"#),
+      (403, ""),
+      (204, ""),
+    ])
+    .await;
+    let restart = action("label:cicada.reload", "", &base);
+    let logged = crate::tests::util::Logged::start();
+    let output = RunOutput::new();
+    restart.run(&refill_change(), &output).await.unwrap();
+
+    assert!(
+      received(&mut requests)
+        .await
+        .path
+        .starts_with("/containers/json?")
+    );
+    for id in ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg"]
+    {
+      assert_eq!(
+        received(&mut requests).await.path,
+        format!("/containers/{id}/json")
+      );
+    }
+    let only = received(&mut requests).await;
+    assert_eq!(
+      (only.method.as_str(), only.path.as_str()),
+      ("POST", "/containers/bbbb/restart")
+    );
+    assert!(requests.try_recv().is_err());
+
+    assert_eq!(
+      output.text().unwrap(),
+      [
+        "container before started at 2027-01-15T08:00:05.000Z, before the mounts were cleared: nothing to restart",
+        "container during started at 2027-01-15T08:00:15.000Z, while the mounts had no contents",
+        "container after started at 2027-01-15T08:00:25.000Z, after the mounts were filled: nothing to restart",
+        "container created is created, nothing to restart",
+        "container stopped is exited, nothing to restart",
+        "no such container: gone",
+        "cannot tell when container denied started (403 Forbidden), not acted on",
+        "restart container during: done",
+      ]
+      .join("\n")
+    );
+    let warned = logged.lines(tracing::Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:#?}");
+    assert!(
+      warned[0].starts_with(
+        "WARN [HOOK] container: cannot tell when denied started (403 Forbidden)"
+      ) && warned[0].contains("CONTAINERS=1"),
+      "{warned:#?}"
+    );
+  }
+
+  /// A refill has work only if a container started while the mounts
+  /// had no contents. It also has work if the engine gave a start time
+  /// that is not a time: the run then tells it. Periphery gets the
+  /// inspect of a container that the spec names by its name. If the
+  /// engine sends no response, the result is an error, and the run
+  /// tries again. If the engine rejects the inspect or the list of a
+  /// label, a run cannot find more. Periphery then gives a warning,
+  /// and the refill has no work.
+  #[tokio::test]
+  async fn a_refill_has_work_only_for_a_container_started_while_empty()
+   {
+    let HookTrigger::Refill(refill) = refill_change().trigger else {
+      unreachable!("the change of these tests is a refill");
+    };
+    let (base, mut requests) = serve(vec![
+      (200, inspect_at(5)),
+      (200, inspect_at(15)),
+      (403, ""),
+      (
+        200,
+        r#"{"State":{"Status":"running","Running":true,"StartedAt":"yesterday"}}"#,
+      ),
+      (404, ""),
+      (500, "boom"),
+      (403, ""),
+    ])
+    .await;
+    let logged = crate::tests::util::Logged::start();
+    let named = action("app", "", &base);
+    assert!(!named.refill_needed(&refill).await.unwrap());
+    assert_eq!(
+      received(&mut requests).await.path,
+      "/containers/app/json"
+    );
+    assert!(named.refill_needed(&refill).await.unwrap());
+    assert!(!named.refill_needed(&refill).await.unwrap());
+    assert!(named.refill_needed(&refill).await.unwrap());
+    assert!(!named.refill_needed(&refill).await.unwrap());
+    let err = named.refill_needed(&refill).await.unwrap_err();
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    let labeled = action("label:cicada.reload", "", &base);
+    assert!(!labeled.refill_needed(&refill).await.unwrap());
+    for _ in 0..5 {
+      received(&mut requests).await;
+    }
+    assert!(
+      received(&mut requests)
+        .await
+        .path
+        .starts_with("/containers/json?")
+    );
+    assert!(requests.try_recv().is_err());
+
+    let warned = logged.lines(tracing::Level::WARN);
+    assert_eq!(warned.len(), 2, "{warned:#?}");
+    assert!(
+      warned[0].starts_with(
+        "WARN [HOOK] container: cannot tell when app started (403 Forbidden), nothing to restart for the refill"
+      ) && warned[0].contains("CONTAINERS=1"),
+      "{warned:#?}"
+    );
+    assert!(
+      warned[1].starts_with(
+        "WARN [HOOK] container: listing containers by label denied"
+      ),
+      "{warned:#?}"
+    );
   }
 
   fn percent_decode(s: &str) -> String {

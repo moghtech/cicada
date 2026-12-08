@@ -44,6 +44,9 @@ services:
   #   environment:
   #     POST: 1
   #     ALLOW_RESTARTS: 1
+  #     ## For 'label:' targets, and to restart containers that started
+  #     ## before the first sync. It also gives access to make containers.
+  #     # CONTAINERS: 1
   #   volumes:
   #     - /var/run/docker.sock:/var/run/docker.sock:ro
 

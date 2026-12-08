@@ -58,9 +58,7 @@ impl Pending {
     }) {
       self.mounts.push(mount);
     }
-    if trigger == HookTrigger::Sync {
-      self.trigger = HookTrigger::Sync;
-    }
+    self.trigger = self.trigger.merge(trigger);
   }
 }
 
@@ -340,6 +338,69 @@ mod tests {
 
   fn names(launch: &Launch) -> String {
     launch.change.mount_names()
+  }
+
+  /// A wave of refills is a refill, with the time of all of them: from
+  /// the first clear to the last sync. A refill with no start
+  /// gives a time with no start. A sync or an event in the wave makes
+  /// it a run for each target, with no time to compare.
+  #[tokio::test(start_paused = true)]
+  async fn refills_join_into_one_refill_of_their_full_time() {
+    use std::time::SystemTime;
+
+    use super::super::Refill;
+    let t0 = Instant::now();
+    let s = Duration::from_secs;
+    let at = |secs| SystemTime::UNIX_EPOCH + s(1_800_000_000 + secs);
+    let refill = |since: Option<u64>, until| {
+      HookTrigger::Refill(Refill {
+        since: since.map(at),
+        until: at(until),
+      })
+    };
+    let wave = |triggers: Vec<HookTrigger>| {
+      let mut sched = scheduler(1);
+      for (i, trigger) in triggers.into_iter().enumerate() {
+        sched.changed([0], &mount(&i.to_string()), trigger, t0);
+      }
+      sched.due(t0 + s(1)).remove(0).change.trigger
+    };
+    assert_eq!(
+      wave(vec![refill(Some(10), 20), refill(Some(5), 15)]),
+      refill(Some(5), 20)
+    );
+    assert_eq!(
+      wave(vec![refill(Some(10), 20), refill(None, 15)]),
+      refill(None, 20)
+    );
+    assert_eq!(
+      wave(vec![refill(Some(10), 20), HookTrigger::Event]),
+      HookTrigger::Event
+    );
+    assert_eq!(
+      wave(vec![
+        HookTrigger::Event,
+        refill(None, 15),
+        HookTrigger::Sync
+      ]),
+      HookTrigger::Sync
+    );
+    // The time contains a start after the clear, and before the end
+    // of the sync. With no record, it contains each start before the
+    // end.
+    let window = Refill {
+      since: Some(at(10)),
+      until: at(20),
+    };
+    assert!(!window.contains(at(10)));
+    assert!(window.contains(at(11)));
+    assert!(!window.contains(at(20)));
+    let no_start = Refill {
+      since: None,
+      until: at(20),
+    };
+    assert!(no_start.contains(SystemTime::UNIX_EPOCH));
+    assert!(!no_start.contains(at(21)));
   }
 
   #[tokio::test(start_paused = true)]

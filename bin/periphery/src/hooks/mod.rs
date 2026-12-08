@@ -22,7 +22,7 @@ use std::{
   fmt,
   path::PathBuf,
   sync::{Arc, Mutex, OnceLock},
-  time::Duration,
+  time::{Duration, SystemTime},
 };
 
 use cicada_client::{
@@ -151,6 +151,12 @@ pub enum HookTrigger {
   /// Core pushed a change event for a FUSE mount, which serves
   /// its contents live and writes nothing.
   Event,
+  /// The first sync after a start of Periphery filled a target that
+  /// had no contents ([Refill]). Only a `container=` hook runs for
+  /// it, and only for the containers that started while the target
+  /// was empty ([spec::ActionSpec::acts_on_refill]). Cicada gets the
+  /// report of the run as a report of [HookTrigger::Sync].
+  Refill(Refill),
 }
 
 impl HookTrigger {
@@ -158,6 +164,7 @@ impl HookTrigger {
     match self {
       HookTrigger::Sync => "sync",
       HookTrigger::Event => "event",
+      HookTrigger::Refill(_) => "refill",
     }
   }
 
@@ -165,10 +172,77 @@ impl HookTrigger {
   fn wire(self) -> cicada_client::entities::hook_run::HookTrigger {
     use cicada_client::entities::hook_run::HookTrigger as Wire;
     match self {
-      HookTrigger::Sync => Wire::Sync,
+      HookTrigger::Sync | HookTrigger::Refill(_) => Wire::Sync,
       HookTrigger::Event => Wire::Event,
     }
   }
+
+  /// The trigger of a wave with the changes of `self` and of
+  /// `other`. A sync is more important than an event. An event is
+  /// more important than a refill. With a sync or an event in the
+  /// wave, the hook runs for each target. Two refills give one
+  /// refill, with the time of the two ([Refill::with]).
+  fn merge(self, other: HookTrigger) -> HookTrigger {
+    match (self, other) {
+      (HookTrigger::Sync, _) | (_, HookTrigger::Sync) => {
+        HookTrigger::Sync
+      }
+      (HookTrigger::Event, _) | (_, HookTrigger::Event) => {
+        HookTrigger::Event
+      }
+      (HookTrigger::Refill(one), HookTrigger::Refill(other)) => {
+        HookTrigger::Refill(one.with(other))
+      }
+    }
+  }
+}
+
+/// The time in which the target of a mount had no contents. This
+/// time starts at the clear of the target. It stops at the end of the
+/// first sync after a start of Periphery ([HookTrigger::Refill]). An
+/// application that started in this time read an empty target. For
+/// example, Docker starts the containers again when it starts, and it
+/// does not wait until their `depends_on` are healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refill {
+  /// The time of the clear that removed the contents of the target,
+  /// from its record
+  /// ([crate::filesystem::cleared]). `None` if there is no record,
+  /// for example after a reboot: the time then has no start.
+  pub since: Option<SystemTime>,
+  /// The time at the end of the sync that filled the target.
+  pub until: SystemTime,
+}
+
+impl Refill {
+  /// The time of a wave with the refills `self` and `other`: from
+  /// the first of the two starts to the last of the two ends. A
+  /// container that started in this time read an empty target of the
+  /// two, if it uses that target.
+  fn with(self, other: Refill) -> Refill {
+    Refill {
+      since: self
+        .since
+        .zip(other.since)
+        .map(|(one, two)| one.min(two)),
+      until: self.until.max(other.until),
+    }
+  }
+
+  /// Tells if a container that started at `started` started in this
+  /// time. This is `true` if it started before the end of the sync,
+  /// and after the clear (if the time has a start).
+  pub fn contains(&self, started: SystemTime) -> bool {
+    self.since.is_none_or(|since| since < started)
+      && started < self.until
+  }
+}
+
+/// The text of the time `at` in a log line or a run report: RFC 3339
+/// in UTC, with milliseconds.
+pub(crate) fn show_time(at: SystemTime) -> String {
+  chrono::DateTime::<chrono::Utc>::from(at)
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// One coalesced wave of changes a hook runs for: the mounts that
@@ -589,10 +663,12 @@ fn list<'a>(mounts: impl Iterator<Item = &'a MountRef>) -> String {
 }
 
 /// A sync pass changed the mount's contents on disk. Non-blocking:
-/// called from the mount's own thread.
-pub fn changed(mount: &MountRef) {
+/// called from the mount's own thread. `trigger` is
+/// [HookTrigger::Sync], or [HookTrigger::Refill] for a first sync
+/// that filled a target with no contents.
+pub fn changed(mount: &MountRef, trigger: HookTrigger) {
   if let Some(dispatcher) = DISPATCHER.get() {
-    dispatcher.push(mount.clone(), HookTrigger::Sync);
+    dispatcher.push(mount.clone(), trigger);
   }
 }
 
@@ -795,7 +871,8 @@ impl Dispatcher {
   }
 
   /// Queues a changed mount for the loop. A mount already queued
-  /// is not queued twice; a sync report outranks an event one.
+  /// is not queued twice; a sync report outranks an event one, and
+  /// an event outranks a refill ([HookTrigger::merge]).
   /// Keyed on mountpoint AND kind: the one pair of mounts allowed
   /// to share a mountpoint is a Kubernetes Secret and ConfigMap of
   /// the same `<namespace>/<name>` (see `collide`), and they are
@@ -809,14 +886,34 @@ impl Dispatcher {
           && queued.kind == mount.kind
       }) {
         Some((_, queued_trigger)) => {
-          if trigger == HookTrigger::Sync {
-            *queued_trigger = HookTrigger::Sync;
-          }
+          *queued_trigger = queued_trigger.merge(trigger);
         }
         None => inbox.push((mount, trigger)),
       }
     }
     self.notify.notify_one();
+  }
+
+  /// The hooks that a report of `mount` with `trigger` goes to, by
+  /// their index: the hooks that select the mount. A refill goes only
+  /// to the hooks that run for it
+  /// ([spec::ActionSpec::acts_on_refill]).
+  fn hooks_for(
+    &self,
+    mount: &MountRef,
+    trigger: HookTrigger,
+  ) -> Vec<usize> {
+    let refill = matches!(trigger, HookTrigger::Refill(_));
+    self
+      .hooks
+      .iter()
+      .enumerate()
+      .filter(|(_, hook)| {
+        hook.matches(mount)
+          && (!refill || hook.action.acts_on_refill())
+      })
+      .map(|(i, _)| i)
+      .collect()
   }
 
   fn take_inbox(&self) -> Vec<(MountRef, HookTrigger)> {
@@ -843,13 +940,7 @@ impl Dispatcher {
     loop {
       let now = Instant::now();
       for (mount, trigger) in self.take_inbox() {
-        let matching = self
-          .hooks
-          .iter()
-          .enumerate()
-          .filter(|(_, hook)| hook.matches(&mount))
-          .map(|(i, _)| i)
-          .collect::<Vec<_>>();
+        let matching = self.hooks_for(&mount, trigger);
         // The change is on disk now: an action which compares
         // what it finds at its run with what was there at the
         // change takes its look (see [spec::ActionSpec::changed]).
@@ -962,11 +1053,27 @@ impl Dispatcher {
 /// with its duration. No action adds a line of its own saying the
 /// same (see [spec::ActionSpec::run]). A failure is logged by
 /// [Dispatcher::completed], with what follows it.
+///
+/// For a refill ([HookTrigger::Refill]), the hook first finds if a
+/// target started while the mounts had no contents
+/// ([spec::ActionSpec::refill_needed]). If no target started in that
+/// time, the hook has no work. It then gives no log line at the info
+/// level and no report: this is the usual result when Periphery
+/// starts.
 async fn run_once(
   hook: &'static Hook,
   launch: Launch,
   report: ReportFn,
 ) -> (usize, u64, Option<String>) {
+  if let HookTrigger::Refill(refill) = launch.change.trigger
+    && let Ok(false) = hook.action.refill_needed(&refill).await
+  {
+    debug!(
+      "[HOOK] '{}': no target started while {} had no contents, nothing to do",
+      hook.label, launch.change
+    );
+    return (launch.hook, launch.generation, None);
+  }
   let span = info_span!(
     "HookRun",
     hook = %hook.label,
@@ -978,8 +1085,12 @@ async fn run_once(
     otel.status_description = tracing::field::Empty,
   );
   async move {
+    let refill = match launch.change.trigger {
+      HookTrigger::Refill(_) => "the refill of ",
+      HookTrigger::Sync | HookTrigger::Event => "",
+    };
     info!(
-      "[HOOK] Running '{}' for {} (attempt {})",
+      "[HOOK] Running '{}' for {refill}{} (attempt {})",
       hook.label, launch.change, launch.attempt
     );
     let attempt = Attempt::start(
@@ -1411,6 +1522,165 @@ mod tests {
         "{debug:#?}"
       );
     }
+  }
+
+  /// The refill of these tests: the mounts had no contents from 10 s
+  /// to 20 s after 2027-01-15T08:00:00Z.
+  fn refill() -> Refill {
+    let at = |secs: u64| {
+      SystemTime::UNIX_EPOCH
+        + Duration::from_secs(1_800_000_000 + secs)
+    };
+    Refill {
+      since: Some(at(10)),
+      until: at(20),
+    }
+  }
+
+  /// A refill goes only to the hooks that run for it. A `container=`
+  /// hook compares the start time of each container with the time of
+  /// the refill. Each other hook cannot tell if its target read the
+  /// empty mount. A sync or an event goes to each hook that selects
+  /// the mount.
+  #[tokio::test]
+  async fn a_refill_goes_only_to_the_container_hooks() {
+    let ctx = ParseContext {
+      default_mount_root: Path::new("/run/cicada"),
+      container_host: "http://127.0.0.1:1",
+      mountpoints: &[],
+    };
+    let parsed: &'static [Hook] = Box::leak(
+      [
+        "*|container=app",
+        "*|http=http://127.0.0.1:1/reload",
+        "*|exec=true",
+        "db|container=db",
+      ]
+      .iter()
+      .map(|spec| Hook::parse(spec, &ctx).unwrap())
+      .collect::<Vec<_>>()
+      .into_boxed_slice(),
+    );
+    let dispatcher = Dispatcher::for_test(
+      parsed,
+      Duration::from_secs(1),
+      Vec::new(),
+      untold(),
+      no_reports(),
+    );
+    for trigger in [HookTrigger::Sync, HookTrigger::Event] {
+      assert_eq!(
+        dispatcher.hooks_for(&mount("app"), trigger),
+        [0, 1, 2]
+      );
+      assert_eq!(
+        dispatcher.hooks_for(&mount("db"), trigger),
+        [0, 1, 2, 3]
+      );
+    }
+    let trigger = HookTrigger::Refill(refill());
+    assert_eq!(dispatcher.hooks_for(&mount("app"), trigger), [0]);
+    assert_eq!(dispatcher.hooks_for(&mount("db"), trigger), [0, 3]);
+  }
+
+  /// A refill without a container that started while the mounts had
+  /// no contents has no work. The hook then gives no log line at the
+  /// info level and no report: this is the usual result when
+  /// Periphery starts. If a container started in that time, the run
+  /// restarts it. Its report has the trigger of a sync.
+  #[tokio::test]
+  async fn a_refill_runs_only_for_a_container_that_started_while_empty()
+   {
+    const BEFORE: &str = r#"{"State":{"Running":true,"StartedAt":"2027-01-15T08:00:05Z"}}"#;
+    const DURING: &str = r#"{"State":{"Running":true,"StartedAt":"2027-01-15T08:00:15Z"}}"#;
+    let (base, mut requests) = testing::serve(vec![
+      (200, BEFORE),
+      (200, DURING),
+      (200, DURING),
+      (204, ""),
+    ])
+    .await;
+    let ctx = ParseContext {
+      default_mount_root: Path::new("/run/cicada"),
+      container_host: &base,
+      mountpoints: &[],
+    };
+    let hook: &'static Hook = Box::leak(Box::new(
+      Hook::parse("*|container=app", &ctx).unwrap(),
+    ));
+    let launch = || Launch {
+      hook: 0,
+      generation: 0,
+      attempt: 1,
+      change: HookChange {
+        mounts: vec![mount("a")],
+        trigger: HookTrigger::Refill(refill()),
+      },
+    };
+
+    // The container started before the clear.
+    let (report, reports) = recorded_reports();
+    let logged = Logged::start();
+    let (_, _, failed) = run_once(hook, launch(), report).await;
+    assert_eq!(failed, None);
+    assert!(reports.lock().unwrap().is_empty());
+    let lines = logged.lines(Level::INFO);
+    assert!(lines.is_empty(), "{lines:#?}");
+    let debug = logged.lines(Level::DEBUG);
+    assert!(
+      debug.iter().any(|line| line.ends_with(
+        "no target started while a (/run/cicada/a/.env) had no contents, nothing to do"
+      )),
+      "{debug:#?}"
+    );
+    drop(logged);
+    let look = testing::received(&mut requests).await;
+    assert_eq!(
+      (look.method.as_str(), look.path.as_str()),
+      ("GET", "/containers/app/json")
+    );
+
+    // The container started while the mounts had no contents.
+    let (report, reports) = recorded_reports();
+    let logged = Logged::start();
+    let (_, _, failed) = run_once(hook, launch(), report).await;
+    assert_eq!(failed, None);
+    let lines = logged.lines(Level::INFO);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(
+      lines[0],
+      "INFO [HOOK] Running '*|container=app' for the refill of a (/run/cicada/a/.env) (attempt 1)"
+    );
+    assert!(
+      lines[1].starts_with("INFO [HOOK] '*|container=app' done in "),
+      "{lines:#?}"
+    );
+    {
+      let reports = reports.lock().unwrap();
+      assert_eq!(reports.len(), 1);
+      assert_eq!(
+        reports[0].trigger,
+        cicada_client::entities::hook_run::HookTrigger::Sync
+      );
+      assert_eq!(
+        reports[0].output.as_deref(),
+        Some(
+          "container app started at 2027-01-15T08:00:15.000Z, while the mounts had no contents\nrestart container app: done"
+        )
+      );
+    }
+    for (method, path) in [
+      ("GET", "/containers/app/json"),
+      ("GET", "/containers/app/json"),
+      ("POST", "/containers/app/restart"),
+    ] {
+      let request = testing::received(&mut requests).await;
+      assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        (method, path)
+      );
+    }
+    assert!(requests.try_recv().is_err());
   }
 
   #[tokio::test(start_paused = true)]

@@ -259,6 +259,12 @@ impl SyncChanges {
   /// `clear=false` the contents survive, and differing ones mean a
   /// change happened while periphery was down, which the app has
   /// not seen.
+  ///
+  /// A first sync that does not fire can write contents to a target
+  /// that had no contents. The mount loop then reports a refill
+  /// ([super::HookTrigger::Refill]). Only a `container=` hook runs for
+  /// a refill. It restarts only the containers that started while the
+  /// target had no contents.
   pub fn fires(&self, first_sync: bool) -> bool {
     self.changed() > 0 && (!first_sync || self.held_contents)
   }

@@ -143,7 +143,10 @@ pub fn mount(
     }
   }
   if options.clear_on_shutdown {
-    clear::clear(&options.local_mountpoint);
+    crate::filesystem::cleared::clear_and_record(
+      &options.local_mountpoint,
+      || clear::clear(&options.local_mountpoint),
+    );
   } else {
     info!(
       "[TMPFS] Leaving contents of {:?} in place (clear=false)",

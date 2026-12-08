@@ -7,6 +7,7 @@ use cicada_client::{
 
 use crate::options::{FilesystemMountOptions, MountKind, Transport};
 
+pub mod cleared;
 pub mod fuse;
 pub mod kubernetes;
 pub mod owned;

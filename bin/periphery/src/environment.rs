@@ -232,7 +232,10 @@ pub fn mount(
   )?;
 
   if options.clear_on_shutdown {
-    clear(options);
+    crate::filesystem::cleared::clear_and_record(
+      &options.local_mountpoint,
+      || clear(options),
+    );
   } else {
     info!(
       "[ENV] Leaving contents of {:?} in place (clear=false)",

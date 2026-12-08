@@ -94,6 +94,7 @@ In this example, Grafana reads both variables from the files using the environme
 ### Additional notes
 
 - `depends_on` with `condition: service_healthy` prevents Grafana from starting until every mount finished its first sync using the Periphery image's built-in healthcheck.
+- When the Docker daemon starts, for example after a reboot, it does not obey `depends_on`. Add a [`container=` hook](./delivery/change-hooks.md#restart-containers-that-started-before-the-first-sync) to restart Grafana in case it started before the first sync was able to populate the files.
 - Using `uid=` gives ownership to the grafana user, important so grafana can read them. See [secret directory mounts](./delivery/mounts.md#secret-directory-mounts) for more information on the available options.
 
 ## Example 2: Deliver config files

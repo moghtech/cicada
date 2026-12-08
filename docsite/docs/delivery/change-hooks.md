@@ -204,7 +204,7 @@ services:
     environment:
       POST: 1
       ALLOW_RESTARTS: 1
-      CONTAINERS: 1 # Only required when using `label:` container selector
+      CONTAINERS: 1 # Necessary for `label:` targets, and to get the start time of a container
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   cicada-periphery:
@@ -350,10 +350,35 @@ flowchart LR
 ```
 
 - On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
-- With the default `clear=true` option, the shutdown cleared every file. The refill on the next start is not considered a change and no hook runs.
+- With `clear=true` (the default), the shutdown clears each file. The first sync on the next start fills the files again. This is not a change, and only a `container=` hook can run for it. Refer to [Restart containers that started before the first sync](#restart-containers-that-started-before-the-first-sync).
 - The first sync of a target which a revocation emptied runs the hooks. Periphery marks such a target with an empty `.<target>.cicada-revoked` file beside it, or with the `cicada.moghtech.com/revoked` annotation on a Kubernetes object.
 - A refusal after the first sync (eg. environment deleted, permission revoked) runs the hooks if contents are cleared. A mount refused from the start with an empty target does not trigger change hooks.
 - A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
+
+### Restart containers that started before the first sync
+
+When the Docker daemon starts, for example after a reboot, it starts the containers again all at the same time. It does not obey `depends_on` from compose files. As a result, an application can start before Periphery finishes populating the files, and end up reading empty files. After the first sync, a `container=` hook will restart any target containers that started while the files were empty.
+
+```mermaid
+sequenceDiagram
+    participant App as application
+    participant Docker
+    participant Periphery
+    Note over Periphery: shutdown clears the files<br/>and records the time
+    Docker->>App: start, without depends_on
+    Note over App: reads empty files
+    Docker->>Periphery: start
+    Note over Periphery: first sync fills the files
+    Periphery->>Docker: get the start time<br/>of the application
+    Docker-->>Periphery: started after the clear
+    Periphery->>Docker: restart the application
+    Docker->>App: restart
+    Note over App: reads the files
+```
+
+- Periphery records the time of the clear in the file `.<target>.cicada-cleared`, in the same directory as the target. Without this file, the hook restarts each container that started before the first sync. For example, the tmpfs at `/run` does not keep the file after a reboot.
+- Periphery examines each container to get its start time. If using a socket proxy, set `CONTAINERS=1` to allow Periphery to do this.
+- It does not start a stopped container. If no container started while the files were empty, the hook does not run.
 
 ### Limit a hook to specific secrets
 
