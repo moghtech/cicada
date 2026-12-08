@@ -370,7 +370,7 @@ sequenceDiagram
     Docker->>Periphery: start
     Note over Periphery: first sync fills the files
     Periphery->>Docker: get the start time<br/>of the application
-    Docker-->>Periphery: started after the clear
+    Docker-->>Periphery: started with empty files
     Periphery->>Docker: restart the application
     Docker->>App: restart
     Note over App: reads the files
