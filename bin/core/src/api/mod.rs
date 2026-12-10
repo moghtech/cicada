@@ -119,6 +119,9 @@ pub fn app() -> Router {
 /// [crate::auth::audit]).
 pub(crate) fn auth_router() -> Router {
   mogh_auth_server::api::router::<CicadaAuthImpl>()
+    // The management api takes a short lived api token in
+    // X-API-TOKEN too, as the request apis do.
+    .layer(axum::middleware::from_fn(manage_api_token_as_bearer))
     .layer(axum::middleware::from_fn(crate::auth::audit::refinable))
     // What the auth server reads of a body: Core's limit (axum's
     // 2 MiB default, stated).
@@ -127,6 +130,22 @@ pub(crate) fn auth_router() -> Router {
     ))
     // Outermost, so it covers the layers' errors too.
     .layer(hide_auth_server_errors())
+}
+
+/// Applies
+/// [api_token_as_bearer](crate::auth::middleware::api_token_as_bearer)
+/// only to the `/manage` requests. The other auth paths (the logins,
+/// the token exchange) do not accept an api token.
+async fn manage_api_token_as_bearer(
+  ip: mogh_auth_server::request_ip::RequestIp,
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> mogh_error::Result<axum::response::Response> {
+  if req.uri().path().starts_with("/manage") {
+    crate::auth::middleware::api_token_as_bearer(ip, req, next).await
+  } else {
+    Ok(next.run(req).await)
+  }
 }
 
 /// How the auth router answers a server error (5xx): with its
@@ -155,6 +174,11 @@ fn hide_auth_server_errors() -> mogh_error::HideServerErrorDetailsLayer
 /// [hide_supporter_server_errors] for its server errors.
 pub(crate) fn supporter_router() -> Router {
   mogh_supporter::server::router::<CicadaAuthImpl>()
+    // A short lived api token in X-API-TOKEN, as the request apis
+    // take it.
+    .layer(axum::middleware::from_fn(
+      crate::auth::middleware::api_token_as_bearer,
+    ))
     .layer(hide_supporter_server_errors())
 }
 

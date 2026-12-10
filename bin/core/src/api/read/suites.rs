@@ -77,7 +77,7 @@ fn write_args(client: &Client) -> WriteArgs {
   WriteArgs {
     client: client.clone(),
     ip: TEST_IP,
-    api_key: None,
+    key: None,
     token: None,
     device_key: None,
     authenticated_at: None,

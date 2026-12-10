@@ -1246,7 +1246,8 @@ resource "cicada_filesystem_folder" "mirror" {{
 /// The provider with a signing key instead of an api key: every
 /// request signed for Core's host, the key created through the
 /// auth api with its private key handed out once, a disabled key
-/// refused.
+/// refused, and with the token login one api token for each start
+/// of the provider, revoked when it stops.
 #[test]
 #[ignore]
 fn signing_key_auth() {
@@ -1333,6 +1334,67 @@ output "signed_id" { value = data.cicada_environment.signed.id }
   checks.check("a re-plan has nothing to do", plan.code == 0, || {
     plan.text()
   });
+
+  // ==== the token login ====
+  // By default, the provider signs each request and makes no token.
+  let count = |method: &str| {
+    core
+      .read_raw("ListLogs", json!({ "methods": [method] }))
+      .ok()
+      .and_then(|logs| logs.as_array().map(Vec::len))
+      .unwrap_or_default()
+  };
+  checks.check(
+    "the provider makes no api token by default",
+    count("CreateApiToken") == 0,
+    || format!("{} made", count("CreateApiToken")),
+  );
+  // With the token login, each start of the provider makes one api
+  // token with the signing key, and revokes it when OpenTofu stops
+  // the provider.
+  let with_tokens = Tofu {
+    workspace: tofu.workspace.clone(),
+    providers: tofu.providers.clone(),
+    env: [
+      tofu.env.clone(),
+      vec![(
+        String::from("CICADA_TOKEN_LOGIN"),
+        String::from("true"),
+      )],
+    ]
+    .concat(),
+  };
+  let plan = with_tokens.plan();
+  checks.check(
+    "a plan with the token login has nothing to do",
+    plan.code == 0,
+    || plan.text(),
+  );
+  let tokens = core
+    .read_raw("ListApiTokens", json!({}))
+    .unwrap_or_default();
+  checks.check(
+    "the provider revokes its api tokens when it stops",
+    tokens.as_array().is_some_and(|tokens| tokens.is_empty()),
+    || tokens.to_string(),
+  );
+  let made = wait::until(10 * SECS, SECS / 2, || {
+    let (made, revoked) =
+      (count("CreateApiToken"), count("RevokeApiToken"));
+    (made >= 1 && made == revoked).then_some(made)
+  });
+  checks.check(
+    "the audit log has a revoke for each token the provider made",
+    made.is_some(),
+    || {
+      format!(
+        "{} made, {} revoked",
+        count("CreateApiToken"),
+        count("RevokeApiToken")
+      )
+    },
+  );
+
   let logs = core.logs_targeting("tf-signed").unwrap_or_default();
   let create =
     logs.iter().find(|log| log["method"] == "CreateEnvironment");

@@ -980,7 +980,7 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(async move {
       let Authenticated {
         client,
-        api_key,
+        key,
         device_key,
       } = get_client_from_auth(
         auth,
@@ -993,8 +993,8 @@ impl AuthImpl for CicadaAuthImpl {
       // (no password hash or second factor in it), and the device /
       // key records hold public keys only.
       req.extensions_mut().insert(client);
-      if let Some(api_key) = api_key {
-        req.extensions_mut().insert(api_key);
+      if let Some(key) = key {
+        req.extensions_mut().insert(key);
       }
       if let Some(device_key) = device_key {
         req.extensions_mut().insert(device_key);
@@ -1029,6 +1029,14 @@ impl AuthImpl for CicadaAuthImpl {
   /// check ([AuthUser]'s `is_enabled`, which would let `GetUserId`
   /// through and answer the rest 403), and so is a workload user's
   /// signing key (they hold none: 401).
+  ///
+  /// A short lived api token (`T_.._T`) operates as the key that
+  /// made it, an api key or a signing key. It has no login, the same
+  /// as the key. The token comes as the bearer of `Authorization`,
+  /// or in `X-API-TOKEN`, which
+  /// [api_token_as_bearer](middleware::api_token_as_bearer) moves to
+  /// `Authorization`. Its checks are the checks of the request APIs
+  /// ([token::resolve_api_token]).
   fn get_user_id_from_request_authentication(
     &self,
     auth: RequestAuthentication,
@@ -1042,6 +1050,15 @@ impl AuthImpl for CicadaAuthImpl {
       // the user is loaded.
       let mut session = None;
       let user_id = match auth {
+        // Not a jwt: a short lived api token, which stands for its
+        // key. The user enabled is checked below, as for the keys.
+        RequestAuthentication::Jwt(token)
+          if token.starts_with(token::TOKEN_PREFIX) =>
+        {
+          let (client, _) =
+            token::resolve_api_token(&token, ip, false).await?;
+          client.into_user()?.id.0
+        }
         RequestAuthentication::Jwt(jwt) => {
           let claims = session::claims(&jwt)?;
           let user_id = claims.sub.clone();

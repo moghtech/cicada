@@ -22,6 +22,7 @@ impl Resolve<ReadArgs> for ListApiTokens {
     query::api_token::list_api_tokens(
       client.as_user()?.id.clone(),
       self.api_key.as_deref(),
+      self.signing_key.as_deref(),
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),

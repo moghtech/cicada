@@ -718,10 +718,9 @@ func proposedNewState(t *testing.T, s rschema.Schema, prior, config tftypes.Valu
 
 // refreshThroughServer refreshes the resource typeName (r) from prior
 // through the provider server, as Terraform's refresh does, with the
-// provider configured for the fake Core answering handlers (which
-// gains the GetVersion the provider verifies its credentials with):
-// the refreshed state (nil when the resource is gone), and the
-// diagnostics. Unlike runRead, it carries Terraform's private state,
+// provider configured for the fake Core answering handlers
+// (configuredServer): the refreshed state (nil when the resource is
+// gone), and the diagnostics. Unlike runRead, it carries Terraform's private state,
 // which a Read may write.
 func refreshThroughServer[M any](t *testing.T, typeName string, r resource.Resource, prior M, handlers map[string]fakeHandler) (*M, []*tfprotov6.Diagnostic) {
 	t.Helper()
@@ -755,13 +754,20 @@ func refreshThroughServer[M any](t *testing.T, typeName string, r resource.Resou
 }
 
 // configuredServer is the provider server, configured as Terraform
-// configures it, for a fake Core answering handlers (which gains the
-// GetVersion the provider verifies its credentials with).
+// configures it, for a fake Core answering handlers. The provider
+// logs in with the signing key and `token_login` on (the default is
+// off, which the signing key tests here and the client's cover): its
+// first request makes an api token, which the guard of the fake Core
+// (signedOnly) makes and then takes in place of a signature.
 func configuredServer(t *testing.T, handlers map[string]fakeHandler) tfprotov6.ProviderServer {
 	t.Helper()
 	ctx := context.Background()
-	handlers["/read/GetVersion"] = respond(client.Version{Version: "test"})
-	srv, _, _ := newSignedServer(t, &fakeCore{t: t, handlers: handlers})
+	srv, guard, _ := newSignedServer(t, &fakeCore{t: t, handlers: handlers})
+	t.Cleanup(func() {
+		if minted, _ := guard.tokens.counts(); minted != 1 {
+			t.Errorf("the provider made %d api tokens, want 1", minted)
+		}
+	})
 
 	server := providerserver.NewProtocol6(New("test")())()
 	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
@@ -770,7 +776,7 @@ func configuredServer(t *testing.T, handlers map[string]fakeHandler) tfprotov6.P
 	}
 	providerType := schemas.Provider.ValueType()
 	config, err := tfprotov6.NewDynamicValue(providerType, rawObject(t, providerType, map[string]tftypes.Value{
-		"address": tfString(srv.URL), "signing_key": tfString(testSigningKey),
+		"address": tfString(srv.URL), "signing_key": tfString(testSigningKey), "token_login": tfBool(true),
 	}))
 	if err != nil {
 		t.Fatal(err)

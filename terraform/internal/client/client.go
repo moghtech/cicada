@@ -3,7 +3,10 @@
 // Every request is a POST to `/read/{Type}` or `/write/{Type}` with a JSON
 // body holding the request params. Authentication is one of an API key pair
 // (X-Api-Key / X-Api-Secret headers), a JWT (Authorization header) or a
-// signing key (each request signed, see signature.go).
+// signing key (each request signed, see signature.go). With TokenLogin, the
+// API key pair or the signing key authenticates only the request that makes a
+// short lived api token, and the token authenticates the other requests (see
+// token.go).
 package client
 
 import (
@@ -37,7 +40,10 @@ type Client struct {
 	// signingHost is the host of the address, which every request is
 	// signed for (signingHost).
 	signingHost string
-	http        *http.Client
+	// login is the api token of a client with Config.TokenLogin, nil
+	// otherwise.
+	login *tokenLogin
+	http  *http.Client
 }
 
 // Config configures a Client.
@@ -55,6 +61,13 @@ type Config struct {
 	// derived from it, for the host of Address. The key itself is never
 	// sent.
 	SigningKey string
+	// TokenLogin makes the API key pair or the signing key authenticate
+	// only one request: the request that makes a short lived api token
+	// (CreateApiToken). The token (X-Api-Token) then authenticates the
+	// other requests, and the client makes a new token before it
+	// expires. False: each request carries the API key pair, or is
+	// signed. No effect with a JWT.
+	TokenLogin bool
 	// Optional http client override.
 	HttpClient *http.Client
 	// How long a request may take, its response included:
@@ -166,6 +179,9 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("signing_key needs an address naming the host requests are signed for: %w", err)
 		}
 		c.signer, c.signingHost = s, host
+	}
+	if cfg.TokenLogin && !hasJwt {
+		c.login = &tokenLogin{lock: make(chan struct{}, 1)}
 	}
 	hc := cfg.HttpClient
 	if hc == nil {
@@ -418,7 +434,7 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 	if err != nil {
 		return fmt.Errorf("failed to serialize request params: %w", err)
 	}
-	resBody, err := c.sendTimed(ctx, path, body)
+	resBody, err := c.sendAs(ctx, path, body)
 	if err != nil {
 		return c.headerLost(err)
 	}
@@ -442,18 +458,20 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 // which no attempt gets past: the call stops at the first then.
 const timeAttempts = 4
 
-// sendTimed is send, sent again, signed anew (a new timestamp and
-// nonce), each time Core refuses it for its timestamp (it says so before
-// anything else, and has not read the body), up to timeAttempts in all.
-// Each attempt is timed, from before it is signed to Core's answer: the
-// last one refused is a *timeRefusal, which tells clocks that differ
-// from a slow network by that time and what Core says.
+// sendTimed is send with the credential of the client (the api key
+// pair, the signature or the JWT), sent again, signed anew (a new
+// timestamp and nonce), each time Core refuses it for its timestamp (it
+// says so before anything else, and has not read the body), up to
+// timeAttempts in all. Each attempt is timed, from before it is signed
+// to Core's answer: the last one refused is a *timeRefusal, which tells
+// clocks that differ from a slow network by that time and what Core
+// says.
 func (c *Client) sendTimed(ctx context.Context, path string, body []byte) ([]byte, error) {
 	for attempt := 1; ; attempt++ {
 		// Taken before send signs: the time to Core's answer is then at
 		// least the time the request took to reach Core.
 		start := time.Now()
-		resBody, err := c.send(ctx, path, body)
+		resBody, err := c.send(ctx, path, body, "")
 		if c.signer == nil || !IsSignedAtAnotherTime(err) {
 			return resBody, err
 		}
@@ -577,8 +595,10 @@ func IsSlowToReachCore(err error) bool {
 }
 
 // send makes one request to `path` with `body`, and returns the body
-// of a 2xx answer or the *Error of any other.
-func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, error) {
+// of a 2xx answer or the *Error of any other. The request carries the
+// api token `token`, or the credential of the client when token is
+// empty.
+func (c *Client) send(ctx context.Context, path string, body []byte, token string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address+path, bytes.NewReader(body))
 	if err != nil {
 		// Not net/http's own error: it quotes the url, and with it the
@@ -587,6 +607,12 @@ func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, er
 	}
 	req.Header.Set("Content-Type", "application/json")
 	switch {
+	case token != "":
+		// In X-Api-Token, not as the bearer of Authorization: the
+		// `Authorization: Basic` that net/http makes of the userinfo of
+		// the address goes along, for a proxy in front of Core. Core
+		// reads the token from X-Api-Token on each of its APIs.
+		req.Header.Set("X-Api-Token", token)
 	case c.signer != nil:
 		// Signed last, right before sending: Core refuses a timestamp
 		// further than its tolerance (10 seconds by default) from its

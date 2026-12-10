@@ -522,7 +522,7 @@ fn write_args(
   crate::api::write::WriteArgs {
     client,
     ip: TEST_IP,
-    api_key: None,
+    key: None,
     token: None,
     device_key: None,
     authenticated_at: None,
@@ -931,6 +931,7 @@ async fn full_db_suite(pool: PgPool) {
   // After the workload identity suite (whose prune takes every
   // workload user without a rule, the one here included).
   suite!(suites, signing_keys_suite());
+  suite!(suites, signing_key_tokens_suite());
   // Every credential which signs requests, with both keys. Serves
   // this Core on a loopback port for the device runtime.
   suite!(suites, post_quantum_suite());

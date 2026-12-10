@@ -377,7 +377,7 @@ describe("request shape", () => {
     }
   });
 
-  it("mints a token only with api key credentials", async () => {
+  it("mints a token only with a key: an api key or a signing key", async () => {
     mockFetch(() => Response.json({ token: "T_new_T" }));
     const e = await rejection(jwtClient.createToken());
     assert.ok(e instanceof Error);

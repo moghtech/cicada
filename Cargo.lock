@@ -599,9 +599,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -614,6 +614,37 @@ dependencies = [
 [[package]]
 name = "cicada_client"
 version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36174bb43a602de64a45b181bcd65c8f8939538da27edbf3d98796638bb0d3f5"
+dependencies = [
+ "async_timing_util",
+ "chrono",
+ "data-encoding",
+ "futures-util",
+ "http",
+ "hyper-util",
+ "mogh_auth_client",
+ "mogh_error",
+ "mogh_logger",
+ "mogh_pki",
+ "mogh_resolver",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "strum",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "typeshare-annotation",
+]
+
+[[package]]
+name = "cicada_client"
+version = "0.32.0"
 dependencies = [
  "async_timing_util",
  "axum",
@@ -653,7 +684,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client",
+ "cicada_client 0.32.0",
  "colored",
  "dashmap",
  "data-encoding",
@@ -703,7 +734,7 @@ dependencies = [
 name = "cicada_e2e"
 version = "0.0.0"
 dependencies = [
- "cicada_client",
+ "cicada_client 0.32.0",
  "libc",
  "mogh_error",
  "mogh_resolver",
@@ -716,9 +747,29 @@ dependencies = [
 [[package]]
 name = "cicada_loader"
 version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8688f68e1bb55aba270bb8d0f6d21a6c13ebf692ec10508457f9bede362ba8e0"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.31.1",
+ "envy",
+ "libc",
+ "mogh_env_parser",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "toml",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "cicada_loader"
+version = "0.32.0"
+dependencies = [
+ "anyhow",
+ "cicada_client 0.32.0",
  "envy",
  "libc",
  "mogh_env_parser",
@@ -738,7 +789,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "cicada_client",
+ "cicada_client 0.32.0",
  "colored",
  "data-encoding",
  "dotenvy",
@@ -3249,15 +3300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3723,7 +3765,7 @@ version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8aa003a9f085e7d24ae5f33e5f24617e1858109908804616e49b1d4d2362ac1"
 dependencies = [
- "cicada_loader",
+ "cicada_loader 0.31.1",
  "colored",
  "indexmap 2.14.2",
  "mogh_env_parser",
@@ -4140,7 +4182,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac 0.12.1",
  "http",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "oauth2",
  "p256",
@@ -4637,7 +4679,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

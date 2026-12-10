@@ -70,7 +70,9 @@ use cicada_client::entities::{
 use crate::audit::{AuditActor, AuditTarget, record_actor};
 use crate::auth::{
   CicadaAuthImpl,
-  middleware::{Authenticated, Client, get_client_from_auth},
+  middleware::{
+    Authenticated, Client, KeySession, get_client_from_auth,
+  },
   token::{
     MintedToken, TOKEN_PREFIX, TokenSession, mint_api_token,
     renew_api_token, resolve_api_token, revoke_api_token,
@@ -863,9 +865,7 @@ fn record_approle_login(ip: IpAddr, minted: &MintedToken) {
       name: Some(minted.user.username.clone()),
     },
     ip,
-    AuditTarget::id(LogTargetKind::ApiKey, &minted.api_key)
-      .into_iter()
-      .collect(),
+    minted.key.audit_target().into_iter().collect(),
     None,
     Some(minted.expires),
   );
@@ -1097,7 +1097,14 @@ async fn lookup_self(
       session.ttl_seconds(),
       expire_time(session.expires),
       true,
-      format!("cicada-api-key ({})", user.username),
+      format!(
+        "{} ({})",
+        match session.key {
+          KeySession::ApiKey(_) => "cicada-api-key",
+          KeySession::SigningKey(_) => "cicada-signing-key",
+        },
+        user.username
+      ),
     ),
     VaultSession::Jwt { expires } => (
       presented_token(&headers),

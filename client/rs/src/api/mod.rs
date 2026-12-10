@@ -34,9 +34,9 @@
 //!   `X-Api-Secret: your_api_secret`. Created on the user profile
 //!   page, with the full permissions of its user.
 //! - **Api token**: `X-API-TOKEN: T_.._T`, or `Authorization:
-//!   Bearer T_.._T`. A short lived token minted from an api key
-//!   with [write::CreateApiToken], so the key pair travels only to
-//!   that one request.
+//!   Bearer T_.._T`. [write::CreateApiToken] makes this short lived
+//!   token from an api key or from a signing key. The key then
+//!   authenticates only that one request.
 //! - **Signed request**: an Ed25519 private key signs each request
 //!   (the host, method, path, a timestamp, a nonce and the body's
 //!   hash), sent as `X-API-PUBLIC-KEY`, `X-API-HOST`,
@@ -61,7 +61,9 @@
 //! reach them only through their token helpers, which take them
 //! explicitly: `create_api_token` mints a token from an api key
 //! pair, and `api_token_info` / `renew_api_token` /
-//! `revoke_api_token` act on the token they are given. The jwt, api
+//! `revoke_api_token` act on the token they are given. A client of
+//! a signing key makes a token with a signed `write` of
+//! [write::CreateApiToken]. The jwt, api
 //! key and api token credentials are otherwise for other http
 //! clients (curl, the TypeScript client).
 //!

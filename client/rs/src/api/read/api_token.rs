@@ -43,7 +43,7 @@ pub struct GetApiTokenInfo {}
 #[utoipa::path(
   post,
   path = "/read/ListApiTokens",
-  description = "List the live api tokens minted from the calling user's api keys.",
+  description = "List the live api tokens minted from the calling user's api keys and signing keys.",
   request_body(content = ListApiTokens),
   responses(
     (status = 200, description = "List of api tokens", body = [ApiTokenRecord]),
@@ -55,10 +55,10 @@ pub struct GetApiTokenInfo {}
 pub fn list_api_tokens() {}
 
 /// List the live api tokens minted from the calling user's api
-/// keys. Expired tokens no longer authenticate and are purged
-/// lazily, so they are never listed; a revoked token is deleted
-/// outright. The token strings themselves are returned exactly
-/// once at mint time and cannot be listed.
+/// keys and signing keys. Expired tokens no longer authenticate
+/// and are purged lazily, so they are never listed; a revoked
+/// token is deleted outright. The token strings themselves are
+/// returned exactly once at mint time and cannot be listed.
 /// Users only (devices are refused).
 /// Response: [ListApiTokensResponse].
 #[typeshare]
@@ -72,6 +72,11 @@ pub struct ListApiTokens {
   /// calling user's). Unset: tokens of all the user's keys.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub api_key: Option<String>,
+  /// Only list the tokens that this signing key made (by id, one of
+  /// the signing keys of the user that sends the request). Not set:
+  /// no filter for the signing key.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub signing_key: Option<String>,
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
   /// At most 10 terms of at most 256 characters each: more is a

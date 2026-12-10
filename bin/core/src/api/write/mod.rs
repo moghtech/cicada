@@ -25,7 +25,7 @@ use cicada_client::entities::{
 use crate::{
   audit::{self, AuditTarget},
   auth::{
-    middleware::{ApiKeySession, Client, DeviceSession},
+    middleware::{Client, DeviceSession, KeySession},
     token::TokenSession,
   },
 };
@@ -61,9 +61,9 @@ pub struct WriteArgs {
   /// trusted proxies only): [UpdateUser] refuses a self-applied
   /// `cidr_whitelist` that excludes it.
   pub(crate) ip: std::net::IpAddr,
-  /// The api key behind a key-authenticated request
-  /// ([CreateApiToken] mints from it).
-  pub(crate) api_key: Option<ApiKeySession>,
+  /// The api key or the signing key of a user that authenticated
+  /// the request ([CreateApiToken] makes a token from it).
+  pub(crate) key: Option<KeySession>,
   /// The token session when the request authenticated with a
   /// short lived api token (the token self-ops act on it).
   pub(crate) token: Option<TokenSession>,
@@ -1152,7 +1152,7 @@ pub fn router() -> Router {
 async fn variant_handler(
   client: Extension<Client>,
   ip: mogh_auth_server::request_ip::RequestIp,
-  api_key: Option<Extension<ApiKeySession>>,
+  key: Option<Extension<KeySession>>,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
   authenticated_at: AuthenticatedAt,
@@ -1164,7 +1164,7 @@ async fn variant_handler(
   handler(
     client,
     ip,
-    api_key,
+    key,
     token,
     device_key,
     authenticated_at,
@@ -1178,7 +1178,7 @@ async fn variant_handler(
 async fn handler(
   Extension(client): Extension<Client>,
   mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
-  api_key: Option<Extension<ApiKeySession>>,
+  key: Option<Extension<KeySession>>,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
   // The login of a session (None for the credentials without one),
@@ -1210,7 +1210,7 @@ async fn handler(
       request,
       client,
       ip,
-      api_key.map(|Extension(api_key)| api_key),
+      key.map(|Extension(key)| key),
       token.map(|Extension(token)| token),
       device_key.map(|Extension(device_key)| device_key),
       authenticated_at,
@@ -1256,7 +1256,7 @@ pub(crate) async fn dispatch(
   request: WriteRequest,
   client: Client,
   ip: std::net::IpAddr,
-  api_key: Option<ApiKeySession>,
+  key: Option<KeySession>,
   token: Option<TokenSession>,
   device_key: Option<DeviceSession>,
   authenticated_at: Option<u64>,
@@ -1327,7 +1327,7 @@ pub(crate) async fn dispatch(
   let args = WriteArgs {
     client: client.clone(),
     ip,
-    api_key,
+    key,
     token,
     device_key,
     authenticated_at,

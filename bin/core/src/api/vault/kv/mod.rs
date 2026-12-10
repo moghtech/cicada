@@ -355,7 +355,7 @@ fn write_args(client: &Client, ip: IpAddr) -> WriteArgs {
   WriteArgs {
     client: client.clone(),
     ip,
-    api_key: None,
+    key: None,
     token: None,
     device_key: None,
     authenticated_at: None,

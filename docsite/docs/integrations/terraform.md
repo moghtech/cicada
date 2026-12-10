@@ -67,12 +67,15 @@ Each attribute left unset or empty falls back to its environment variable.
 | `api_secret`           | `CICADA_API_SECRET`           | The API key `secret`             |
 | `jwt`                  | `CICADA_JWT`                  | Sent as `Authorization`          |
 | `request_timeout_secs` | `CICADA_REQUEST_TIMEOUT_SECS` | 60 seconds by default            |
+| `token_login`          | `CICADA_TOKEN_LOGIN`          | `false` by default               |
 
 ## Authentication
 
 The provider authenticates as a user with a [signing key](./api.md#signing-keys), an API key, or a JWT. The user must be granted the required access on all the resources it manages, for example by granting a policy with the `manager` role over `["*"]`. Admin-only resources still require an admin key. See [Admin-only capabilities](../access-control/index.md#admin-only-capabilities).
 
-With a signing key, the provider signs each request with two keys: the Ed25519 key, and the post-quantum (ML-DSA-65) key that it calculates from the private key. This gives the signing key protection against quantum computers. Refer to [Post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures). The first request enrolls the signing key for post-quantum signatures. Cicada then accepts the requests of this key only with the two signatures. If `signed_request_post_quantum_signatures` is `required`, you must add the key as `<public key>.<fingerprint>` (refer to [Signing keys](./api.md#signing-keys)).
+With a signing key, the provider signs requests with two keys: the Ed25519 key, and the post-quantum (ML-DSA-65) key that it calculates from the private key. Refer to [Post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures). The first request enrolls the signing key for post-quantum signatures. Cicada then accepts the requests of this key only with the two signatures. If `signed_request_post_quantum_signatures` is `required`, you must add the key as `<public key>.<fingerprint>` (refer to [Signing keys](./api.md#signing-keys)).
+
+By default, the provider signs each request, or sends the API key with each request. If you set `token_login = true`, the provider uses the signing key or the API key for one request only. This request gets a [short-lived API token](./api.md#short-lived-api-tokens), and the token authenticates the other requests. The provider gets a new token before the token expires. When Terraform stops the provider, the provider revokes its token. The profile page shows these tokens with the name `Terraform provider`. Use the token login on a slow network, or for a configuration with many resources. With an API key, the token login also sends the secret one time for each token.
 
 ```hcl
 resource "cicada_policy" "terraform" {

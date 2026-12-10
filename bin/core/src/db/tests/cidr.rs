@@ -86,7 +86,7 @@ pub(super) async fn cidr_whitelist_suite() {
   for ip in [INSIDE, NEIGHBOR, MAPPED] {
     let Authenticated {
       client,
-      api_key: session,
+      key: session,
       ..
     } = resolve(ip).await.unwrap();
     assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
@@ -118,11 +118,11 @@ pub(super) async fn cidr_whitelist_suite() {
   };
   let Authenticated {
     client,
-    api_key: session,
+    key: session,
     ..
   } = resolve_jwt(INSIDE).await.unwrap();
   assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
-  assert!(session.is_none(), "a jwt carries no api key session");
+  assert!(session.is_none(), "a jwt carries no key session");
   assert!(resolve_jwt(MAPPED).await.is_ok());
   forbidden(
     resolve_jwt(OUTSIDE).await,
@@ -438,7 +438,7 @@ pub(super) async fn cidr_whitelist_suite() {
   let wargs_onboarding = crate::api::write::WriteArgs {
     client: onboarding_client,
     ip: lan,
-    api_key: None,
+    key: None,
     token: None,
     device_key: None,
     authenticated_at: None,

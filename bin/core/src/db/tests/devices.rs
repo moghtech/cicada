@@ -770,7 +770,7 @@ pub(super) async fn device_keys_suite() {
   let args = |client: Client, signed_with: &str| WriteArgs {
     client,
     ip: TEST_IP,
-    api_key: None,
+    key: None,
     token: None,
     device_key: Some(DeviceSession {
       public_key: String::from(signed_with),

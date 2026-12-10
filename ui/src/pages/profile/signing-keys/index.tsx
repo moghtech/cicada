@@ -53,7 +53,8 @@ export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
 
   const { mutateAsync: update } = useWrite("UpdateSigningKey", {
     onSuccess: () => {
-      inv(["ListSigningKeys"]);
+      // The token list shows the key's name.
+      inv(["ListSigningKeys"], ["ListApiTokens"]);
     },
   });
 
@@ -63,7 +64,8 @@ export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
         message: `Deleted ${deleted.length} signing key${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListSigningKeys"], ["GetCounts"]);
+      // The delete of a key deletes its api tokens.
+      inv(["ListSigningKeys"], ["ListApiTokens"], ["GetCounts"]);
     },
   });
 

@@ -44,6 +44,8 @@ type providerModel struct {
 	SigningKey types.String `tfsdk:"signing_key"`
 	// How long a request may take, in seconds.
 	RequestTimeoutSecs types.Int64 `tfsdk:"request_timeout_secs"`
+	// Whether the key makes a short lived api token for the requests.
+	TokenLogin types.Bool `tfsdk:"token_login"`
 }
 
 func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res *provider.MetadataResponse) {
@@ -57,9 +59,10 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"policies, roles, devices, keys, users, login providers, trusted issuers and the supporter badge through the " +
 			"Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
-			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
-			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, " +
-			"`CICADA_REQUEST_TIMEOUT_SECS` " +
+			"page) or a JWT. With `token_login`, the API key pair or the signing key authenticates one request " +
+			"only, which makes a short lived api token for the other requests. Every option can also be set " +
+			"through the environment: `CICADA_ADDRESS`, `CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, " +
+			"`CICADA_SIGNING_KEY`, `CICADA_REQUEST_TIMEOUT_SECS`, `CICADA_TOKEN_LOGIN` " +
 			"(an empty value in the provider block counts as unset). The kind of " +
 			"credential set in the provider block wins over the environment's other kinds (a `CICADA_JWT` in " +
 			"the environment does not replace a configured `api_key`, nor `CICADA_API_KEY` a configured " +
@@ -102,7 +105,8 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 					"key itself is never sent) for the host of `address`, which has to be one Core is configured " +
 					"with (its `host`, or one of its `extra_hosts`), and the clock of the machine running Terraform " +
 					"must be within Core's tolerance (10 seconds by default, `signed_request_timestamp_tolerance_ms`) " +
-					"of Core's. Each request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
+					"of Core's. With `token_login`, only the request that makes the api token is signed. Each " +
+					"signed request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
 					"(whose key is derived from the private key). Not together with an API " +
 					"key pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
 				Optional:  true,
@@ -120,6 +124,18 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 					"Env: `CICADA_REQUEST_TIMEOUT_SECS`.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
+			},
+			"token_login": schema.BoolAttribute{
+				MarkdownDescription: "Whether the API key pair or the signing key makes a short lived api token, " +
+					"which then authenticates the other requests (`X-Api-Token`). Defaults to `false`: each request " +
+					"carries the API key pair, or is signed. With `true`, the key authenticates one request for each " +
+					"token: the API secret crosses the network one time, and the signing key signs one request. " +
+					"The provider makes a new token before the current one expires (after 14 minutes), and revokes " +
+					"its token when Terraform stops it. The profile page lists the tokens as `Terraform provider`. " +
+					"Turn it on over slow connections and for big workspaces, where the signatures of each request " +
+					"add up, and with an API key pair, to keep its secret off the other requests. No effect with " +
+					"a `jwt`. Env: `CICADA_TOKEN_LOGIN` (`true` or `false`).",
+				Optional: true,
 			},
 		},
 	}
@@ -235,6 +251,32 @@ func resolveRequestTimeout(v types.Int64, getenv func(string) string, diags *dia
 	return time.Duration(secs) * time.Second
 }
 
+// resolveTokenLogin resolves `token_login` like the other settings:
+// the provider block, else CICADA_TOKEN_LOGIN (a value of
+// strconv.ParseBool, eg. `true` or `false`), else false. An empty
+// variable counts as unset.
+func resolveTokenLogin(v types.Bool, getenv func(string) string, diags *diag.Diagnostics) bool {
+	if v.IsUnknown() {
+		diags.AddAttributeError(path.Root("token_login"), "Unknown provider configuration",
+			"The provider cannot be configured with an unknown value for token_login. Set it statically or "+
+				"through the CICADA_TOKEN_LOGIN environment variable.")
+		return false
+	}
+	if !v.IsNull() {
+		return v.ValueBool()
+	}
+	env := strings.TrimSpace(getenv("CICADA_TOKEN_LOGIN"))
+	if env == "" {
+		return false
+	}
+	login, err := strconv.ParseBool(env)
+	if err != nil {
+		diags.AddError("Invalid CICADA_TOKEN_LOGIN", "CICADA_TOKEN_LOGIN must be true or false.")
+		return false
+	}
+	return login
+}
+
 func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRequest, res *provider.ConfigureResponse) {
 	var cfg providerModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -244,6 +286,7 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	creds := resolveCredentials(cfg, os.Getenv, &res.Diagnostics)
 	timeout := resolveRequestTimeout(cfg.RequestTimeoutSecs, os.Getenv, &res.Diagnostics)
+	tokenLogin := resolveTokenLogin(cfg.TokenLogin, os.Getenv, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -267,6 +310,7 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		ApiSecret:  creds.apiSecret,
 		Jwt:        creds.jwt,
 		SigningKey: creds.signingKey,
+		TokenLogin: tokenLogin,
 		Timeout:    timeout,
 	})
 	if err != nil {
@@ -274,9 +318,9 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
-	// Verify the credentials up front so misconfiguration fails at plan time.
-	var version client.Version
-	if err := c.Read(ctx, "GetVersion", nil, &version); err != nil {
+	// Verify the credentials up front so misconfiguration fails at plan
+	// time: the token login makes its first token, else GetVersion.
+	if err := c.Login(ctx); err != nil {
 		res.Diagnostics.AddError("Failed to authenticate with Cicada", err.Error()+signedRequestHint(c, err))
 		return
 	}

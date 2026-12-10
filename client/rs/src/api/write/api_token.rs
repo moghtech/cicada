@@ -13,23 +13,25 @@ use crate::{
 #[utoipa::path(
   post,
   path = "/write/CreateApiToken",
-  description = "Mint a short lived api token from the request's api key credentials",
+  description = "Mint a short lived api token from the api key or the signing key of the request",
   request_body(content = CreateApiToken),
   responses(
     (status = 200, description = "The minted token, returned exactly once", body = CreateApiTokenResponse),
-    (status = 400, description = "The request did not authenticate with api key credentials", body = mogh_error::Serror),
+    (status = 400, description = "The request did not authenticate with an api key or a signing key", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_api_token() {}
 
-/// Mint a short lived `T_.._T` api token from the api key the
-/// request authenticated with (`X-API-KEY` / `X-API-SECRET`), so
-/// the long lived key only ever travels to this request; everything
-/// else presents the expiring token as `X-API-TOKEN` (or an
-/// Authorization bearer) anywhere the api accepts credentials.
-/// Requests authenticated any other way (jwt, signature, token)
-/// cannot mint. Response: [CreateApiTokenResponse].
+/// Mint a short lived `T_.._T` api token from the key that
+/// authenticated the request. This key is an api key (`X-API-KEY` /
+/// `X-API-SECRET`) or a signing key (a signed request). The key
+/// then authenticates only this request. The other requests send
+/// the token, which expires: in `X-API-TOKEN`, or as the bearer of
+/// `Authorization`. Each API that accepts the key also accepts its
+/// token, `/auth/manage` and `/supporter` included. A request that
+/// a jwt or a token authenticated cannot make a token (400).
+/// Response: [CreateApiTokenResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -61,7 +63,7 @@ pub struct CreateApiTokenResponse {
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub expires: Iso8601Timestamp,
   /// Renewals cannot push `expires` past this; re-authenticate
-  /// with the api key for a fresh token instead.
+  /// with the key for a fresh token instead.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub max_expires: Iso8601Timestamp,
   /// Whether the token can be extended with [RenewApiToken] (up to
@@ -132,7 +134,7 @@ pub struct RenewApiTokenResponse {
   responses(
     (status = 200, description = "Revoked", body = RevokeApiTokenResponse),
     (status = 400, description = "No id was given and the request did not authenticate with a token", body = mogh_error::Serror),
-    (status = 404, description = "No token with the id belongs to one of the calling user's api keys", body = mogh_error::Serror),
+    (status = 404, description = "No token with the id belongs to one of the calling user's keys", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -141,8 +143,8 @@ pub fn revoke_api_token() {}
 /// Revoke an api token: it stops authenticating immediately.
 /// Without `id`, revokes the token the request authenticated with
 /// (`X-API-TOKEN`). With `id`, revokes that token, which must have
-/// been minted from one of the calling user's api keys — any
-/// credential may call this form (find ids with
+/// been minted from one of the calling user's api keys or signing
+/// keys — any credential may call this form (find ids with
 /// [ListApiTokens](crate::api::read::ListApiTokens)).
 /// Response: [RevokeApiTokenResponse].
 #[typeshare]

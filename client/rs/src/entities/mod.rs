@@ -10,7 +10,7 @@ use typeshare::typeshare;
 pub mod access;
 /// Call the Cicada API using API keys.
 pub mod api_key;
-/// Short lived api tokens minted from api keys.
+/// Short lived api tokens that api keys and signing keys make.
 pub mod api_token;
 /// What policies grant: `area:verb` capabilities over scopes.
 pub mod capability;

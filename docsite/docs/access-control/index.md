@@ -346,7 +346,7 @@ The first user to sign up becomes an enabled admin. Cicada can also [create that
 
 ### Signing keys and API keys
 
-Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../integrations/api.md#signing-keys) signs each request with a private key to authenticate, while the private key itself is never directly transmitted or exposed. An [API key](../integrations/api.md#authentication) sends its secret with every request, but can also mint [short-lived API tokens](../integrations/api.md#short-lived-api-tokens) to limit direct secret exposure. The [API docs](../integrations/api.md#signing-keys) compare the two.
+Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../integrations/api.md#signing-keys) signs each request with a private key to authenticate, while the private key itself is never directly transmitted or exposed. An [API key](../integrations/api.md#authentication) sends its secret with every request, but can mint [short-lived API tokens](../integrations/api.md#short-lived-api-tokens) to limit direct secret exposure. The [API docs](../integrations/api.md#signing-keys) compare the two.
 
 - A user may only create their own keys from the profile page. Creating one requires a recent login.
 - A key can be disabled, given an expiry, and restricted by [source IP whitelist](#source-ip-whitelists).

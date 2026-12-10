@@ -130,9 +130,10 @@ unset or empty (so `jwt = var.jwt` with an empty default reads as unset):
 | `address`              | `CICADA_ADDRESS`              | eg. `https://cicada.example.com`: an `http(s)` url, without a query or a fragment |
 | `api_key`              | `CICADA_API_KEY`              | `X-Api-Key`, used with `api_secret`                                               |
 | `api_secret`           | `CICADA_API_SECRET`           | `X-Api-Secret`                                                                    |
-| `signing_key`          | `CICADA_SIGNING_KEY`          | private key of a signing key: every request is signed with it                     |
+| `signing_key`          | `CICADA_SIGNING_KEY`          | private key of a signing key, which signs the requests                            |
 | `jwt`                  | `CICADA_JWT`                  | `Authorization`                                                                   |
 | `request_timeout_secs` | `CICADA_REQUEST_TIMEOUT_SECS` | how long a request may take, response included (default 60, `0` = unset)          |
+| `token_login`          | `CICADA_TOKEN_LOGIN`          | use the key to get short-lived API tokens (default `false`, [more](#token-login)) |
 
 The provider uses the system trust store to verify the certificate of `address`. For a private CA on Linux, set `SSL_CERT_FILE=/path/to/ca.pem`.
 
@@ -148,12 +149,44 @@ from the environment (a `CICADA_JWT` exported for another tool does not replace 
 `api_key` / `api_secret`, nor `CICADA_API_KEY` a configured `signing_key`). Two kinds from the
 same place (both in the block, or both only in the environment) are refused at plan time.
 
+### Token login
+
+With `token_login = true` (or `CICADA_TOKEN_LOGIN=true`), the provider uses the API key pair or the
+signing key for one request only. This request gets a short-lived API token (`CreateApiToken`), and
+the token authenticates the other requests in the `X-Api-Token` header. The API secret then goes
+across the network one time for each token, and the signing key signs one request for each token.
+By default (`false`), each request carries the API key pair, or the provider signs each request.
+`token_login` has no effect with `jwt`.
+
+Use the token login on a slow network, or for a configuration with many resources. Each signed
+request carries about 7 KB of signatures and keys, and Core must accept its timestamp (see
+[Clocks and slow networks](#signing-keys)). A token is 44 characters. With an API key pair, use
+the token login to send the API secret in fewer requests.
+
+- Each token has a life of 15 minutes. The provider gets a new token 1 minute before the token
+  expires. The provider counts this time on its own clock, so the clock of Core is not important.
+- If Core does not accept the token (`401`), for example because a user revoked it, the provider
+  gets a new token. Then the provider sends the request again one time.
+- If Core does not accept the new token either, the error tells you to examine the path to Core:
+  a proxy can remove the `X-Api-Token` header. Let the header through, or set `token_login = false`.
+- When Terraform stops the provider, the provider revokes its current token. If Core is not
+  available at that time, the token stays until it expires. A token that the provider replaced
+  is not revoked: it expires 1 minute or less after the replacement.
+- Terraform starts the provider for each step of a run, for example the plan and the apply. Each
+  start gets a token. The audit log shows a `CreateApiToken` record for each token, and a
+  `RevokeApiToken` record for each token that the provider revokes. The profile page shows the
+  tokens with the name `Terraform provider`.
+- The token has the permissions of the user of its key. Core applies the state of the key to the
+  token: when the key is disabled, expires, or is deleted, Core does not accept the token. The
+  source IP whitelists of the key and of the user are applicable to the token too.
+
 With `jwt` authentication, Core refuses some writes unless the login is recent: the public keys of devices and their recovery keys, onboarding keys, admin users, users with a password, and a change that enables a credential or makes its source IP whitelist larger. A token from a workload identity (for example a token exchange in CI) cannot do these writes at all. For a configuration that contains these resources, use an API key or a signing key. A device without `public_keys` is none of them: a workload identity creates it, and a recovery key from a user who may create one gives it its first key.
 
 ### Signing keys
 
-A signing key is an Ed25519 key pair: Core keeps the public key, and the provider signs each request
-with the private key, which is never sent. The signature covers the host of `address`, the method,
+A signing key is an Ed25519 key pair: Core keeps the public key, and the provider signs requests
+with the private key, which is never sent. With the [token login](#token-login), the provider
+signs only the request that gets the token. The signature covers the host of `address`, the method,
 path, timestamp, a nonce and the body. A signed request carries it in six headers
 (`X-Api-Public-Key`, `X-Api-Pq-Public-Key`, `X-Api-Host`, `X-Api-Timestamp`, `X-Api-Nonce` and
 `X-Api-Signature`), plus `X-Api-Type`. Create a signing key on the profile page: leave the public key
@@ -172,7 +205,7 @@ provider "cicada" {
 }
 ```
 
-- **The host:** every request is signed for the host of `address`, which `X-Api-Host` names: its
+- **The host:** each signed request is signed for the host of `address`, which `X-Api-Host` names: its
   lowercase `host[:port]`, without the port when it is the default of the scheme
   (`cicada.example.com` above, `10.0.0.5:9220` for `http://10.0.0.5:9220`). Core only accepts
   requests signed for a host it is configured with, the one of its `host` or of one of its
@@ -190,7 +223,8 @@ provider "cicada" {
 - **Clocks and slow networks:** Each signed request has a timestamp. Core compares the timestamp
   with its clock. If the difference is more than the tolerance, Core does not accept the request.
   Core then sends a 401 error that gives the difference. The default tolerance is 10 seconds.
-  To change the tolerance, set `signed_request_timestamp_tolerance_ms` on Core.
+  To change the tolerance, set `signed_request_timestamp_tolerance_ms` on Core. With the
+  [token login](#token-login), this is applicable only to the request that gets a token.
 
   The difference includes the time for the request to go to Core. This time includes the time to
   open the connection. On a slow network, or on a network that loses packets, this time also
@@ -213,11 +247,12 @@ provider "cicada" {
 
   - If the clocks are not synchronized, use NTP on the machine that runs Terraform.
   - If the network is slow, run Terraform on a machine with a faster connection to Core. Or,
-    increase the tolerance. The maximum tolerance is `60000` (60 seconds).
+    increase the tolerance. The maximum tolerance is `60000` (60 seconds). The
+    [token login](#token-login) also helps: the provider then signs one request for each token.
 - Any other 401 is about the key: the provider's error names the public key that signed, to
   compare with the signing keys on the profile page. A key of another kind (an X25519 key, a
   public key) is refused when the provider is configured, saying what it is.
-- Core refuses a signature it has already seen: every request is signed anew (a new timestamp and
+- Core refuses a signature it has already seen: each signed request is signed anew (a new timestamp and
   nonce). Redirects are not followed, with any credential: they are reported as errors, and
   nothing is sent to where one points.
 - The signed path is the one Core receives: a proxy serving Core under a path prefix has to strip it,
@@ -225,12 +260,13 @@ provider "cicada" {
 - Core reads at most 2 MiB of a signed request body (413 otherwise), before verifying it.
 - A signing key has the rights of its user, like an api key: an admin's signing key works
   wherever an admin api key is needed below. Signing keys follow the api key rules (enabled,
-  expiry, source ip whitelist on top of the user's) and can't mint api tokens.
+  expiry, source ip whitelist on top of the user's) and get api tokens like api keys (see
+  [Token login](#token-login)).
 
 #### Post-quantum signatures
 
 Every Ed25519 private key has a post-quantum ML-DSA-65 key derived from it (HKDF-SHA256 of its seed),
-and the provider signs each request with both: `X-Api-Signature` holds the two signatures over one
+and the provider signs each signed request with both: `X-Api-Signature` holds the two signatures over one
 message, and `X-Api-Pq-Public-Key` the ML-DSA-65 public key. The key is derived once, when the provider
 is configured. The two headers are about 7 KB together: a proxy in front of Core has to let headers of
 that size through (one capping a request's headers at 8 KB or less refuses them, often with a `431`).

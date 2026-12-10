@@ -11,10 +11,10 @@ import ConfirmDelete from "@/components/confirm-delete";
 
 /**
  * The profile page's api tokens list: the live tokens minted from the
- * current user's api keys (Core lists the caller's own, admins
- * included), each revocable. Tokens are minted over the api with an
- * api key (`CreateApiToken`), which shows the token string once: the
- * list holds only what is known about them.
+ * current user's api keys and signing keys (Core lists the caller's
+ * own, admins included), each revocable. Tokens are minted over the
+ * api with a key (`CreateApiToken`), which shows the token string
+ * once: the list holds only what is known about them.
  */
 export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
   const inv = useInvalidate();
@@ -68,10 +68,18 @@ export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Api Key" />
+              <SortableHeader column={column} title="Key" />
             ),
-            id: Types.ApiTokenSortBy.ApiKey,
-            accessorKey: "api_key_name",
+            id: Types.ApiTokenSortBy.Key,
+            accessorKey: "key_name",
+            cell: ({ row }) => (
+              <Group gap="xs" wrap="nowrap">
+                <Text fz="sm">{row.original.key_name}</Text>
+                <Text c="dimmed" fz="xs">
+                  {row.original.signing_key ? "Signing key" : "API key"}
+                </Text>
+              </Group>
+            ),
           },
           {
             header: ({ column }) => (
@@ -126,7 +134,7 @@ export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
       <ConfirmDelete
         action="Revoke"
         entityType="Api Token"
-        name={revoking ? revoking.name || `from ${revoking.api_key_name}` : ""}
+        name={revoking ? revoking.name || `from ${revoking.key_name}` : ""}
         note="The token stops working at once. This cannot be undone."
         onConfirm={async () => revoking && revoke({ id: revoking.id })}
         loading={revokePending}

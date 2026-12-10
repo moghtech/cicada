@@ -271,14 +271,25 @@ describe("a signing key client", () => {
     assert.ok(size > 7000 && size < 8000, `${size} bytes`);
   });
 
-  it("knows its public key, and mints no token", async () => {
+  it("knows its public key, and mints a token with a signed request", async () => {
     assert.equal(await userClient.publicKey(), USER_PUBLIC);
     assert.equal(await deviceClient.publicKey(), device.publicKey);
     await assert.rejects(jwtClient.publicKey(), /signing-key or device/);
     await assert.rejects(jwtClient.hybridPublicKey(), /signing-key or device/);
     mockFetch(() => Response.json({ token: "T" }));
-    await assert.rejects(userClient.createToken(), /api-key/);
+    // A device key makes no token (Core refuses it too).
+    await assert.rejects(deviceClient.createToken(), /signing-key/);
     assert.equal(sent.length, 0);
+    assert.deepEqual(await userClient.createToken({ ttl_seconds: 60 }), {
+      token: "T",
+    });
+    await assertSigned({
+      type: "User",
+      publicKey: USER_PUBLIC,
+      privateKey: USER_KEY,
+      path: "/write/CreateApiToken",
+      body: JSON.stringify({ ttl_seconds: 60 }),
+    });
   });
 
   it("tells the public key with the fingerprint of its post-quantum key, to register it enrolled", async () => {

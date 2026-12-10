@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::auth::middleware::KeySession;
+
 /// Short lived api tokens: hash lookup carries the parent key
 /// status, renew updates expiry, revoke and the parent key cascade
 /// both cut the token off, and the mint-time purge drops expired
@@ -35,7 +37,7 @@ pub(super) async fn api_tokens_suite() {
   let max_expires = now + chrono::Duration::hours(24);
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key: key.id.clone(),
+      key: KeySession::ApiKey(key.id.clone()),
       name: String::from("test"),
       token_hash: String::from("hash-1"),
       expires_at: expires,
@@ -75,7 +77,7 @@ pub(super) async fn api_tokens_suite() {
   // An expired row is dropped by the mint-time purge.
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key: key.id.clone(),
+      key: KeySession::ApiKey(key.id.clone()),
       name: String::new(),
       token_hash: String::from("hash-expired"),
       expires_at: now - chrono::Duration::hours(1),
@@ -115,7 +117,7 @@ pub(super) async fn api_tokens_suite() {
   // Deleting the parent key cascades its tokens away.
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key: key.id.clone(),
+      key: KeySession::ApiKey(key.id.clone()),
       name: String::new(),
       token_hash: String::from("hash-2"),
       expires_at: expires,
@@ -129,6 +131,101 @@ pub(super) async fn api_tokens_suite() {
     .unwrap();
   assert!(
     query::api_token::find_api_token("hash-2")
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // A signing key as the parent key: the lookup has the state of
+  // the signing key, and the delete of the key deletes the token.
+  let signing_key = query::signing_key::create_signing_key(
+    query::signing_key::CreateSigningKeyQuery {
+      user: user.id.clone(),
+      name: String::from("token-signing-key"),
+      public_key: mogh_pki::EncodedKeyPair::generate(
+        mogh_pki::PkiKind::Signature,
+      )
+      .unwrap()
+      .public
+      .as_str()
+      .to_string(),
+      post_quantum: None,
+      enabled: false,
+      expires_at: Some(now + chrono::Duration::hours(2)),
+      cidr_whitelist: vec![String::from("10.0.0.0/8")],
+    },
+  )
+  .await
+  .unwrap();
+  query::api_token::create_api_token(
+    query::api_token::CreateApiTokenQuery {
+      key: KeySession::SigningKey(signing_key.id.clone()),
+      name: String::from("signed"),
+      token_hash: String::from("hash-3"),
+      expires_at: expires,
+      max_expires_at: max_expires,
+    },
+  )
+  .await
+  .unwrap();
+  let found = query::api_token::find_api_token("hash-3")
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(matches!(
+    &found.key,
+    KeySession::SigningKey(id) if id.0 == signing_key.id.0
+  ));
+  assert_eq!(found.user.0, user.id.0);
+  assert!(!found.key_enabled);
+  assert_eq!(
+    found.key_expires,
+    Some((now + chrono::Duration::hours(2)).trunc_subsecs(6))
+  );
+  assert_eq!(found.key_cidr_whitelist, ["10.0.0.0/8"]);
+  // Each row has one parent key (api_tokens_one_key): the two, or
+  // none, are refused.
+  let other_key = query::api_key::create_api_key(
+    query::api_key::CreateApiKeyQuery {
+      user: user.id.clone(),
+      name: String::from("token-key-2"),
+      key: String::from("K_test_token_key_2_K"),
+      secret: String::from("bcrypt-hash"),
+      enabled: true,
+      expires_at: None,
+      cidr_whitelist: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let api_key_uuid = crate::db::sql::id_uuid(&other_key.id).unwrap();
+  let signing_key_uuid =
+    crate::db::sql::id_uuid(&signing_key.id).unwrap();
+  for (api_key, signing_key, hash) in [
+    (None, None, "hash-none"),
+    (Some(api_key_uuid), Some(signing_key_uuid), "hash-both"),
+  ] {
+    let err = sqlx::query(
+      "INSERT INTO api_tokens (id, api_key_id, signing_key_id, \
+      token_hash, expires_at, max_expires_at, created_at, \
+      updated_at) VALUES (gen_random_uuid(), $1, $2, $3, now(), \
+      now(), now(), now())",
+    )
+    .bind(api_key)
+    .bind(signing_key)
+    .bind(hash)
+    .execute(crate::db::pool())
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("api_tokens_one_key"), "{err}");
+  }
+  query::signing_key::delete_signing_key_with_public_key(
+    &signing_key.public_key,
+  )
+  .await
+  .unwrap();
+  assert!(
+    query::api_token::find_api_token("hash-3")
       .await
       .unwrap()
       .is_none()
@@ -356,8 +453,9 @@ pub(super) async fn token_auth_suite() {
   );
 
   // The read / write api requests carry the same semantics:
-  // minting requires the api key session the middleware records,
-  // and the self-ops act on the token session.
+  // minting requires the key session the middleware records (an api
+  // key or a signing key), and the self-ops act on the token
+  // session.
   {
     use cicada_client::api::{
       read::GetApiTokenInfo,
@@ -365,24 +463,22 @@ pub(super) async fn token_auth_suite() {
     };
     use mogh_resolver::Resolve as _;
 
-    use crate::{
-      api::{ReadArgs, WriteArgs},
-      auth::middleware::ApiKeySession,
-    };
+    use crate::api::{ReadArgs, WriteArgs};
 
     let key_args = WriteArgs {
       client: client.clone(),
-      api_key: Some(ApiKeySession { id: key.id.clone() }),
+      key: Some(KeySession::ApiKey(key.id.clone())),
       token: None,
       device_key: None,
       ip: TEST_IP,
       authenticated_at: None,
     };
-    // Any other auth kind cannot mint.
+    // A request without a key session (a jwt, a token) cannot
+    // mint.
     let err = CreateApiToken::default()
       .resolve(&write_args(client.clone()))
       .await
-      .expect_err("minting without an api key session must fail");
+      .expect_err("minting without a key session must fail");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     // A label follows the api key name rule (at most 200
     // characters, no control characters); none at all is fine.
@@ -423,7 +519,7 @@ pub(super) async fn token_auth_suite() {
 
     let token_write_args = WriteArgs {
       client: client.clone(),
-      api_key: None,
+      key: None,
       token: Some(session.clone()),
       device_key: None,
       ip: TEST_IP,
@@ -541,7 +637,7 @@ pub(super) async fn list_api_tokens_suite() {
      hash: &str,
      expires_at| {
       query::api_token::CreateApiTokenQuery {
-        api_key: api_key.clone(),
+        key: KeySession::ApiKey(api_key.clone()),
         name: String::from(name),
         token_hash: String::from(hash),
         expires_at,
@@ -581,6 +677,37 @@ pub(super) async fn list_api_tokens_suite() {
   ))
   .await
   .unwrap();
+  // A token that a signing key of the user made.
+  let signing_key = query::signing_key::create_signing_key(
+    query::signing_key::CreateSigningKeyQuery {
+      user: user.id.clone(),
+      name: String::from("list-key-s"),
+      public_key: mogh_pki::EncodedKeyPair::generate(
+        mogh_pki::PkiKind::Signature,
+      )
+      .unwrap()
+      .public
+      .as_str()
+      .to_string(),
+      post_quantum: None,
+      enabled: true,
+      expires_at: None,
+      cidr_whitelist: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let delta = query::api_token::create_api_token(
+    query::api_token::CreateApiTokenQuery {
+      key: KeySession::SigningKey(signing_key.id.clone()),
+      name: String::from("delta"),
+      token_hash: String::from("lt-6"),
+      expires_at: expires,
+      max_expires_at: now + chrono::Duration::hours(24),
+    },
+  )
+  .await
+  .unwrap();
 
   let client = crate::auth::middleware::Client::User(
     query::user::get_user_entity(user.id.0.clone())
@@ -595,11 +722,9 @@ pub(super) async fn list_api_tokens_suite() {
     tokens.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
   };
   let listed = ListApiTokens::default().resolve(&args).await.unwrap();
-  assert_eq!(names(&listed), ["gamma", "beta", "alpha"]);
+  assert_eq!(names(&listed), ["delta", "gamma", "beta", "alpha"]);
   assert!(
-    listed
-      .iter()
-      .all(|t| t.api_key_name.starts_with("list-key-")),
+    listed.iter().all(|t| t.key_name.starts_with("list-key-")),
     "records carry the parent key's name",
   );
   let by_name = ListApiTokens {
@@ -609,7 +734,26 @@ pub(super) async fn list_api_tokens_suite() {
   .resolve(&args)
   .await
   .unwrap();
-  assert_eq!(names(&by_name), ["alpha", "beta", "gamma"]);
+  assert_eq!(names(&by_name), ["alpha", "beta", "delta", "gamma"]);
+  // The key sort: the names of the api keys and of the signing key
+  // together.
+  let by_key = ListApiTokens {
+    sort_by: ApiTokenSortBy::Key,
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&by_key), ["alpha", "beta", "gamma", "delta"]);
+  let by_key_desc = ListApiTokens {
+    sort_by: ApiTokenSortBy::Key,
+    sort_desc: Some(true),
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&by_key_desc)[0], "delta");
   // The key filter narrows to one key's mints; another user's key
   // id matches nothing (the scope is the caller's keys).
   let of_b = ListApiTokens {
@@ -620,14 +764,57 @@ pub(super) async fn list_api_tokens_suite() {
   .await
   .unwrap();
   assert_eq!(names(&of_b), ["gamma"]);
-  assert_eq!(of_b[0].api_key.0, key_b.id.0);
-  assert_eq!(of_b[0].api_key_name, "list-key-b");
+  assert_eq!(of_b[0].api_key.as_ref().unwrap().0, key_b.id.0);
+  assert!(of_b[0].signing_key.is_none());
+  assert_eq!(of_b[0].key_name, "list-key-b");
   assert!(
     ListApiTokens {
       api_key: Some(foreign.id.0.clone()),
       ..Default::default()
     }
     .resolve(&args)
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  // The signing key filter.
+  let of_s = ListApiTokens {
+    signing_key: Some(signing_key.id.0.clone()),
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&of_s), ["delta"]);
+  assert!(of_s[0].api_key.is_none());
+  assert_eq!(
+    of_s[0].signing_key.as_ref().unwrap().0,
+    signing_key.id.0
+  );
+  assert_eq!(of_s[0].key_name, "list-key-s");
+  // The two filters together: a token has one key.
+  assert!(
+    ListApiTokens {
+      api_key: Some(key_b.id.0.clone()),
+      signing_key: Some(signing_key.id.0.clone()),
+      ..Default::default()
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  // The signing key of a different user: none of its tokens.
+  assert!(
+    ListApiTokens {
+      signing_key: Some(signing_key.id.0.clone()),
+      ..Default::default()
+    }
+    .resolve(&read_args(crate::auth::middleware::Client::User(
+      query::user::get_user_entity(other.id.0.clone())
+        .await
+        .unwrap(),
+    )))
     .await
     .unwrap()
     .is_empty()
@@ -666,7 +853,7 @@ pub(super) async fn list_api_tokens_suite() {
   let err = RevokeApiToken {
     id: Some(ApiTokenId::from_u128(foreign_token.as_u128())),
   }
-  .resolve(&write_args(client))
+  .resolve(&write_args(client.clone()))
   .await
   .expect_err("another user's token is out of reach");
   assert_eq!(err.status, StatusCode::NOT_FOUND);
@@ -676,6 +863,31 @@ pub(super) async fn list_api_tokens_suite() {
       .unwrap()
       .is_some(),
     "the foreign token survives the probe",
+  );
+  // The token of a signing key: the other user gets 404, the owner
+  // revokes it.
+  let delta_id = ApiTokenId::from_u128(delta.as_u128());
+  let other_client = crate::auth::middleware::Client::User(
+    query::user::get_user_entity(other.id.0.clone())
+      .await
+      .unwrap(),
+  );
+  let err = RevokeApiToken {
+    id: Some(delta_id.clone()),
+  }
+  .resolve(&write_args(other_client))
+  .await
+  .expect_err("the token of a different user");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  RevokeApiToken { id: Some(delta_id) }
+    .resolve(&write_args(client.clone()))
+    .await
+    .unwrap();
+  assert!(
+    query::api_token::find_api_token("lt-6")
+      .await
+      .unwrap()
+      .is_none()
   );
 
   // Cleanup: the users cascade their keys and tokens away.

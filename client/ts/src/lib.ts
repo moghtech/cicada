@@ -293,13 +293,15 @@ export function CicadaClient(url: string, options: InitOptions) {
 
   /**
    * Mint a short lived api token (`/write/CreateApiToken`) from the
-   * client's api key credentials. Requires `api-key` init options —
-   * the server only mints for key-authenticated requests.
+   * key of the client: the api key of an `api-key` client, or the
+   * signing key of a `signing-key` client (a signed request). Core
+   * makes a token only from a request that one of these keys
+   * authenticates.
    */
   const createToken = async (body?: CreateApiToken) => {
-    if (!state.key || !state.secret) {
+    if (!(state.key && state.secret) && state.clientType !== "User") {
       throw new Error(
-        "createToken requires api-key credentials (InitOptions type 'api-key')",
+        "createToken requires an api-key or a signing-key client (InitOptions type 'api-key' or 'signing-key')",
       );
     }
     return await write("CreateApiToken", body ?? {});
@@ -551,8 +553,8 @@ export function CicadaClient(url: string, options: InitOptions) {
      */
     write,
     /**
-     * Mint a short lived api token from the client's api key
-     * credentials, presented as `X-API-TOKEN` afterwards.
+     * Mint a short lived api token from the api key or the signing
+     * key of the client. The token helpers send it as `X-API-TOKEN`.
      *
      * ```
      * const { token, expires } = await cicada.createToken({ ttl_seconds: 3600 });

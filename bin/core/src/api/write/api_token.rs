@@ -33,19 +33,18 @@ impl Resolve<WriteArgs> for CreateApiToken {
   )]
   async fn resolve(
     self,
-    WriteArgs {
-      client, api_key, ..
-    }: &WriteArgs,
+    WriteArgs { client, key, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Minting requires the api key credentials themselves: the
-    // long lived key only ever travels to this request, and a
-    // token must not mint further tokens (that would extend its
-    // lifetime past `max_expires`).
-    let Some(api_key) = api_key else {
+    // Minting requires the key itself, an api key or a signing
+    // key: the long lived key only ever authenticates this request,
+    // and a token must not mint further tokens (that would extend
+    // its lifetime past `max_expires`).
+    let Some(key) = key else {
       return Err(
         anyhow!(
-          "Minting a token requires authenticating with api key \
-          credentials (X-API-KEY / X-API-SECRET)"
+          "Minting a token requires authenticating with an api key \
+          (X-API-KEY / X-API-SECRET) or a signing key (a signed \
+          request)"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -57,7 +56,7 @@ impl Resolve<WriteArgs> for CreateApiToken {
       CicadaAuthImpl.validate_api_key_name(&self.name)?;
     }
     let minted = mint_api_token_for_key(
-      api_key.id.clone(),
+      key.clone(),
       client.as_user()?.clone(),
       self.name,
       self.ttl_seconds,

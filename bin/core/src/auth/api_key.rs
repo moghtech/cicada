@@ -23,7 +23,7 @@ use crate::{
   auth::{
     CicadaAuthImpl,
     middleware::{
-      ApiKeySession, Authenticated, Client, authenticated_user,
+      Authenticated, Client, KeySession, authenticated_user,
       user_not_enabled,
     },
   },
@@ -110,7 +110,7 @@ pub async fn api_key_client(
   }
   Ok(Authenticated {
     client: Client::User(user),
-    api_key: Some(ApiKeySession { id: key.id }),
+    key: Some(KeySession::ApiKey(key.id)),
     device_key: None,
   })
 }

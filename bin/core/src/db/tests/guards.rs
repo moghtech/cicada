@@ -1410,6 +1410,9 @@ pub(super) async fn resolver_guards_suite() {
   // the client is; without one it is a BAD_REQUEST.
   let session = crate::auth::token::TokenSession {
     id: new_id(),
+    key: crate::auth::middleware::KeySession::ApiKey(
+      cicada_client::entities::api_key::ApiKeyId::from_u128(1),
+    ),
     expires: chrono::Utc::now() + chrono::TimeDelta::hours(1),
     max_expires: chrono::Utc::now() + chrono::TimeDelta::hours(24),
   };

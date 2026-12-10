@@ -71,7 +71,7 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         title="API Tokens"
         titleFz="h3"
         icon={<ICONS.Key size="1.2rem" />}
-        description="Short-lived tokens minted from your api keys."
+        description="Short-lived tokens minted from your api keys and signing keys."
         withBorder
       >
         <ApiTokenTable noBorder />

@@ -31,7 +31,9 @@ use crate::{
 };
 
 mod post_quantum;
+mod tokens;
 pub(super) use post_quantum::post_quantum_suite;
+pub(super) use tokens::signing_key_tokens_suite;
 
 /// A fresh client ip per request: the refusals below count against
 /// the auth rate limiter, per ip. In 10.77/16, which the whitelists
@@ -578,7 +580,14 @@ pub(super) async fn signing_keys_suite() {
   let (status, _) =
     get_version(&app, &Signed::user(stranger.private.as_str())).await;
   assert_eq!(status, StatusCode::UNAUTHORIZED, "unknown key");
-  for offset in [-5_000, 5_000] {
+  // 5 seconds out of the tolerance window, at each side of it.
+  let outside = i64::try_from(
+    crate::config::core_config()
+      .signed_request_timestamp_tolerance_ms,
+  )
+  .unwrap()
+    + 5_000;
+  for offset in [-outside, outside] {
     let (status, _) = get_version(
       &app,
       &Signed {
@@ -692,8 +701,9 @@ pub(super) async fn signing_keys_suite() {
   assert_eq!(update.operation, LogOperation::Update);
   assert_eq!(update.actor.id, owner.id.0);
   assert_eq!(update.actor.name, "sigkey-owner");
-  // No api tokens from a signing key: they are minted from api keys.
-  let (status, _) = send(
+  // A signing key makes api tokens too (signing_key_tokens_suite
+  // tests them).
+  let (status, body) = send(
     &app,
     signed_request(
       &Signed::user(&generated_private),
@@ -703,7 +713,11 @@ pub(super) async fn signing_keys_suite() {
     ),
   )
   .await;
-  assert!(status.is_client_error(), "{status}");
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert!(
+    body["token"].as_str().unwrap().starts_with("T_"),
+    "{body}"
+  );
 
   // The key's whitelist: inside 10.77/16 fine, outside 403.
   let (status, _) = get_version(

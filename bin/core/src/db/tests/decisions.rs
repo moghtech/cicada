@@ -1231,7 +1231,7 @@ pub(super) async fn recent_login_http_suite() {
   .await
   .unwrap();
   let token = crate::auth::token::mint_api_token_for_key(
-    key.id.clone(),
+    crate::auth::middleware::KeySession::ApiKey(key.id.clone()),
     query::user::get_user_entity(user.id.0.clone())
       .await
       .unwrap(),

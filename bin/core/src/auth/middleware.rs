@@ -11,6 +11,7 @@ use cicada_client::entities::{
   },
   onboarding_key::OnboardingKeyRecord,
   recovery_key::RecoveryKeyRecord,
+  signing_key::SigningKeyId,
   user::UserEntity,
 };
 use mogh_auth_server::{
@@ -33,15 +34,34 @@ use crate::{
   permission::Access,
 };
 
-/// The api key behind a key-authenticated request, inserted as a
-/// request extension by the auth path so the write api can mint
-/// short lived tokens from it
+/// The key of a user that authenticated a request: an api key, or
+/// a signing key that signed the request. The auth path adds it to
+/// the request as an extension. The write API makes short lived
+/// tokens from it
 /// ([CreateApiToken](cicada_client::api::write::CreateApiToken)).
-/// A request signed with a signing key carries none: signing keys
-/// don't mint api tokens.
-#[derive(Clone)]
-pub struct ApiKeySession {
-  pub id: ApiKeyId,
+/// A token also keeps the key that made it
+/// ([TokenSession](super::token::TokenSession)).
+#[derive(Debug, Clone)]
+pub enum KeySession {
+  /// An api key (`X-API-KEY` / `X-API-SECRET`).
+  ApiKey(ApiKeyId),
+  /// A signing key of the user.
+  SigningKey(SigningKeyId),
+}
+
+impl KeySession {
+  /// The key as a target of an audit log record.
+  pub fn audit_target(&self) -> Option<crate::audit::AuditTarget> {
+    use cicada_client::entities::log::LogTargetKind;
+    match self {
+      KeySession::ApiKey(id) => {
+        crate::audit::AuditTarget::id(LogTargetKind::ApiKey, id)
+      }
+      KeySession::SigningKey(id) => {
+        crate::audit::AuditTarget::id(LogTargetKind::SigningKey, id)
+      }
+    }
+  }
 }
 
 /// The key a device request was signed with: one of the device's
@@ -65,8 +85,9 @@ pub struct DeviceSession {
 /// [get_client_from_auth].
 pub struct Authenticated {
   pub client: Client,
-  /// The api key behind api key credentials.
-  pub api_key: Option<ApiKeySession>,
+  /// The key of a user that authenticated the request: an api key
+  /// or a signing key.
+  pub key: Option<KeySession>,
   /// The key a device request was signed with.
   pub device_key: Option<DeviceSession>,
 }
@@ -75,7 +96,7 @@ impl Authenticated {
   pub(crate) fn client(client: Client) -> Self {
     Self {
       client,
-      api_key: None,
+      key: None,
       device_key: None,
     }
   }
@@ -295,10 +316,10 @@ fn refused_authentic() -> mogh_error::Error {
 }
 
 /// The [Client] for the request's authentication, plus the
-/// [ApiKeySession] when it authenticated with api key credentials
-/// and the [DeviceSession] when a device signed it. A request
-/// signed with a user's signing key is that user (`X-API-TYPE:
-/// User`, or no type).
+/// [KeySession] when an api key or a signing key of a user
+/// authenticated it, and the [DeviceSession] when a device signed
+/// it. A request signed with a user's signing key is that user
+/// (`X-API-TYPE: User`, or no type).
 ///
 /// `ip` is the client request ip (the `RequestIp` extractor, which
 /// believes forwarding headers only from the configured trusted
@@ -382,7 +403,7 @@ pub async fn get_client_from_auth(
           }
           Ok(Authenticated {
             client: Client::User(user),
-            api_key: None,
+            key: Some(KeySession::SigningKey(key.id)),
             device_key: None,
           })
         }
@@ -455,7 +476,7 @@ pub async fn get_client_from_auth(
             pin.enroll(Enrolled::Device(&device)).await?;
             Ok(Authenticated {
               client: Client::Device(device),
-              api_key: None,
+              key: None,
               device_key: Some(DeviceSession {
                 public_key,
                 post_quantum: signed_by.post_quantum,
@@ -715,9 +736,10 @@ pub async fn authenticate_request_with_tokens<
   .await?;
   req.extensions_mut().insert(client);
   req.extensions_mut().insert(session);
-  // An api token stands for its api key: a credential without a
-  // login (the write api reads it, see WriteArgs::authenticated_at;
-  // the standard path attaches it in the auth server).
+  // An api token stands for its key (an api key or a signing key):
+  // a credential without a login (the write api reads it, see
+  // WriteArgs::authenticated_at; the standard path attaches it in
+  // the auth server).
   req
     .extensions_mut()
     .insert(mogh_auth_server::middleware::AuthenticatedAt(None));
@@ -746,6 +768,50 @@ pub fn api_token_from_headers(
     return Ok(Some(bearer));
   }
   Ok(None)
+}
+
+/// Moves the short lived api token of `X-API-TOKEN` to the bearer of
+/// `Authorization`, for the APIs that the auth server authenticates
+/// (`/auth/manage` and `/supporter`). The auth server reads only
+/// `Authorization`. As a result, a token in `X-API-TOKEN` operates
+/// there the same as on the request APIs
+/// ([authenticate_request_with_tokens]). There too, `X-API-TOKEN`
+/// goes before `Authorization`. A client can then send a token next
+/// to the `Authorization: Basic` header of a proxy.
+///
+/// A value without the token prefix (`T_`) gets 401. The auth rate
+/// limiter counts it, the same as on the request APIs.
+pub async fn api_token_as_bearer(
+  ip: mogh_auth_server::request_ip::RequestIp,
+  mut req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> mogh_error::Result<axum::response::Response> {
+  if req.headers().contains_key("x-api-token") {
+    // Read before the future: it holds no borrow of the request
+    // (whose body is not Sync).
+    let token = api_token_from_headers(req.headers());
+    let bearer = async move {
+      let token = token?.unwrap_or_default();
+      if !token.starts_with(crate::auth::token::TOKEN_PREFIX) {
+        return Err(
+          anyhow!("Invalid client credentials")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+      axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .context("X-API-TOKEN is not a valid header value")
+        .status_code(StatusCode::UNAUTHORIZED)
+    }
+    .with_failure_rate_limit_using_ip(
+      CicadaAuthImpl.general_rate_limiter(),
+      &ip.0,
+    )
+    .await?;
+    req
+      .headers_mut()
+      .insert(axum::http::header::AUTHORIZATION, bearer);
+  }
+  Ok(next.run(req).await)
 }
 
 #[cfg(test)]

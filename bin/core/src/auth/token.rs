@@ -1,12 +1,13 @@
-//! Short lived api tokens: minted from an api key, carried as a
-//! `T_.._T` bearer credential, renewable up to a hard cap, and
-//! revocable server side (the `api_tokens` table stores only the
-//! sha256 hash). The api key itself then only travels to the mint
-//! requests — the write api's `CreateApiToken`, or the Vault
-//! compatible API's AppRole login — and everything else presents the expiring
-//! token, whose leak is bounded by its ttl. Resolution rechecks
-//! the parent key and user on every request, so disabling either
-//! cuts tokens off immediately.
+//! Short lived api tokens: minted from an api key or a signing
+//! key, carried as a `T_.._T` bearer credential, renewable up to a
+//! hard cap, and revocable server side (the `api_tokens` table
+//! stores only the sha256 hash). The api key itself then only
+//! travels to the mint requests — the write api's `CreateApiToken`,
+//! or the Vault compatible API's AppRole login — and everything
+//! else presents the expiring token, whose leak is bounded by its
+//! ttl. A signing key signs only the `CreateApiToken` request.
+//! Resolution rechecks the parent key and user on every request, so
+//! disabling either cuts tokens off immediately.
 
 use std::net::IpAddr;
 
@@ -23,7 +24,9 @@ use uuid::Uuid;
 use crate::{
   auth::{
     api_key::find_verify_api_key,
-    middleware::{Client, authenticated_user, user_not_enabled},
+    middleware::{
+      Client, KeySession, authenticated_user, user_not_enabled,
+    },
   },
   db::query,
 };
@@ -46,6 +49,8 @@ pub const MAX_TOKEN_TTL_SECONDS: i64 = 24 * 60 * 60;
 #[derive(Clone)]
 pub struct TokenSession {
   pub id: Uuid,
+  /// The key that made the token: an api key or a signing key.
+  pub key: KeySession,
   pub expires: Iso8601Timestamp,
   pub max_expires: Iso8601Timestamp,
 }
@@ -63,9 +68,9 @@ pub struct MintedToken {
   pub expires: Iso8601Timestamp,
   pub max_expires: Iso8601Timestamp,
   pub user: UserEntity,
-  /// The api key the token was minted from, which a login minting
-  /// it records as its target (the Vault AppRole login).
-  pub api_key: cicada_client::entities::api_key::ApiKeyId,
+  /// The key the token was minted from, which a login minting it
+  /// records as its target (the Vault AppRole login).
+  pub key: KeySession,
 }
 
 fn hash_token(token: &str) -> String {
@@ -83,8 +88,7 @@ fn clamp_ttl(ttl_seconds: Option<i64>) -> i64 {
 /// carrying the key holder's identity. Used where the raw
 /// credentials arrive directly (the Vault compatible API's AppRole
 /// login); the write api's `CreateApiToken` mints from the already
-/// verified [ApiKeySession](super::middleware::ApiKeySession) via
-/// [mint_api_token_for_key].
+/// verified [KeySession] via [mint_api_token_for_key].
 ///
 /// The login `ip` must be within the key's and the user's
 /// `cidr_whitelist` (403 otherwise), like every other login flow.
@@ -102,14 +106,20 @@ pub async fn mint_api_token(
   if !user.enabled {
     return Err(user_not_enabled());
   }
-  mint_api_token_for_key(key.id, user, name, ttl_seconds).await
+  mint_api_token_for_key(
+    KeySession::ApiKey(key.id),
+    user,
+    name,
+    ttl_seconds,
+  )
+  .await
 }
 
-/// [mint_api_token] for an already verified api key and its
-/// (enabled) user. Also purges expired token rows, keeping the
-/// table small without a background task.
+/// [mint_api_token] for an already verified key (an api key or a
+/// signing key) and its (enabled) user. Also purges expired token
+/// rows, keeping the table small without a background task.
 pub async fn mint_api_token_for_key(
-  api_key: cicada_client::entities::api_key::ApiKeyId,
+  key: KeySession,
   user: UserEntity,
   name: String,
   ttl_seconds: Option<i64>,
@@ -129,7 +139,7 @@ pub async fn mint_api_token_for_key(
   let token = format!("{TOKEN_PREFIX}{}_T", random_string(40));
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key: api_key.clone(),
+      key: key.clone(),
       name,
       token_hash: hash_token(&token),
       expires_at: expires,
@@ -143,14 +153,15 @@ pub async fn mint_api_token_for_key(
     expires,
     max_expires,
     user,
-    api_key,
+    key,
   })
 }
 
 /// Resolves a presented token: store lookup by hash, token expiry,
-/// parent key enabled / expiry, the parent key's and the user's
-/// `cidr_whitelist` against the request `ip` (403), user enabled
-/// (per the router's requirement, matching the other auth paths).
+/// parent key (api key or signing key) enabled / expiry, the parent
+/// key's and the user's `cidr_whitelist` against the request `ip`
+/// (403), user enabled (per the router's requirement, matching the
+/// other auth paths).
 pub async fn resolve_api_token(
   token: &str,
   ip: IpAddr,
@@ -188,6 +199,7 @@ pub async fn resolve_api_token(
     Client::User(user),
     TokenSession {
       id: auth.id,
+      key: auth.key,
       expires: auth.expires_at,
       max_expires: auth.max_expires_at,
     },

@@ -1776,7 +1776,7 @@ pub(super) async fn api_key_auth_suite() {
   use mogh_auth_server::RequestAuthentication;
 
   use crate::auth::middleware::{
-    Authenticated, Client, get_client_from_auth,
+    Authenticated, Client, KeySession, get_client_from_auth,
   };
 
   let user = query::user::create_user(CreateUser {
@@ -1823,7 +1823,7 @@ pub(super) async fn api_key_auth_suite() {
 
   let Authenticated {
     client,
-    api_key: session,
+    key: session,
     ..
   } = get_client_from_auth(
     auth(&valid.key, secret),
@@ -1837,7 +1837,9 @@ pub(super) async fn api_key_auth_suite() {
     Client::User(entity) => assert_eq!(entity.id.0, user.id.0),
     _ => panic!("expected a user client"),
   }
-  assert_eq!(session.unwrap().id.0, valid.id.0);
+  assert!(
+    matches!(session, Some(KeySession::ApiKey(id)) if id.0 == valid.id.0)
+  );
 
   for (label, auth) in [
     ("wrong secret", auth(&valid.key, "nope")),
@@ -1882,7 +1884,7 @@ pub(super) async fn api_key_auth_suite() {
   assert!(err.is_uncounted());
   let Authenticated {
     client,
-    api_key: session,
+    key: session,
     ..
   } = get_client_from_auth(
     auth(&valid.key, secret),

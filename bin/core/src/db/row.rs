@@ -368,15 +368,16 @@ pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
   })
 }
 
-/// Needs `k.name AS api_key_name` joined in next to the token
-/// columns (`db/query/api_token.rs` selects it).
+/// Needs the name of the key that made the token as `key_name` next
+/// to the token columns (`db/query/api_token.rs` selects it).
 pub fn api_token_record(
   r: &PgRow,
 ) -> mogh_error::Result<ApiTokenRecord> {
   Ok(ApiTokenRecord {
     id: get_id::<ApiTokenId>(r, "id")?,
-    api_key: get_id::<ApiKeyId>(r, "api_key_id")?,
-    api_key_name: r.try_get("api_key_name")?,
+    api_key: get_opt_id::<ApiKeyId>(r, "api_key_id")?,
+    signing_key: get_opt_id::<SigningKeyId>(r, "signing_key_id")?,
+    key_name: r.try_get("key_name")?,
     name: r.try_get("name")?,
     expires_at: get_ts(r, "expires_at")?,
     max_expires_at: get_ts(r, "max_expires_at")?,

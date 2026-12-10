@@ -424,7 +424,8 @@ func TestResolveCredentials(t *testing.T) {
 // at, then the signature (coreSignatures: each header once, the host it
 // is signed for, never where it arrived, and both halves of a hybrid
 // signature, of a signing key it knows, over the message it builds
-// itself), keeping the key's enrollment. Its refusals are Core's.
+// itself), keeping the key's enrollment. Its refusals are Core's. A
+// signed CreateApiToken gets a token, any other request the version.
 type signedCore struct {
 	mu sync.Mutex
 	// host is the one this Core is configured with, and refuseTime how
@@ -475,6 +476,10 @@ func (f *signedCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(refusal)
 		return
 	}
+	if r.URL.Path == "/write/CreateApiToken" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": "T_" + strings.Repeat("t", 40) + "_T"})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"version": "test"})
 }
 
@@ -489,10 +494,11 @@ func (f *signedCore) requests() string {
 
 // TestConfigureSigningKey configures the provider with a signing key
 // against a Core answering as Cicada Core does. The credentials check
-// is the only request: the provider is configured with nothing of
-// Core's but its address, and fetches nothing first. A refusal says
-// what has to change: the key, Core's hosts or the clocks, as Core
-// tells them apart.
+// is the only request: GetVersion, or with the token login, the
+// request that makes the api token.
+// The provider is configured with nothing of Core's but its address,
+// and fetches nothing first. A refusal says what has to change: the
+// key, Core's hosts or the clocks, as Core tells them apart.
 func TestConfigureSigningKey(t *testing.T) {
 	ctx := context.Background()
 	p := New("test")()
@@ -548,12 +554,24 @@ func TestConfigureSigningKey(t *testing.T) {
 	if got := core.requests(); got != check {
 		t.Errorf("requests %q, want the credentials check alone", got)
 	}
+
 	// Signed with both keys, which enrolls the key.
 	if hybrid, classical := core.sigs.taken(); hybrid != 1 || classical != 0 {
 		t.Errorf("taken %d signed with both keys and %d with the Ed25519 key alone, want 1 and 0", hybrid, classical)
 	}
 	if got := core.sigs.enrolledAs(testPublicKey); got != testPostQuantum {
 		t.Errorf("enrolled as %q, want %q", got, testPostQuantum)
+	}
+	// With the token login, the check is the request that makes the
+	// api token.
+	withTokens := map[string]tftypes.Value{
+		"address": tfString(srv.URL), "signing_key": tfString(testSigningKey), "token_login": tfBool(true),
+	}
+	if res := configure(withTokens); res.Diagnostics.HasError() || res.ResourceData == nil {
+		t.Fatalf("configure with the token login: %v", res.Diagnostics)
+	}
+	if got := core.requests(); got != "POST /write/CreateApiToken" {
+		t.Errorf("with the token login: requests %q, want CreateApiToken alone", got)
 	}
 
 	// A signing key Core does not know: its 401 says no more, so the
@@ -920,6 +938,48 @@ func TestRequestTimeoutSetting(t *testing.T) {
 			return ""
 		}, &diags)
 		if c.want == 0 {
+			if !diags.HasError() {
+				t.Errorf("%s: resolved %v, want an error", c.name, got)
+			}
+			continue
+		}
+		if diags.HasError() || got != c.want {
+			t.Errorf("%s: resolved %v (%v), want %v", c.name, got, diags, c.want)
+		}
+	}
+}
+
+// TestTokenLoginSetting resolves `token_login`: the provider block,
+// else CICADA_TOKEN_LOGIN (an empty value counts as unset), else false.
+// A value that is not a boolean is refused, and so is an unknown value.
+func TestTokenLoginSetting(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		config  types.Bool
+		env     string
+		want    bool
+		refused bool
+	}{
+		{"default", types.BoolNull(), "", false, false},
+		{"configured on", types.BoolValue(true), "", true, false},
+		{"configured off", types.BoolValue(false), "", false, false},
+		{"configured on over the environment", types.BoolValue(true), "false", true, false},
+		{"configured off over the environment", types.BoolValue(false), "true", false, false},
+		{"environment off", types.BoolNull(), "false", false, false},
+		{"environment off, padded", types.BoolNull(), " 0 ", false, false},
+		{"environment on", types.BoolNull(), "TRUE", true, false},
+		{"empty environment is unset", types.BoolNull(), "  ", false, false},
+		{"not a boolean", types.BoolNull(), "no", false, true},
+		{"unknown", types.BoolUnknown(), "", false, true},
+	} {
+		var diags diag.Diagnostics
+		got := resolveTokenLogin(c.config, func(name string) string {
+			if name == "CICADA_TOKEN_LOGIN" {
+				return c.env
+			}
+			return ""
+		}, &diags)
+		if c.refused {
 			if !diags.HasError() {
 				t.Errorf("%s: resolved %v, want an error", c.name, got)
 			}

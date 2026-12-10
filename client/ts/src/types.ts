@@ -2825,20 +2825,30 @@ export type JsonValue = any;
 export type ListApiKeysResponse = ApiKeyRecord[];
 
 /**
- * A short lived `T_.._T` api token minted from an api key
- * ([crate::api::write::CreateApiToken]). The token string itself
- * is returned exactly once at mint time and never stored: the
- * record carries the metadata alone.
+ * A short lived `T_.._T` api token minted from an api key or a
+ * signing key ([crate::api::write::CreateApiToken]). The token
+ * string itself is returned exactly once at mint time and never
+ * stored: the record carries the metadata alone.
  */
 export interface ApiTokenRecord {
 	id: ApiTokenId;
 	/**
-	 * The api key the token was minted from. The token acts as the
-	 * key's user, with the key holder's permissions.
+	 * The API key that made the token. Null for a token that a
+	 * signing key made. The token operates as the user of the key,
+	 * with the permissions of that user.
 	 */
-	api_key: ApiKeyId;
-	/** The parent api key's name. */
-	api_key_name: string;
+	api_key?: ApiKeyId;
+	/**
+	 * The signing key that made the token. Null for a token that an
+	 * API key made. The token operates as the user of the key, with
+	 * the permissions of that user.
+	 */
+	signing_key?: SigningKeyId;
+	/**
+	 * The name of the key that made the token: the API key or the
+	 * signing key.
+	 */
+	key_name: string;
 	/** The optional label given at mint time. */
 	name: string;
 	/**
@@ -4366,13 +4376,15 @@ export interface CopyNode {
 }
 
 /**
- * Mint a short lived `T_.._T` api token from the api key the
- * request authenticated with (`X-API-KEY` / `X-API-SECRET`), so
- * the long lived key only ever travels to this request; everything
- * else presents the expiring token as `X-API-TOKEN` (or an
- * Authorization bearer) anywhere the api accepts credentials.
- * Requests authenticated any other way (jwt, signature, token)
- * cannot mint. Response: [CreateApiTokenResponse].
+ * Mint a short lived `T_.._T` api token from the key that
+ * authenticated the request. This key is an api key (`X-API-KEY` /
+ * `X-API-SECRET`) or a signing key (a signed request). The key
+ * then authenticates only this request. The other requests send
+ * the token, which expires: in `X-API-TOKEN`, or as the bearer of
+ * `Authorization`. Each API that accepts the key also accepts its
+ * token, `/auth/manage` and `/supporter` included. A request that
+ * a jwt or a token authenticated cannot make a token (400).
+ * Response: [CreateApiTokenResponse].
  */
 export interface CreateApiToken {
 	/**
@@ -4400,7 +4412,7 @@ export interface CreateApiTokenResponse {
 	expires: Iso8601Timestamp;
 	/**
 	 * Renewals cannot push `expires` past this; re-authenticate
-	 * with the api key for a fresh token instead.
+	 * with the key for a fresh token instead.
 	 */
 	max_expires: Iso8601Timestamp;
 	/**
@@ -7121,8 +7133,11 @@ export interface ListApiKeys {
 export enum ApiTokenSortBy {
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by the parent api key's name (case insensitive), A to Z. */
-	ApiKey = "ApiKey",
+	/**
+	 * Sort by the name of the key that made the token (case
+	 * insensitive), A to Z.
+	 */
+	Key = "Key",
 	/** Sort by expiry, soonest first. */
 	ExpiresAt = "ExpiresAt",
 	/** Sort by mint time, newest first. Default. */
@@ -7133,10 +7148,10 @@ export enum ApiTokenSortBy {
 
 /**
  * List the live api tokens minted from the calling user's api
- * keys. Expired tokens no longer authenticate and are purged
- * lazily, so they are never listed; a revoked token is deleted
- * outright. The token strings themselves are returned exactly
- * once at mint time and cannot be listed.
+ * keys and signing keys. Expired tokens no longer authenticate
+ * and are purged lazily, so they are never listed; a revoked
+ * token is deleted outright. The token strings themselves are
+ * returned exactly once at mint time and cannot be listed.
  * Users only (devices are refused).
  * Response: [ListApiTokensResponse].
  */
@@ -7146,6 +7161,12 @@ export interface ListApiTokens {
 	 * calling user's). Unset: tokens of all the user's keys.
 	 */
 	api_key?: string;
+	/**
+	 * Only list the tokens that this signing key made (by id, one of
+	 * the signing keys of the user that sends the request). Not set:
+	 * no filter for the signing key.
+	 */
+	signing_key?: string;
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -8806,8 +8827,8 @@ export interface RetireOtherDevicePublicKeysResponse {
  * Revoke an api token: it stops authenticating immediately.
  * Without `id`, revokes the token the request authenticated with
  * (`X-API-TOKEN`). With `id`, revokes that token, which must have
- * been minted from one of the calling user's api keys — any
- * credential may call this form (find ids with
+ * been minted from one of the calling user's api keys or signing
+ * keys — any credential may call this form (find ids with
  * [ListApiTokens](crate::api::read::ListApiTokens)).
  * Response: [RevokeApiTokenResponse].
  */

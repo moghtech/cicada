@@ -237,15 +237,105 @@ func sendEd25519Alone(t *testing.T, address string) string {
 	return fmt.Sprintf("%d %s", res.StatusCode, strings.TrimSpace(string(answer)))
 }
 
+// coreTokens keeps the api tokens of a test Core as Cicada Core keeps
+// them: a CreateApiToken that the signing key signed makes one, Core
+// takes it in X-Api-Token until a RevokeApiToken sent with it ends it,
+// and refuses it after that (401).
+type coreTokens struct {
+	mu   sync.Mutex
+	live map[string]bool
+	// minted is the params of each CreateApiToken, and revoked counts
+	// the revoked tokens.
+	minted  []map[string]any
+	revoked int
+}
+
+// mint makes a token for a CreateApiToken with params, and gives
+// Core's answer.
+func (k *coreTokens) mint(params map[string]any) map[string]any {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.live == nil {
+		k.live = map[string]bool{}
+	}
+	k.minted = append(k.minted, params)
+	token := fmt.Sprintf("T_%040d_T", len(k.minted))
+	k.live[token] = true
+	now := time.Now().UTC()
+	return map[string]any{
+		"token":       token,
+		"expires":     now.Add(15 * time.Minute).Format(time.RFC3339),
+		"max_expires": now.Add(24 * time.Hour).Format(time.RFC3339),
+		"renewable":   true,
+	}
+}
+
+// takes reports whether Core takes token.
+func (k *coreTokens) takes(token string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.live[token]
+}
+
+// revoke ends token.
+func (k *coreTokens) revoke(token string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.live[token] {
+		delete(k.live, token)
+		k.revoked++
+	}
+}
+
+// counts is how many tokens Core made, and how many it revoked.
+func (k *coreTokens) counts() (minted, revoked int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.minted), k.revoked
+}
+
+// serve answers r (with body) when it is a request of the token login:
+// a request with an api token, or a signed CreateApiToken. It reports
+// whether it answered r, and refused is the refusal of a token that
+// Core does not take. A request with a token gets to next, unless it is
+// RevokeApiToken.
+func (k *coreTokens) serve(w http.ResponseWriter, r *http.Request, body []byte, next http.Handler) (answered bool, refused string) {
+	if token := r.Header.Get("X-Api-Token"); token != "" {
+		if !k.takes(token) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": coreInvalidCredentials})
+			return true, coreInvalidCredentials
+		}
+		if r.URL.Path == "/write/RevokeApiToken" {
+			k.revoke(token)
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+			return true, ""
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		next.ServeHTTP(w, r)
+		return true, ""
+	}
+	if r.URL.Path == "/write/CreateApiToken" {
+		var params map[string]any
+		_ = json.Unmarshal(body, &params)
+		_ = json.NewEncoder(w).Encode(k.mint(params))
+		return true, ""
+	}
+	return false, ""
+}
+
 // signedOnly serves next as Cicada Core serves its API: a request has
 // to be signed (coreSignatures) by testSigningKey for host, or it is
 // answered with Core's 401, which fails the test unless refusals are
-// expected.
+// expected. The api tokens that the signing key makes (coreTokens) are
+// taken in place of a signature.
 type signedOnly struct {
 	t    *testing.T
 	host string
 	sigs *coreSignatures
 	next http.Handler
+	// tokens are the api tokens of the token login.
+	tokens coreTokens
 	// expectRefusals answers a refused request without failing the
 	// test.
 	expectRefusals bool
@@ -259,12 +349,25 @@ func (s *signedOnly) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "" {
 		s.t.Errorf("%s: not signed with the signing key alone", r.URL.Path)
 	}
-	if refusal := s.sigs.verify(r, body, s.host, isTestSigningKey); refusal != "" {
-		if !s.expectRefusals {
-			s.t.Errorf("Core refused %s %s: %s", r.Method, r.URL.Path, refusal)
+	// A request with a token carries no signature: the signing key
+	// signs only the request that makes the token.
+	if r.Header.Get("X-Api-Token") != "" && r.Header.Get("X-Api-Signature") != "" {
+		s.t.Errorf("%s: signed, and sent with an api token", r.URL.Path)
+	}
+	if r.Header.Get("X-Api-Token") == "" {
+		if refusal := s.sigs.verify(r, body, s.host, isTestSigningKey); refusal != "" {
+			if !s.expectRefusals {
+				s.t.Errorf("Core refused %s %s: %s", r.Method, r.URL.Path, refusal)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": refusal})
+			return
 		}
-		w.WriteHeader(http.StatusUnauthorized)
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": refusal})
+	}
+	if answered, refused := s.tokens.serve(w, r, body, s.next); answered {
+		if refused != "" && !s.expectRefusals {
+			s.t.Errorf("Core refused %s %s: %s", r.Method, r.URL.Path, refused)
+		}
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))

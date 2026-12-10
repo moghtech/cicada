@@ -677,6 +677,10 @@ macro_rules! client {
 
       /// Mints an api token ([CreateApiToken]) with the api key
       /// pair `key` / `secret`, which goes to this request alone.
+      ///
+      /// A client of a signing key does not use this function. Its
+      /// [Self::write] of [CreateApiToken] is a signed request, and
+      /// Core makes the token from the signing key.
       pub $($async)? fn create_api_token(
         &self,
         key: &str,

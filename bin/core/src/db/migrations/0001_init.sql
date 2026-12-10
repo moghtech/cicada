@@ -1006,32 +1006,6 @@ CREATE TABLE api_keys (
 -- request does not include API keys. No query can use a trigram
 -- index here. The same is correct for signing_keys.
 
--- Tokens with a short life that Cicada makes from API keys.
--- CreateApiToken and the AppRole login of the Vault-compatible API
--- make them. A token operates as the user of its key
--- (api_keys.user_id). It has the permissions of that user until
--- `expires_at`. A client can extend its life until
--- `max_expires_at`.
---
--- The delete of the row revokes the token. The cascades from its
--- key and from its user do the same. Cicada stores only the sha256
--- hash of the token string.
-CREATE TABLE api_tokens (
-  id              UUID PRIMARY KEY,
-  api_key_id      UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-  name            TEXT NOT NULL DEFAULT '',
-  token_hash      TEXT NOT NULL UNIQUE,
-  expires_at      TIMESTAMPTZ NOT NULL,
-  max_expires_at  TIMESTAMPTZ NOT NULL,
-  created_at      TIMESTAMPTZ NOT NULL,
-  updated_at      TIMESTAMPTZ NOT NULL
-);
-
-CREATE INDEX api_tokens_api_key ON api_tokens(api_key_id);
--- This index is for the delete of the expired rows, which occurs
--- when Cicada makes a new token.
-CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
-
 -- The key pairs that users sign their requests with (the signing
 -- keys of mogh_auth). The user keeps the private key and signs each
 -- request. The Ed25519 signature (X-API-SIGNATURE) includes these
@@ -1083,6 +1057,40 @@ CREATE TABLE signing_keys (
   updated_at  TIMESTAMPTZ NOT NULL,
   UNIQUE (user_id, name)
 );
+
+-- Tokens with a short life that Cicada makes from API keys and from
+-- signing keys. CreateApiToken makes them from the two kinds of
+-- keys. The AppRole login of the Vault-compatible API makes them
+-- from API keys. Each row has one key: an API key (api_key_id) or a
+-- signing key (signing_key_id). A token operates as the user of its
+-- key (the user_id of the key). It has the permissions of that user
+-- until `expires_at`. A client can extend its life until
+-- `max_expires_at`.
+--
+-- The delete of the row revokes the token. The cascades from its
+-- key and from its user do the same. Cicada stores only the sha256
+-- hash of the token string.
+CREATE TABLE api_tokens (
+  id              UUID PRIMARY KEY,
+  api_key_id      UUID REFERENCES api_keys(id) ON DELETE CASCADE,
+  signing_key_id  UUID REFERENCES signing_keys(id) ON DELETE CASCADE,
+  name            TEXT NOT NULL DEFAULT '',
+  token_hash      TEXT NOT NULL UNIQUE,
+  expires_at      TIMESTAMPTZ NOT NULL,
+  max_expires_at  TIMESTAMPTZ NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL,
+  CONSTRAINT api_tokens_one_key
+    CHECK ((api_key_id IS NULL) <> (signing_key_id IS NULL))
+);
+
+CREATE INDEX api_tokens_api_key ON api_tokens(api_key_id)
+  WHERE api_key_id IS NOT NULL;
+CREATE INDEX api_tokens_signing_key ON api_tokens(signing_key_id)
+  WHERE signing_key_id IS NOT NULL;
+-- This index is for the delete of the expired rows, which occurs
+-- when Cicada makes a new token.
+CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,

@@ -1,22 +1,30 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::{Iso8601Timestamp, api_key::ApiKeyId};
+use crate::entities::{
+  Iso8601Timestamp, api_key::ApiKeyId, signing_key::SigningKeyId,
+};
 
-/// A short lived `T_.._T` api token minted from an api key
-/// ([crate::api::write::CreateApiToken]). The token string itself
-/// is returned exactly once at mint time and never stored: the
-/// record carries the metadata alone.
+/// A short lived `T_.._T` api token minted from an api key or a
+/// signing key ([crate::api::write::CreateApiToken]). The token
+/// string itself is returned exactly once at mint time and never
+/// stored: the record carries the metadata alone.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ApiTokenRecord {
   pub id: ApiTokenId,
-  /// The api key the token was minted from. The token acts as the
-  /// key's user, with the key holder's permissions.
-  pub api_key: ApiKeyId,
-  /// The parent api key's name.
-  pub api_key_name: String,
+  /// The API key that made the token. Null for a token that a
+  /// signing key made. The token operates as the user of the key,
+  /// with the permissions of that user.
+  pub api_key: Option<ApiKeyId>,
+  /// The signing key that made the token. Null for a token that an
+  /// API key made. The token operates as the user of the key, with
+  /// the permissions of that user.
+  pub signing_key: Option<SigningKeyId>,
+  /// The name of the key that made the token: the API key or the
+  /// signing key.
+  pub key_name: String,
   /// The optional label given at mint time.
   pub name: String,
   /// When the token expires ([crate::api::write::RenewApiToken]
@@ -51,8 +59,9 @@ crate::resource_id!(ApiTokenId, "apitoken");
 pub enum ApiTokenSortBy {
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by the parent api key's name (case insensitive), A to Z.
-  ApiKey,
+  /// Sort by the name of the key that made the token (case
+  /// insensitive), A to Z.
+  Key,
   /// Sort by expiry, soonest first.
   ExpiresAt,
   /// Sort by mint time, newest first. Default.

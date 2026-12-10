@@ -258,8 +258,9 @@ pub(crate) fn visibility_clause(
         "u",
         "(target_type = 'ApiToken' AND EXISTS (\
           SELECT 1 FROM api_tokens t \
-          JOIN api_keys k ON k.id = t.api_key_id \
-          JOIN users u ON u.id = k.user_id \
+          LEFT JOIN api_keys k ON k.id = t.api_key_id \
+          LEFT JOIN signing_keys s ON s.id = t.signing_key_id \
+          JOIN users u ON u.id = COALESCE(k.user_id, s.user_id) \
           WHERE t.id = target_id AND {reach}))",
       ),
       (
