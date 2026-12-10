@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -417,22 +418,7 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 	if err != nil {
 		return fmt.Errorf("failed to serialize request params: %w", err)
 	}
-	resBody, err := c.send(ctx, path, body)
-	// A request is signed before its connection exists, so the time to
-	// set that up (DNS, TCP, TLS, a proxy) counts against Core's
-	// tolerance of the timestamp (a second by default). When that is
-	// what Core refuses (it says so, before anything else, and has not
-	// read the body), the request goes out once more, signed anew, over
-	// the connection which is open by then.
-	if c.signer != nil && IsSignedAtAnotherTime(err) {
-		if resBody, err = c.send(ctx, path, body); IsSignedAtAnotherTime(err) {
-			// Refused again: it is not the time a connection took to
-			// set up.
-			err = fmt.Errorf("signed anew and refused again for its time: the clock of this machine and the "+
-				"clock of Cicada Core differ by more than Core tolerates (its "+
-				"signed_request_timestamp_tolerance_ms), unless requests take that long to reach it: %w", err)
-		}
-	}
+	resBody, err := c.sendTimed(ctx, path, body)
 	if err != nil {
 		return c.headerLost(err)
 	}
@@ -443,6 +429,151 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 		return fmt.Errorf("failed to parse response from %s: %w", path, err)
 	}
 	return nil
+}
+
+// timeAttempts is how many times in all a call sends a request Core
+// refuses for its timestamp, each time signed anew. A request is signed
+// before its connection exists, so the time to set that up (DNS, TCP,
+// TLS, a proxy) counts against Core's tolerance of the timestamp (a
+// second by default), and over a slow or lossy network so does the time
+// the request itself takes to arrive: the next attempt, over the
+// connection which is open by then, may arrive in time. Not when the
+// clocks differ by more than Core tolerates (timeRefusal.clocksAlone),
+// which no attempt gets past: the call stops at the first then.
+const timeAttempts = 4
+
+// sendTimed is send, sent again, signed anew (a new timestamp and
+// nonce), each time Core refuses it for its timestamp (it says so before
+// anything else, and has not read the body), up to timeAttempts in all.
+// Each attempt is timed, from before it is signed to Core's answer: the
+// last one refused is a *timeRefusal, which tells clocks that differ
+// from a slow network by that time and what Core says.
+func (c *Client) sendTimed(ctx context.Context, path string, body []byte) ([]byte, error) {
+	for attempt := 1; ; attempt++ {
+		// Taken before send signs: the time to Core's answer is then at
+		// least the time the request took to reach Core.
+		start := time.Now()
+		resBody, err := c.send(ctx, path, body)
+		if c.signer == nil || !IsSignedAtAnotherTime(err) {
+			return resBody, err
+		}
+		refusal := newTimeRefusal(err, attempt, time.Since(start))
+		if attempt == timeAttempts || refusal.clocksAlone() {
+			return nil, refusal
+		}
+	}
+}
+
+// timeRefusal is the error of a call Core refused for the time its
+// request was signed at, at every attempt: Core's refusal of the last
+// one, how many were sent, and how long the last took.
+type timeRefusal struct {
+	// err is Core's refusal of the last attempt (a *Error).
+	err      error
+	attempts int
+	// took is how long the last attempt took, from before it was signed
+	// to Core's answer: at least the time the request took to reach
+	// Core. On this machine's monotonic clock, which no clock
+	// adjustment moves.
+	took time.Duration
+	// offMs is how far Core says the timestamp was from its clock, and
+	// toleranceMs how far it tolerates: -1 when its answer does not say
+	// (another wording, or something else answering in its place).
+	offMs, toleranceMs int64
+}
+
+// timeRefusalNumbers reads the offset and the tolerance from Core's
+// refusal (mogh_auth_server::middleware). The offset has no sign: Core
+// does not say whether the timestamp was behind its clock or ahead of
+// it.
+var timeRefusalNumbers = regexp.MustCompile(`X-API-TIMESTAMP is (\d+)ms from it, (\d+)ms are tolerated`)
+
+// msRounding is the most that rounding to milliseconds adds to what
+// Core says over the time an attempt took: Core's offset is the
+// difference of two millisecond timestamps, each truncated, and the
+// time taken is truncated to milliseconds too.
+const msRounding = 2
+
+func newTimeRefusal(err error, attempts int, took time.Duration) *timeRefusal {
+	r := &timeRefusal{err: err, attempts: attempts, took: took, offMs: -1, toleranceMs: -1}
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		return r
+	}
+	if m := timeRefusalNumbers.FindStringSubmatch(apiErr.Error()); m != nil {
+		off, offErr := strconv.ParseInt(m[1], 10, 64)
+		tolerance, toleranceErr := strconv.ParseInt(m[2], 10, 64)
+		if offErr == nil && toleranceErr == nil {
+			r.offMs, r.toleranceMs = off, tolerance
+		}
+	}
+	return r
+}
+
+// clockGapMs is how much the clocks differ by at least: Core saw the
+// timestamp offMs from its clock, and the request took at most took to
+// reach it, so the clocks account for at least the rest (whichever of
+// the two clocks is ahead). 0 when the time taken accounts for all of
+// it, which a slow network alone would do; -1 when Core does not say.
+func (r *timeRefusal) clockGapMs() int64 {
+	if r.offMs < 0 {
+		return -1
+	}
+	return max(r.offMs-r.took.Milliseconds()-msRounding, 0)
+}
+
+// clocksAlone reports whether the clocks differ by more than Core
+// tolerates: Core would refuse a request which reached it at once, so
+// no attempt gets through.
+func (r *timeRefusal) clocksAlone() bool {
+	return r.toleranceMs >= 0 && r.clockGapMs() > r.toleranceMs
+}
+
+func (r *timeRefusal) Error() string {
+	var b strings.Builder
+	last := "the request"
+	if r.attempts == 1 {
+		b.WriteString("refused for the time it was signed at")
+	} else {
+		fmt.Fprintf(&b, "sent %d times, signed anew each time, and refused each time for the time it was signed at",
+			r.attempts)
+		last = "the last attempt"
+	}
+	took := r.took.Milliseconds()
+	saw := fmt.Sprintf("Core saw the timestamp of %s %dms from its clock, %dms are tolerated, and %s took %dms to "+
+		"get Core's answer", last, r.offMs, r.toleranceMs, last, took)
+	switch gap := r.clockGapMs(); {
+	case gap < 0:
+		fmt.Fprintf(&b, ": the clock of this machine and the clock of Cicada Core differ by more than Core "+
+			"tolerates (its signed_request_timestamp_tolerance_ms), or requests take that long to reach it: %s "+
+			"took %dms to get Core's answer", last, took)
+	case gap == 0:
+		fmt.Fprintf(&b, ": %s, which accounts for all of it: requests take longer to reach Cicada Core than it "+
+			"tolerates (its signed_request_timestamp_tolerance_ms), over a slow or lossy network between this "+
+			"machine and Core, and the clocks need not differ", saw)
+	case r.clocksAlone():
+		fmt.Fprintf(&b, ": %s: the clock of this machine and the clock of Cicada Core differ by at least %dms, "+
+			"more than Core tolerates (its signed_request_timestamp_tolerance_ms) however fast a request reaches "+
+			"it", saw, gap)
+	default:
+		fmt.Fprintf(&b, ": %s: the clock of this machine and the clock of Cicada Core differ by at least %dms, "+
+			"which with the time requests take to reach Core is more than it tolerates (its "+
+			"signed_request_timestamp_tolerance_ms)", saw, gap)
+	}
+	b.WriteString(": ")
+	b.WriteString(r.err.Error())
+	return b.String()
+}
+
+func (r *timeRefusal) Unwrap() error { return r.err }
+
+// IsSlowToReachCore reports whether err is a call Core refused for its
+// timestamp at every attempt, where the time the last attempt took to
+// get Core's answer accounts for all Core saw: requests take longer to
+// reach Core than it tolerates, and the clocks need not differ.
+func IsSlowToReachCore(err error) bool {
+	var r *timeRefusal
+	return errors.As(err, &r) && r.clockGapMs() == 0
 }
 
 // send makes one request to `path` with `body`, and returns the body
@@ -458,7 +589,7 @@ func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, er
 	switch {
 	case c.signer != nil:
 		// Signed last, right before sending: Core refuses a timestamp
-		// further than its tolerance (a second by default) from its
+		// further than its tolerance (10 seconds by default) from its
 		// clock. Never alongside the other credentials' headers, which
 		// Core would take instead; the `Authorization: Basic` net/http
 		// makes of the address's userinfo goes along, which Core passes

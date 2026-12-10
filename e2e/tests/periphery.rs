@@ -3991,8 +3991,12 @@ fn specs_and_clocks_that_cannot_work_fail_fast() {
   // Cicada gets the requests of one Periphery through this link.
   let link = SlowLink::start(format!("127.0.0.1:{PORT}"));
   let mut options = CoreOptions::new("periphery_strict", PORT);
-  options.config_tail =
-    format!("\nextra_hosts = [{:?}]\n", link.address);
+  // A tolerance of 1 s (the default is 10 s): the link holds a
+  // request past it in 1.6 s, not 11.
+  options.config_tail = format!(
+    "\nextra_hosts = [{:?}]\nsigned_request_timestamp_tolerance_ms = 1000\n",
+    link.address
+  );
   let core = Core::start(options).unwrap();
 
   // ==== the environment, the access and the key ====
@@ -4187,7 +4191,7 @@ fn specs_and_clocks_that_cannot_work_fail_fast() {
 
   // ==== clocks that stay different ====
   // Cicada gets each request of this Periphery 1.6 s after its
-  // signature: the tolerance of Cicada is 1 s.
+  // signature: the tolerance of this Cicada is 1 s.
   link.hold(1600);
   let started = wait::Clock::start();
   let skewed = start(

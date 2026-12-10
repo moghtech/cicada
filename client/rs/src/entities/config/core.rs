@@ -363,10 +363,11 @@ pub struct CoreConfig {
   /// The body must then arrive within this plus 30 seconds of the
   /// timestamp (`408` otherwise), which is also how long a captured
   /// request stays fresh: Core refuses the exact same signature a
-  /// second time within it (per Core instance), and a stale one
-  /// always. Raise it for clients
-  /// without a synchronized clock (NTP), at most `60000`.
-  /// Default: `1000`.
+  /// second time within it (per Core instance, and after a restart
+  /// every request signed before it started), and a stale one
+  /// always. Raise it for clients without a synchronized clock (NTP)
+  /// or on slow networks, at most `60000`.
+  /// Default: `10000`.
   #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
   pub signed_request_timestamp_tolerance_ms: u64,
 
@@ -819,7 +820,7 @@ fn default_reauthentication_window_seconds() -> u64 {
 }
 
 fn default_signed_request_timestamp_tolerance_ms() -> u64 {
-  1_000
+  10_000
 }
 
 fn default_auth_rate_limit_max_attempts() -> u16 {

@@ -7,11 +7,13 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -426,9 +428,13 @@ func TestResolveCredentials(t *testing.T) {
 type signedCore struct {
 	mu sync.Mutex
 	// host is the one this Core is configured with, and refuseTime how
-	// many of the next requests it answers as signed at another time.
+	// many of the next requests it answers as signed at another time: as
+	// Core does when its clock is 4000ms off, or, with late, as it does
+	// a request which reached it that late (it answers after late, with
+	// the time since the timestamp, tolerating half of late).
 	host       string
 	refuseTime int
+	late       time.Duration
 	// disabled answers every request as the one of a disabled user.
 	disabled bool
 	received []string
@@ -439,7 +445,7 @@ func (f *signedCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	f.received = append(f.received, r.Method+" "+r.URL.Path)
-	host, disabled := f.host, f.disabled
+	host, disabled, late := f.host, f.disabled, f.late
 	refuseTime := f.refuseTime > 0
 	if refuseTime {
 		f.refuseTime--
@@ -455,7 +461,14 @@ func (f *signedCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if refuseTime {
-		refuse("Signed at a time too far from the clock of this server: X-API-TIMESTAMP is 4000ms from it, 1000ms are tolerated")
+		off, tolerance := int64(4000), int64(1000)
+		if late > 0 {
+			time.Sleep(late)
+			signedAt, _ := strconv.ParseInt(r.Header.Get("X-Api-Timestamp"), 10, 64)
+			off, tolerance = time.Now().UnixMilli()-signedAt, late.Milliseconds()/2
+		}
+		refuse(fmt.Sprintf("Signed at a time too far from the clock of this server: "+
+			"X-API-TIMESTAMP is %dms from it, %dms are tolerated", off, tolerance))
 		return
 	}
 	if refusal := f.sigs.verify(r, body, host, isTestSigningKey); refusal != "" {
@@ -495,9 +508,9 @@ func TestConfigureSigningKey(t *testing.T) {
 	core.host = listen
 	srv.Start()
 	defer srv.Close()
-	set := func(host string, refuseTime int) {
+	set := func(host string, refuseTime int, late time.Duration) {
 		core.mu.Lock()
-		core.host, core.refuseTime = host, refuseTime
+		core.host, core.refuseTime, core.late = host, refuseTime, late
 		core.mu.Unlock()
 	}
 
@@ -563,7 +576,7 @@ func TestConfigureSigningKey(t *testing.T) {
 
 	// Core is configured with another host than the address has, and
 	// says so: its hosts (or the address) have to change, not the key.
-	set("cicada.example.com", 0)
+	set("cicada.example.com", 0, 0)
 	res = configure(signing)
 	says("signed for another host", res, []string{
 		"status 401", "Signed for a host this server is not configured as: '" + listen + "'",
@@ -574,25 +587,44 @@ func TestConfigureSigningKey(t *testing.T) {
 	}
 
 	// Core refuses the time the request was signed at, which setting
-	// the connection up may have taken: it is signed anew, and the
-	// provider is configured.
-	set(listen, 1)
+	// the connection up, or a slow network, may have taken: it is signed
+	// anew, and the provider is configured.
+	const late = 60 * time.Millisecond
+	set(listen, 1, late)
 	if res = configure(signing); res.Diagnostics.HasError() || res.ResourceData == nil {
 		t.Fatalf("refused once for its time: %v", res.Diagnostics)
 	}
 	if got := core.requests(); got != check+", "+check {
 		t.Errorf("refused once for its time: requests %q, want two", got)
 	}
-	// Refused again, it is the clocks.
-	set(listen, 2)
+	// Refused at every attempt (4, the client's timeAttempts), each of
+	// which took as long as Core says: requests are slow to reach Core,
+	// and the hint is about the network and the tolerance, not NTP.
+	attempts := strings.TrimSuffix(strings.Repeat(check+", ", 4), ", ")
+	set(listen, 4, late)
+	res = configure(signing)
+	says("slow to reach Core", res, []string{
+		"status 401", "Signed at a time too far from the clock of this server", "sent 4 times, signed anew each time",
+		"a slow or lossy network", "where the network to Core is faster", "`signed_request_timestamp_tolerance_ms`",
+		"No other signing key",
+	}, testSigningKey, "profile page", "CICADA_EXTRA_HOSTS", "NTP")
+	if got := core.requests(); got != attempts {
+		t.Errorf("slow to reach Core: requests %q, want four", got)
+	}
+	// Core says the timestamp was further off than its tolerance and
+	// the time the request took together: the clocks differ, no second
+	// request is sent, and the hint is NTP.
+	set(listen, 4, 0)
 	res = configure(signing)
 	says("signed at another time", res, []string{
-		"status 401", "Signed at a time too far from the clock of this server", "signed anew and refused again",
-		"the clock of this machine", "signed_request_timestamp_tolerance_ms", "NTP", "No other signing key",
-	}, testSigningKey, "profile page", "CICADA_EXTRA_HOSTS")
-	if got := core.requests(); got != check+", "+check {
-		t.Errorf("signed at another time: requests %q, want two", got)
+		"status 401", "Signed at a time too far from the clock of this server", "refused for the time it was signed at",
+		"the clock of this machine", "differ by at least", "signed_request_timestamp_tolerance_ms", "NTP",
+		"No other signing key",
+	}, testSigningKey, "profile page", "CICADA_EXTRA_HOSTS", "signed anew", "slow or lossy")
+	if got := core.requests(); got != check {
+		t.Errorf("signed at another time: requests %q, want one", got)
 	}
+	set(listen, 0, 0)
 
 	// Another credential's 401 is not about a signature, and neither is
 	// another answer than 401 to a signed request.

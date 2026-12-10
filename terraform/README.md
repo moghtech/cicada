@@ -187,11 +187,33 @@ provider "cicada" {
   proxy in front of Core which asks for it: Core passes that scheme over next to the signature,
   and the request is signed for the host without it. It is refused with a `jwt`, which is sent as
   that header itself. What can not be signed is refused when the provider is configured.
-- **Clocks:** Core refuses a request whose timestamp is further than its tolerance (a second by
-  default, `signed_request_timestamp_tolerance_ms` on Core) from its clock, with a 401 saying so.
-  A request is signed before its connection is set up, so the provider sends one refused for its
-  time once more, signed anew. Refused again, it is the clocks, and the error says so: keep the
-  machine running Terraform on NTP.
+- **Clocks and slow networks:** Each signed request has a timestamp. Core compares the timestamp
+  with its clock. If the difference is more than the tolerance, Core does not accept the request.
+  Core then sends a 401 error that gives the difference. The default tolerance is 10 seconds.
+  To change the tolerance, set `signed_request_timestamp_tolerance_ms` on Core.
+
+  The difference includes the time for the request to go to Core. This time includes the time to
+  open the connection. On a slow network, or on a network that loses packets, this time also
+  includes the time to send the request.
+
+  If Core does not accept the timestamp, the provider signs the request again and sends it again.
+  Each new request has a new timestamp and a new nonce. The provider sends a request a maximum of
+  4 times.
+
+  The provider measures the time from the signature to the answer from Core. Then the provider
+  compares this time with the difference from Core:
+
+  - If the measured time is equal to or more than the difference, the network is too slow for the
+    tolerance. The clocks can be correct.
+  - If the difference is more than the measured time plus the tolerance, the clocks are not
+    synchronized. The provider stops after the first request, because Core cannot accept a
+    second request.
+
+  The error message gives the values and the cause:
+
+  - If the clocks are not synchronized, use NTP on the machine that runs Terraform.
+  - If the network is slow, run Terraform on a machine with a faster connection to Core. Or,
+    increase the tolerance. The maximum tolerance is `60000` (60 seconds).
 - Any other 401 is about the key: the provider's error names the public key that signed, to
   compare with the signing keys on the profile page. A key of another kind (an X25519 key, a
   public key) is refused when the provider is configured, saying what it is.

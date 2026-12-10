@@ -22,7 +22,7 @@ mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "4.0.2", features = ["openapi"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "12.1.0"
-mogh_auth_server = "12.1.0"
+mogh_auth_server = "12.2.0"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
@@ -102,7 +102,7 @@ zeroize = "1.9.2"
 fuser = "0.19.0"
 regex = "1.13.2"
 libc = "0.2.191"
-rand = "0.10.4"
+rand = "0.10.5"
 ulid = "3.0.0"
 
 [patch.crates-io]

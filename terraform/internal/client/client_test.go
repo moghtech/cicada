@@ -157,6 +157,74 @@ func TestSignedRequestRefusals(t *testing.T) {
 	}
 }
 
+// TestTimeRefusal checks what a refusal for its time tells from what
+// Core says (how far the timestamp was, how far it tolerates) and how
+// long the attempt took: how much the clocks differ by at least, whether
+// they alone are too far apart (no attempt then gets through), or the
+// time taken accounts for all of it (a slow network). Wherever Core's
+// refusal sits in the error, and wrapped.
+func TestTimeRefusal(t *testing.T) {
+	refusal := func(off, tolerance int) *Error {
+		return &Error{Status: http.StatusUnauthorized, Error_: fmt.Sprintf(
+			"Signed at a time too far from the clock of this server: X-API-TIMESTAMP is %dms from it, %dms are tolerated",
+			off, tolerance)}
+	}
+	for _, c := range []struct {
+		name         string
+		err          error
+		tookMs       int64
+		wantGap      int64
+		wantAlone    bool
+		wantSlow     bool
+		wantMessages []string
+	}{
+		// The numbers of the refusals this was written for: Core 70 ms
+		// away, over a lossy network.
+		{"slow", refusal(4087, 1000), 4123, 0, false, true, []string{
+			"Core saw the timestamp of the request 4087ms from its clock, 1000ms are tolerated, and the request took 4123ms",
+			"which accounts for all of it", "a slow or lossy network", "the clocks need not differ",
+		}},
+		{"slow, within the rounding", refusal(1002, 1000), 1000, 0, false, true, nil},
+		{"clocks", refusal(4000, 1000), 70, 3928, true, false, []string{
+			"differ by at least 3928ms, more than Core tolerates", "however fast a request reaches it",
+		}},
+		{"clocks, just within the tolerance", refusal(1072, 1000), 70, 1000, false, false, []string{
+			"differ by at least 1000ms, which with the time requests take to reach Core is more than it tolerates",
+		}},
+		{"clocks, just past the tolerance", refusal(1073, 1000), 70, 1001, true, false, nil},
+		{"both", refusal(1500, 1000), 900, 598, false, false, []string{"differ by at least 598ms"}},
+		{"in the trace", &Error{Status: http.StatusUnauthorized, Error_: "Invalid client credentials",
+			Trace: []string{refusal(4087, 1000).Error_}}, 4123, 0, false, true, nil},
+		{"not saying how far", &Error{Status: http.StatusUnauthorized, Error_: "Signed at a time too far from " +
+			"the clock of this server: the request completed 5000ms after its X-API-TIMESTAMP"}, 5100, -1, false, false,
+			[]string{"or requests take that long to reach it: the request took 5100ms"}},
+	} {
+		r := newTimeRefusal(c.err, 1, time.Duration(c.tookMs)*time.Millisecond)
+		if got := r.clockGapMs(); got != c.wantGap {
+			t.Errorf("%s: the clocks differ by at least %dms, want %d", c.name, got, c.wantGap)
+		}
+		if got := r.clocksAlone(); got != c.wantAlone {
+			t.Errorf("%s: the clocks alone %v, want %v", c.name, got, c.wantAlone)
+		}
+		wrapped := fmt.Errorf("failed to read device: %w", r)
+		if got := IsSlowToReachCore(wrapped); got != c.wantSlow {
+			t.Errorf("%s: slow to reach Core %v, want %v", c.name, got, c.wantSlow)
+		}
+		if !IsSignedAtAnotherTime(wrapped) {
+			t.Errorf("%s: no longer Core's refusal for its time: %v", c.name, wrapped)
+		}
+		for _, says := range append(c.wantMessages, "refused for the time it was signed at", c.err.Error()) {
+			if !strings.Contains(r.Error(), says) {
+				t.Errorf("%s: the error does not say %q: %v", c.name, says, r)
+			}
+		}
+	}
+	// Another error is not a refusal for its time.
+	if IsSlowToReachCore(refusal(4087, 1000)) || IsSlowToReachCore(errors.New("timeout")) || IsSlowToReachCore(nil) {
+		t.Error("slow to reach Core without a refusal sent again")
+	}
+}
+
 // TestRedirectsAreNotFollowed checks a redirect is reported, whatever
 // the credential: net/http would send the api key headers on to
 // wherever it points, also at another host.

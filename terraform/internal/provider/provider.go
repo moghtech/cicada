@@ -101,7 +101,7 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 					"string `<public key>.<fingerprint>`: see the provider's README). Each request is signed with it (the " +
 					"key itself is never sent) for the host of `address`, which has to be one Core is configured " +
 					"with (its `host`, or one of its `extra_hosts`), and the clock of the machine running Terraform " +
-					"must be within Core's tolerance (a second by default, `signed_request_timestamp_tolerance_ms`) " +
+					"must be within Core's tolerance (10 seconds by default, `signed_request_timestamp_tolerance_ms`) " +
 					"of Core's. Each request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
 					"(whose key is derived from the private key). Not together with an API " +
 					"key pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
@@ -289,14 +289,15 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 // request. Core says when it is not the key it refuses: the host the
 // request is signed for is none of its own (its hosts have to change,
 // or the address), or the time it was signed at is too far from its
-// clock (the client has sent it twice by then, and says it is the
-// clocks). The client's error already says what to change when the
-// X-Api-Pq-Public-Key header of the request did not reach Core. A key
-// registered without its post-quantum key where Core takes only keys
-// which are, or with another one, is registered again: the detail gives
-// the registration string (public, not secret). Any other 401 is about
-// the key, so the detail names the one that signed. Empty for any other
-// error.
+// clock (the client has sent it again unless the clocks alone are too
+// far apart, and its error says whether the clocks differ or requests
+// are slow to reach Core, which the hint follows). The client's error
+// already says what to change when the X-Api-Pq-Public-Key header of
+// the request did not reach Core. A key registered without its
+// post-quantum key where Core takes only keys which are, or with
+// another one, is registered again: the detail gives the registration
+// string (public, not secret). Any other 401 is about the key, so the
+// detail names the one that signed. Empty for any other error.
 func signedRequestHint(c *client.Client, err error) string {
 	var apiErr *client.Error
 	if !c.Signs() || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
@@ -307,6 +308,10 @@ func signedRequestHint(c *client.Client, err error) string {
 		return "\n\nRequests are signed for `" + c.SigningHost() + "`, the host of `address`, and Core only takes " +
 			"signed requests for the hosts it is configured with: add the address to Core's `extra_hosts` " +
 			"(CICADA_EXTRA_HOSTS), or set `address` to Core's `host`. No other signing key would get through."
+	case client.IsSlowToReachCore(err):
+		return "\n\nRequests from the machine running Terraform take longer to reach Core than it tolerates: run " +
+			"Terraform where the network to Core is faster or more reliable, or raise " +
+			"`signed_request_timestamp_tolerance_ms` on Core (up to 60000). No other signing key would get through."
 	case client.IsSignedAtAnotherTime(err):
 		return "\n\nSynchronize the clock of the machine running Terraform with Core's (NTP), or raise " +
 			"`signed_request_timestamp_tolerance_ms` on Core. No other signing key would get through."

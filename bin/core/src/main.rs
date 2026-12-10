@@ -76,8 +76,9 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
       ))
     })?;
 
-    // The tolerance is also the replay window of a captured signed
-    // request: a minute is plenty for any clock NTP keeps.
+    // The tolerance is the clock skew (plus latency) allowed, and
+    // how long the replay store keeps each signature: a minute is
+    // plenty for any clock NTP keeps.
     mogh_auth_server::replay::check_timestamp_tolerance(
       &crate::auth::CicadaAuthImpl,
     )
@@ -87,6 +88,11 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
         config: {e:#}"
       ))
     })?;
+    // Before Core serves: a request signed before this process
+    // started, which the previous one may have accepted (the store
+    // starts empty), is refused for its time, so no request is
+    // accepted again after a restart.
+    crate::auth::SEEN_SIGNATURES.start();
 
     // Signed requests (devices, signing keys) are made for the
     // host of the address the client reaches Core at, and accepted

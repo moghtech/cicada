@@ -169,14 +169,16 @@ reauthentication_window_seconds = 900
 
 ## How far the X-API-TIMESTAMP of a signed request (a user's signing
 ## key, a device, onboarding or recovery key) may be from Core's clock,
-## in milliseconds: the clock skew signing clients may have. The body
-## must then arrive within this plus 30 seconds of the timestamp (408
-## otherwise), which is also how long a captured request stays fresh
-## (Core refuses the same signature twice, per instance). Keep clients
-## on NTP; at most 60000.
+## in milliseconds: the clock skew signing clients may have, plus the
+## time the request headers take to arrive. The body must then arrive
+## within this plus 30 seconds of the timestamp (408 otherwise), which
+## is also how long a captured request stays fresh (Core refuses the
+## same signature twice, per instance, and after a restart every
+## request signed before it started). Keep clients on NTP; at most
+## 60000.
 ## Env: CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
-## Default: 1000
-signed_request_timestamp_tolerance_ms = 1000
+## Default: 10000
+signed_request_timestamp_tolerance_ms = 10000
 
 ## Tells which keys must sign requests with their post-quantum
 ## (ML-DSA-65) key and their Ed25519 key. `optional`: no keys.

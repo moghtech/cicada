@@ -758,8 +758,8 @@ macro_rules! client {
       /// which needs the error body whole.
       ///
       /// A request is signed before it is sent, so the time to
-      /// connect counts against Core's timestamp tolerance (a second
-      /// by default). When Core says the timestamp is what it
+      /// connect counts against Core's timestamp tolerance (10
+      /// seconds by default). When Core says the timestamp is what it
       /// refuses
       /// ([SIGNED_AT_ANOTHER_TIME](crate::SIGNED_AT_ANOTHER_TIME),
       /// which it finds out before anything else and counts against

@@ -762,6 +762,13 @@ pub(crate) mod test_hosts {
 
 pub struct CicadaAuthImpl;
 
+/// The signed requests this Core process accepted
+/// ([CicadaAuthImpl]'s `accept_signed_request`), started in `main`
+/// before Core serves: a request signed before, which the previous
+/// Core process may have accepted, is refused for its time (the
+/// client signs anew). Tests never start it.
+pub static SEEN_SIGNATURES: SeenSignatures = SeenSignatures::new();
+
 /// The cluster `in_cluster` token reviews resolve in tests, instead
 /// of the real pod environment.
 #[cfg(test)]
@@ -1841,7 +1848,7 @@ impl AuthImpl for CicadaAuthImpl {
     true
   }
 
-  /// `signed_request_timestamp_tolerance_ms` (default 1 second).
+  /// `signed_request_timestamp_tolerance_ms` (default 10 seconds).
   fn signing_key_timestamp_tolerance_ms(&self) -> u64 {
     core_config().signed_request_timestamp_tolerance_ms
   }
@@ -1914,18 +1921,20 @@ impl AuthImpl for CicadaAuthImpl {
   /// (401), and one completed later than the timestamp tolerance plus
   /// the body timeout after its timestamp is refused for its time
   /// ([mogh_auth_server::replay], in the memory of this Core
-  /// process: behind a load balancer spreading requests over several
-  /// instances, or right after a restart, a replay can land where
-  /// the signature wasn't seen, TLS stays the primary protection).
-  /// The auth server calls this once for every signed request, on
-  /// the request apis, the auth management api and the supporter api
-  /// alike.
+  /// process: [SEEN_SIGNATURES]). So is one signed before this Core
+  /// process started, which the previous one may have accepted: a
+  /// request isn't accepted again after a restart either. Behind a
+  /// load balancer spreading requests over several instances, or
+  /// while an update runs a new Core next to the old one, a replay
+  /// can still land where the signature wasn't seen, within the
+  /// tolerance: TLS stays the primary protection. The auth server
+  /// calls this once for every signed request, on the request apis,
+  /// the auth management api and the supporter api alike.
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    static SEEN: SeenSignatures = SeenSignatures::new();
-    let res = SEEN.accept_once(self, &accepted);
+    let res = SEEN_SIGNATURES.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 

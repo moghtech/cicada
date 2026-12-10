@@ -606,8 +606,15 @@ type fakeSigningCore struct {
 	hosts []string
 	mu    sync.Mutex
 	// refuseTime is how many of the next requests are answered as
-	// signed at another time, whatever their timestamp.
-	refuseTime int
+	// signed at another time, whatever their timestamp, as Core answers
+	// a request which reached it late, signed by a clock off its own: it
+	// answers after late, saying how far the timestamp is from its
+	// clock (skewMs ahead of this one) and that toleranceMs are
+	// tolerated.
+	refuseTime  int
+	late        time.Duration
+	skewMs      int64
+	toleranceMs int64
 	// seen are the requests accepted, by key, timestamp and nonce.
 	seen map[string]bool
 	// enrolled is the fingerprint kept for each enrolled public key.
@@ -705,19 +712,27 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if refuseTime {
 		f.refuseTime--
 	}
+	late, skewMs, toleranceMs := f.late, f.skewMs, f.toleranceMs
 	f.received = append(f.received, request)
 	f.mu.Unlock()
+	if refuseTime {
+		time.Sleep(late)
+		off := time.Now().UnixMilli() + skewMs - signedAt
+		if off < 0 {
+			off = -off
+		}
+		refuse(fmt.Sprintf("Signed at a time too far from the clock of this server: "+
+			"X-API-TIMESTAMP is %dms from it, %dms are tolerated", off, toleranceMs))
+		return
+	}
 	// Core's tolerance is a second: wider here, for a slow test run.
 	off := time.Now().UnixMilli() - signedAt
 	if off < 0 {
 		off = -off
 	}
-	if refuseTime {
-		off = 4000
-	}
-	if off > 30_000 || refuseTime {
+	if off > 30_000 {
 		refuse(fmt.Sprintf("Signed at a time too far from the clock of this server: "+
-			"X-API-TIMESTAMP is %dms from it, 1000ms are tolerated", off))
+			"X-API-TIMESTAMP is %dms from it, 30000ms are tolerated", off))
 		return
 	}
 	signer, ok := header("X-Api-Public-Key")
@@ -995,9 +1010,12 @@ func TestSignedRequestsBehindBasicAuth(t *testing.T) {
 }
 
 // TestSignedAtAnotherTime checks what happens to a request Core
-// refuses for its time, which the connection may have taken to set up:
-// it is sent once more, signed anew. Refused again, it is the clocks,
-// and the error says so. Nothing else is sent twice.
+// refuses for its time, which the connection or a slow network may
+// have taken: it is sent again, signed anew each time (a later
+// timestamp, its own nonce and signature), up to timeAttempts in all,
+// unless the clocks alone are further apart than Core tolerates. The
+// error says which it was, from what Core says and how long the last
+// attempt took. Nothing else is sent twice.
 func TestSignedAtAnotherTime(t *testing.T) {
 	core, srv, _ := newFakeSigningCore(t)
 	ctx := context.Background()
@@ -1005,15 +1023,52 @@ func TestSignedAtAnotherTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refuse := func(times int) {
+	refuse := func(times int, late time.Duration, skewMs, toleranceMs int64) {
 		core.mu.Lock()
-		core.refuseTime = times
+		core.refuseTime, core.late, core.skewMs, core.toleranceMs = times, late, skewMs, toleranceMs
 		core.mu.Unlock()
 	}
+	says := func(name string, err error, texts []string, not ...string) {
+		t.Helper()
+		var apiErr *Error
+		if !IsSignedAtAnotherTime(err) || IsSignedForAnotherHost(err) || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, text := range texts {
+			if !strings.Contains(err.Error(), text) {
+				t.Errorf("%s: the error does not say %q: %v", name, text, err)
+			}
+		}
+		for _, text := range not {
+			if strings.Contains(err.Error(), text) {
+				t.Errorf("%s: the error says %q: %v", name, text, err)
+			}
+		}
+	}
+	// signedAnew checks each request is another one than the one before
+	// (its own nonce and signature, for the same path), signed at least
+	// late after it: once Core's answer to it came.
+	signedAnew := func(name string, received []signedRequest, late time.Duration) {
+		t.Helper()
+		for i := 1; i < len(received); i++ {
+			before, after := received[i-1], received[i]
+			if before.nonce == after.nonce || before.signature == after.signature || before.path != after.path {
+				t.Errorf("%s: request %d was not signed anew: %v", name, i+1, received)
+			}
+			signedBefore, _ := strconv.ParseInt(before.timestamp, 10, 64)
+			signedAfter, _ := strconv.ParseInt(after.timestamp, 10, 64)
+			if signedAfter < signedBefore+late.Milliseconds() {
+				t.Errorf("%s: request %d is signed at %d, less than %v after request %d (%d): its timestamp is "+
+					"not a new one", name, i+1, signedAfter, late, i, signedBefore)
+			}
+		}
+	}
 
-	// Refused once: the second request is another one (its own nonce
-	// and signature), and its answer is the call's.
-	refuse(1)
+	// A slow network: Core answers late, with a tolerance below the
+	// time the request took. Refused once, the second request's answer
+	// is the call's.
+	const late = 60 * time.Millisecond
+	refuse(1, late, 0, 40)
 	var v Version
 	if err := c.Write(ctx, "UpdateNode", map[string]any{"id": "n"}, &v); err != nil || v.Version != vectorPublic {
 		t.Fatalf("refused once for its time: %v %q", err, v.Version)
@@ -1022,26 +1077,56 @@ func TestSignedAtAnotherTime(t *testing.T) {
 	if len(received) != 2 || len(accepted) != 1 || accepted[0].nonce != received[1].nonce || accepted[0].signature != received[1].signature {
 		t.Fatalf("received %v, accepted %v, want two requests and the second accepted", received, accepted)
 	}
-	if received[0].nonce == received[1].nonce || received[0].signature == received[1].signature || received[0].path != received[1].path {
-		t.Errorf("the request was not signed anew: %v", received)
+	signedAnew("refused once", received, late)
+
+	// Refused at every attempt: the error says the time requests take
+	// accounts for what Core saw, and still is Core's refusal.
+	refuse(timeAttempts, late, 0, 40)
+	err = c.Read(ctx, "GetVersion", nil, &v)
+	says("slow", err, []string{
+		fmt.Sprintf("sent %d times, signed anew each time", timeAttempts), "40ms are tolerated",
+		"which accounts for all of it", "a slow or lossy network", "the clocks need not differ",
+		"signed_request_timestamp_tolerance_ms",
+	}, "differ by at least")
+	if !IsSlowToReachCore(err) {
+		t.Errorf("slow: not slow to reach Core: %v", err)
+	}
+	received, accepted = core.requests()
+	if len(received) != timeAttempts || len(accepted) != 0 {
+		t.Errorf("slow: received %d requests, %d accepted, want %d refused", len(received), len(accepted), timeAttempts)
+	}
+	signedAnew("slow", received, late)
+
+	// The clocks differ by more than Core tolerates, however fast a
+	// request arrives: no second request, the error says so.
+	refuse(timeAttempts, 0, 4000, 1000)
+	err = c.Read(ctx, "GetVersion", nil, &v)
+	says("clocks", err, []string{
+		"refused for the time it was signed at", "1000ms are tolerated", "the clock of this machine",
+		"differ by at least 39", "however fast a request reaches it", "signed_request_timestamp_tolerance_ms",
+	}, "signed anew", "slow or lossy")
+	if IsSlowToReachCore(err) {
+		t.Errorf("clocks: slow to reach Core: %v", err)
+	}
+	if received, accepted := core.requests(); len(received) != 1 || len(accepted) != 0 {
+		t.Errorf("clocks: received %d requests, %d accepted, want one refused", len(received), len(accepted))
 	}
 
-	// Refused twice: no third request, and the error says it is the
-	// clocks (and still is Core's refusal).
-	refuse(2)
+	// The clocks differ by less than Core tolerates, and the time
+	// requests take adds the rest: each attempt may get through.
+	refuse(timeAttempts, 300*time.Millisecond, 200, 400)
 	err = c.Read(ctx, "GetVersion", nil, &v)
-	var apiErr *Error
-	if !IsSignedAtAnotherTime(err) || IsSignedForAnotherHost(err) || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
-		t.Fatalf("refused twice for its time: %v", err)
+	says("both", err, []string{
+		fmt.Sprintf("sent %d times", timeAttempts), "400ms are tolerated", "differ by at least",
+		"which with the time requests take to reach Core is more than it tolerates",
+	}, "however fast", "slow or lossy")
+	if IsSlowToReachCore(err) {
+		t.Errorf("both: slow to reach Core: %v", err)
 	}
-	for _, says := range []string{"signed anew and refused again", "the clock of this machine", "signed_request_timestamp_tolerance_ms", "4000ms from it"} {
-		if !strings.Contains(err.Error(), says) {
-			t.Errorf("the error does not say %q: %v", says, err)
-		}
+	if received, _ := core.requests(); len(received) != timeAttempts {
+		t.Errorf("both: received %d requests, want %d", len(received), timeAttempts)
 	}
-	if received, accepted := core.requests(); len(received) != 2 || len(accepted) != 0 {
-		t.Errorf("received %d requests, %d accepted, want two refused", len(received), len(accepted))
-	}
+	refuse(0, 0, 0, 0)
 
 	// The next request is not held back by it.
 	if err := c.Read(ctx, "GetVersion", nil, &v); err != nil {
@@ -1066,6 +1151,29 @@ func TestSignedAtAnotherTime(t *testing.T) {
 	}
 	if err := withKey.Read(ctx, "GetVersion", nil, &v); !IsSignedAtAnotherTime(err) || requests.Load() != 1 || strings.Contains(err.Error(), "signed anew") {
 		t.Errorf("an api key's request: %v, sent %d times", err, requests.Load())
+	}
+
+	// A refusal for its time which does not say how far off it was (a
+	// request whose body Core read too late): sent at every attempt, and
+	// the error says it is the clocks or the time requests take.
+	requests.Store(0)
+	tooLate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"Signed at a time too far from the clock of this server: the request completed 5000ms after its X-API-TIMESTAMP"}`))
+	}))
+	defer tooLate.Close()
+	signing, err := New(Config{Address: tooLate.URL, SigningKey: vectorPrivate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = signing.Read(ctx, "GetVersion", nil, &v)
+	says("not saying how far", err, []string{
+		fmt.Sprintf("sent %d times, signed anew each time", timeAttempts),
+		"differ by more than Core tolerates", "or requests take that long to reach it", "the last attempt took",
+	}, "differ by at least", "accounts for all of it")
+	if IsSlowToReachCore(err) || requests.Load() != timeAttempts {
+		t.Errorf("not saying how far: slow to reach Core %v, sent %d times", IsSlowToReachCore(err), requests.Load())
 	}
 }
 
