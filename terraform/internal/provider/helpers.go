@@ -89,7 +89,7 @@ func (r *baseResource) deleteByID(ctx context.Context, req resource.DeleteReques
 // resource: fixed once created, so the state value is planned.
 func createdAtAttr() schema.StringAttribute {
 	return schema.StringAttribute{
-		MarkdownDescription: "Creation time (ISO 8601).",
+		MarkdownDescription: "The date and time that Cicada made it (ISO 8601).",
 		Computed:            true,
 		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 	}
@@ -99,7 +99,7 @@ func createdAtAttr() schema.StringAttribute {
 // resource: any update bumps it, so it plans as unknown.
 func updatedAtAttr() schema.StringAttribute {
 	return schema.StringAttribute{
-		MarkdownDescription: "Last update time (ISO 8601).",
+		MarkdownDescription: "The date and time of the last change (ISO 8601).",
 		Computed:            true,
 	}
 }
@@ -343,23 +343,20 @@ func secretInputOf(ctx context.Context, data attributeGetter, name string, diags
 // value goes out; the validators are the twin's share of the plain
 // attribute's rules (a credential file it conflicts with, ...), while
 // the plain attribute names the twin in its own conflict rule.
-func writeOnlyTwin(name, sends string, validators ...validator.String) (schema.StringAttribute, schema.Int64Attribute) {
+func writeOnlyTwin(name string, validators ...validator.String) (schema.StringAttribute, schema.Int64Attribute) {
 	wo, version := name+"_wo", name+"_wo_version"
 	return schema.StringAttribute{
-		MarkdownDescription: "`" + name + "` as a write-only attribute, for Terraform 1.11 or later: the same value, " +
-			"which Terraform hands to the provider without keeping it in the plan or the state (where `" + name +
-			"` sits in plain text, sensitive or not). Set `" + version + "` with it: " + sends + ". " +
-			"At most one of `" + name + "` / `" + wo + "`.",
+		MarkdownDescription: "`" + name + "` as a write-only attribute (Terraform 1.11 and the versions after it). Terraform does " +
+			"not keep it in the plan or the state. Set `" + version + "` with it. Refer to " +
+			"[Write-only credentials](https://docs.mogh.tech/cicada/docs/integrations/terraform#write-only-credentials).",
 		Optional:   true,
 		Sensitive:  true,
 		WriteOnly:  true,
 		Validators: append([]validator.String{stringvalidator.AlsoRequires(path.MatchRoot(version))}, validators...),
 	}, schema.Int64Attribute{
-		MarkdownDescription: "The version of `" + wo + "`, set with it and kept in the state in its place: the " +
-			"value itself is never compared, so change the version (eg. increment it) to have a new value " +
-			"applied; a new value under the same version is not.",
-		Optional:   true,
-		Validators: []validator.Int64{int64validator.AlsoRequires(path.MatchRoot(wo))},
+		MarkdownDescription: "The version of `" + wo + "`. Change the version to send a new value.",
+		Optional:            true,
+		Validators:          []validator.Int64{int64validator.AlsoRequires(path.MatchRoot(wo))},
 	}
 }
 
@@ -841,71 +838,48 @@ func plainVaultPath(value string) bool {
 	return true
 }
 
-// vaultSettingSpelling is how every Vault setting is written (Core's
-// rule, vaultSettingRule), for the attribute descriptions.
-const vaultSettingSpelling = "Written without surrounding slashes or whitespace, every `/`-separated segment plain " +
-	"(not empty, `.` or `..`, and without `%`, `?`, `#`, `\\` or control characters), as Core requires (checked at " +
-	"plan time); never empty: leave it out for the default."
+// vaultSettingsLink sends the reader of a Vault setting to the docs.
+const vaultSettingsLink = " Refer to [Vault / OpenBao](https://docs.mogh.tech/cicada/docs/providers#vault--openbao)."
 
-// vaultSettingUse is how the provider resource uses its Vault settings,
-// for their schema attributes (vaultSettingAttributes).
-type vaultSettingUse struct {
-	// located names what is a KV location under the mount (a secret
-	// mapping's `path`, an `External` key's `path`).
-	located string
-	// changed says, by attribute, what changing the setting does to
-	// what lives on the provider: Core rewrites no stored path, so
-	// the same paths are read with the new setting.
-	changed map[string]string
-	// modifiers are the plan modifiers, by attribute.
-	modifiers map[string][]planmodifier.String
-}
+// vaultRelocation says what a change of the namespace or the KV mount
+// does: Core rewrites no stored path, so it reads the same paths with
+// the new setting.
+const vaultRelocation = " After a change, Cicada reads the keys and mappings of the provider at the new location. " +
+	"Move the secrets of the keys in Vault first."
 
 // vaultSettingAttributes are the schema attributes of the Vault
-// settings (see vaultSettingUse).
-func vaultSettingAttributes(use vaultSettingUse) map[string]schema.StringAttribute {
-	described := func(attr, description string) string {
-		if changed := use.changed[attr]; changed != "" {
-			return description + " " + changed
-		}
-		return description
-	}
+// settings, with their plan modifiers by attribute.
+func vaultSettingAttributes(modifiers map[string][]planmodifier.String) map[string]schema.StringAttribute {
 	return map[string]schema.StringAttribute{
 		vaultNamespaceAttr: {
-			MarkdownDescription: described(vaultNamespaceAttr, "`Vault` kind only (optional): the Vault namespace "+
-				"the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole or JWT login included: "+
-				"eg. `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` (Vault Enterprise). "+
-				"Unset, the root namespace. "+vaultSettingSpelling+" Printable ASCII only, since it is a header."),
+			MarkdownDescription: "For the `Vault` kind only. The Vault namespace, for example `admin/team-a`. " +
+				"Without a value, Cicada uses the root namespace." + vaultRelocation + vaultSettingsLink,
 			Optional:      true,
 			Validators:    []validator.String{vaultSettingRules[vaultNamespaceAttr]},
-			PlanModifiers: use.modifiers[vaultNamespaceAttr],
+			PlanModifiers: modifiers[vaultNamespaceAttr],
 		},
 		vaultKvMountAttr: {
-			MarkdownDescription: described(vaultKvMountAttr, "`Vault` kind only (optional): the path the KV v2 "+
-				"secrets engine is mounted at, for a mount at a nested path, eg. `teams/a`: "+use.located+" is "+
-				"then the location under it. Unset, the first segment of "+use.located+" names the mount "+
-				"(`secret/app`: the location `app` of the mount `secret`). "+vaultSettingSpelling),
+			MarkdownDescription: "For the `Vault` kind only. The path of the KV v2 mount, for example `teams/a`. " +
+				"Without a value, the first part of each `path` is the mount." + vaultRelocation + vaultSettingsLink,
 			Optional:      true,
 			Validators:    []validator.String{vaultSettingRules[vaultKvMountAttr]},
-			PlanModifiers: use.modifiers[vaultKvMountAttr],
+			PlanModifiers: modifiers[vaultKvMountAttr],
 		},
 		vaultAuthMountAttr: {
-			MarkdownDescription: described(vaultAuthMountAttr, "`Vault` kind only (optional): the path the auth "+
-				"method is mounted at, `auth/` included, of the AppRole login (with `credential_id`) or the JWT login "+
-				"(with `jwt_path`): Cicada logs in at `{auth_mount}/login`, eg. `auth/team-approle`. Unset, "+
-				"`auth/approle` for AppRole, `auth/kubernetes` for a JWT. "+vaultSettingSpelling+
-				" It starts with `auth/`, where Vault mounts auth methods (a bare `approle` or `kubernetes` is refused)."),
+			MarkdownDescription: "For the `Vault` kind only. The path of the auth method, for example " +
+				"`auth/team-approle`. The default is `auth/approle` for AppRole and `auth/kubernetes` for a JWT." +
+				vaultSettingsLink,
 			Optional:      true,
 			Validators:    []validator.String{vaultSettingRules[vaultAuthMountAttr]},
-			PlanModifiers: use.modifiers[vaultAuthMountAttr],
+			PlanModifiers: modifiers[vaultAuthMountAttr],
 		},
 	}
 }
 
 // withVaultSettings adds the Vault settings' attributes to a provider
 // schema's attributes (see vaultSettingAttributes).
-func withVaultSettings(attributes map[string]schema.Attribute, use vaultSettingUse) map[string]schema.Attribute {
-	for name, attribute := range vaultSettingAttributes(use) {
+func withVaultSettings(attributes map[string]schema.Attribute, modifiers map[string][]planmodifier.String) map[string]schema.Attribute {
+	for name, attribute := range vaultSettingAttributes(modifiers) {
 		attributes[name] = attribute
 	}
 	return attributes
@@ -1031,13 +1005,10 @@ func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity
 // with the provider's credential attributes (`conflicts`: the inline
 // credential and its twins, the credential file paths, the bootstrap
 // key, `credential_id`), and its companions, each requiring `jwt_path`.
-// `credentials` names the credential attributes in `jwt_path`'s
-// description, `custody` closes every description (the custody rule
-// while keys live on the provider).
-func workloadIdentityAttributes(conflicts []path.Expression, credentials, custody string) map[string]schema.Attribute {
+func workloadIdentityAttributes(conflicts []path.Expression) map[string]schema.Attribute {
 	companion := func(description string) schema.StringAttribute {
 		return schema.StringAttribute{
-			MarkdownDescription: description + custody,
+			MarkdownDescription: description,
 			Optional:            true,
 			Validators: []validator.String{
 				noSurroundingSpace, noControlCharacters{}, stringvalidator.AlsoRequires(path.MatchRoot(jwtPathAttr)),
@@ -1046,37 +1017,28 @@ func workloadIdentityAttributes(conflicts []path.Expression, credentials, custod
 	}
 	return map[string]schema.Attribute{
 		jwtPathAttr: schema.StringAttribute{
-			MarkdownDescription: "Authenticate with a workload identity instead of a credential: the path of a file on " +
-				"the Cicada Core host holding a JWT the platform issues and rotates (a projected Kubernetes service " +
-				"account token, a SPIFFE JWT-SVID), read on use. `Vault` kind: the provider logs in at `auth_mount` " +
-				"(`auth/kubernetes` when unset) as `role` (required). `Cicada` kind: the token is exchanged at the " +
-				"remote Core's `/auth/token`, where a trusted issuer rule names the workload user (no `credential_id`). " +
-				"`Barbican` kind: the token is presented to Keystone's federated login (`federation_idp` and " +
-				"`project_id` required, no `credential_id`). Refused for `OvhKms` and `Git`. The provider then holds no " +
-				"credential: cannot be combined with " + credentials + " or `credential_id`. Setting or changing it " +
-				"needs an **admin** key (Core reads the file and sends the token to `endpoint`), like `token_path`, " +
-				"and so does changing `endpoint` (or `auth_endpoint`) while keeping it (the path is sent again as the " +
-				"credential re-entry); removing it does not, but the same apply must then set a credential (Core " +
-				"refuses the clear without one)." + custody,
+			MarkdownDescription: "The path of a file on the Cicada host that holds a JWT, for example a Kubernetes " +
+				"service account token. The provider then logs in with this workload identity and has no credential. " +
+				"For the `Vault`, `Barbican`, and `Cicada` kinds. Only admins can set or change it. " +
+				"Refer to [Credentials](https://docs.mogh.tech/cicada/docs/providers#credentials).",
 			Optional:   true,
 			Validators: []validator.String{noSurroundingSpace, stringvalidator.ConflictsWith(conflicts...)},
 		},
-		roleAttr: companion("`Vault` kind only, with `jwt_path` (required then): the role of the JWT login at " +
-			"`auth_mount`."),
-		federationIdpAttr: companion("`Barbican` kind only, with `jwt_path` (required then): the identity provider " +
-			"id of Keystone's federated login the token is presented under " +
-			"(`/v3/OS-FEDERATION/identity_providers/{idp}`)."),
-		federationProtocolAttr: companion("`Barbican` kind only, with `jwt_path`: the federation protocol id. " +
-			"Unset, `openid`."),
-		projectIdAttr: companion("`Barbican` kind only, with `jwt_path` (required then): the project id (UUID) " +
-			"the Keystone token is scoped to."),
+		roleAttr: companion("For the `Vault` kind only. The role of the JWT login at `auth_mount`. You must " +
+			"set it with `jwt_path`."),
+		federationIdpAttr: companion("For the `Barbican` kind only. The id of the Keystone identity provider for " +
+			"the federated login. You must set it with `jwt_path`."),
+		federationProtocolAttr: companion("For the `Barbican` kind only. The id of the federation protocol. " +
+			"The default is `openid`."),
+		projectIdAttr: companion("For the `Barbican` kind only. The id of the project for the Keystone token. " +
+			"You must set it with `jwt_path`."),
 	}
 }
 
 // withWorkloadIdentity adds the workload identity's attributes to a
 // provider schema's attributes (see workloadIdentityAttributes).
-func withWorkloadIdentity(attributes map[string]schema.Attribute, conflicts []path.Expression, credentials, custody string) map[string]schema.Attribute {
-	for name, attribute := range workloadIdentityAttributes(conflicts, credentials, custody) {
+func withWorkloadIdentity(attributes map[string]schema.Attribute, conflicts []path.Expression) map[string]schema.Attribute {
+	for name, attribute := range workloadIdentityAttributes(conflicts) {
 		attributes[name] = attribute
 	}
 	return attributes
@@ -1265,8 +1227,7 @@ func (p providerRequests) send(ctx context.Context, c *client.Client, out any, m
 // keptWhenRemoved closes the description of an optional attribute whose
 // default Core picks at creation (planned from state since): removing
 // it from the configuration plans no change.
-const keptWhenRemoved = " Removing it from the configuration keeps the current value (no change is planned): " +
-	"set it explicitly to change it back."
+const keptWhenRemoved = " If you remove it from the configuration, the value does not change."
 
 // maxCheckpointRetention is the largest `checkpoint_retention` Core
 // accepts (`MAX_CHECKPOINT_RETENTION`, the range its schema checks):
@@ -1275,22 +1236,9 @@ const keptWhenRemoved = " Removing it from the configuration keeps the current v
 const maxCheckpointRetention = 100000
 
 // checkpointRetentionRules closes the description of every
-// `checkpoint_retention`: what Cicada removes, and the range.
-const checkpointRetentionRules = " Named checkpoints do not count, and Cicada does not delete them. Cicada always " +
-	"keeps the newest checkpoint. Set `0` to keep all checkpoints. The maximum value is `100000`. A decrease " +
-	"deletes checkpoints only when Cicada writes the next checkpoint."
-
-// retentionCapability closes a `checkpoint_retention` description:
-// which capabilities a change takes. `update` is the resource's update
-// capability, `where` the place Core checks `checkpoint:delete`, where
-// the native delete of the target's checkpoints is checked (decision
-// C-B-4): a value other than 0, or removing the attribute (a lower
-// value may be inherited), lets the next write delete checkpoints.
-func retentionCapability(update, where string) string {
-	return " Changing it to `0` takes `" + update + "`, as the other settings do. Any other value (on a " +
-		"create too), or removing the attribute, also takes `checkpoint:delete` " + where + " (`403` " +
-		"without it). An unchanged value is not sent."
-}
+// `checkpoint_retention`, with the link to the rules.
+const checkpointRetentionRules = " The value `0` keeps all checkpoints. Refer to " +
+	"[Retention](https://docs.mogh.tech/cicada/docs/checkpoints#retention)."
 
 // checkpointRetentionAttribute is the `checkpoint_retention` of a
 // secret, an environment, a node and a filesystem: the resource's own

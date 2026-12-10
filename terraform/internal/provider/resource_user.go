@@ -74,14 +74,9 @@ func passwordVersionReplaces(prior, planned types.Int64) bool {
 // The write-only twin of the password (see writeOnlyTwin), whose version
 // replaces the user when it moves from one version to another.
 var userPasswordWo, userPasswordWoVersion = func() (schema.StringAttribute, schema.Int64Attribute) {
-	twin, version := writeOnlyTwin("password", "it is only sent when Cicada creates the user (no request sets "+
-		"another user's password), and checked at plan time like `password` whenever the plan creates the user")
-	version.MarkdownDescription = "The version of `password_wo`, set with it and kept in the state in its place. " +
-		"The password is only set at creation, so changing the version from one value to another replaces the " +
-		"user (a delete: its keys, tokens, 2FA enrollment and external logins go with it) to set the new " +
-		"password, while setting it on an existing user (eg. moving `password` to `password_wo`, or after an " +
-		"import; the plan warns) or removing it keeps the user and its stored password. A new value under the " +
-		"same version is not applied."
+	twin, version := writeOnlyTwin("password")
+	version.MarkdownDescription = "The version of `password_wo`. Cicada sets the password only when it makes " +
+		"the user. A change from one version to a different version replaces the user."
 	version.PlanModifiers = []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
 		func(_ context.Context, req planmodifier.Int64Request, res *int64planmodifier.RequiresReplaceIfFuncResponse) {
 			res.RequiresReplace = passwordVersionReplaces(req.StateValue, req.ConfigValue)
@@ -116,37 +111,26 @@ func (r *userResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A local Cicada user. Users get access to filesystems and secrets through " +
-			"their groups (the access of the groups' policies, and read access to the environment and the " +
-			"filesystem named like each group), or as an admin (`admin`: every capability, and the powers no capability grants).\n\n" +
-			"The password can only be set at creation: a configured different password replaces the " +
-			"user, while removing `password` from the configuration keeps the stored one. `password_wo` " +
-			"keeps the password out of the Terraform state, its version replacing the user when it moves " +
-			"from one version to another. Users change their own password from the profile page.\n\n" +
-			"The user of a workload identity rule (see `cicada_trusted_issuer`) cannot be imported: " +
-			"the rule's first token exchange creates it, removing the rule deletes it, its groups and " +
-			"enabled state follow the rule and its issuer, and it is never an admin.",
+		MarkdownDescription: "A local user of Cicada. A user gets access through its groups, or as an admin. " +
+			"Cicada sets the password only when it makes the user. Destroy deletes the user. Refer to " +
+			"[Users](https://docs.mogh.tech/cicada/docs/access-control#users) and [Users with " +
+			"Terraform](https://docs.mogh.tech/cicada/docs/integrations/terraform#users).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The user id (`user_...`).",
+				MarkdownDescription: "The id of the user (`user_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"username": schema.StringAttribute{
-				MarkdownDescription: "The username: 1 to 100 ASCII letters, digits, `.`, `_`, `@` or `-`. Must be unique.",
-				Required:            true,
-				Validators:          []validator.String{usernameRule},
+				MarkdownDescription: "The username: 1 to 100 ASCII letters, digits, `.`, `_`, `@`, or `-`. Two " +
+					"users cannot have the same username.",
+				Required:   true,
+				Validators: []validator.String{usernameRule},
 			},
 			"password": schema.StringAttribute{
-				MarkdownDescription: "Initial password: 8 characters up to 72 bytes (bcrypt ignores anything " +
-					"past 72 bytes, so Cicada refuses longer passwords; characters outside of ASCII take 2 to 4 " +
-					"bytes each). Checked at plan time whenever the plan creates the user. Without one, the " +
-					"user cannot log in: no request sets another user's password, and a login through an " +
-					"external provider never adopts an existing user (it signs up a user of its own). Only " +
-					"sent at creation: a configured different value replaces the user, while removing it from " +
-					"the configuration keeps the stored password and the user, only dropping it from state. " +
-					"Never read back from the API, but kept in the state (sensitive, in plain text in the state " +
-					"file): `password_wo` keeps it out. At most one of `password` / `password_wo`.",
+				MarkdownDescription: "The initial password of the user: minimum 8 characters and maximum 72 bytes. " +
+					"A change replaces the user. The state contains the password, but `password_wo` keeps it out " +
+					"of the state.",
 				Optional:  true,
 				Sensitive: true,
 				// IfConfigured: a removed password plans null, which
@@ -158,11 +142,9 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			"password_wo":         userPasswordWo,
 			"password_wo_version": userPasswordWoVersion,
 			"avatar": schema.StringAttribute{
-				MarkdownDescription: "Avatar image URL. Cannot be changed after creation: a configured different " +
-					"value replaces the user, while leaving it out keeps the stored one (eg. the avatar an " +
-					"external sign up recorded, on an imported user).",
-				Optional: true,
-				Computed: true,
+				MarkdownDescription: "The URL of the avatar image. A change replaces the user.",
+				Optional:            true,
+				Computed:            true,
 				// No default: an omitted avatar plans the stored one, so an
 				// import never plans a replacement over it. UseStateForUnknown
 				// goes first, so the unknown the framework plans an omitted
@@ -173,15 +155,15 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the user can log in / use the API. Defaults to `true`.",
+				MarkdownDescription: "If `true`, the user can log in and use the API. The default is `true`.",
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "The groups the user belongs to. They grant the access of the enabled " +
-					"policies naming them, and read access to the environment and the filesystem named like each " +
-					"of them (implied group access).",
+				MarkdownDescription: "The groups of the user. The user gets the access of the policies of these " +
+					"groups. Refer to [Implied " +
+					"access](https://docs.mogh.tech/cicada/docs/access-control#implied-access).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -189,20 +171,16 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators:  principalGroupsValidators(),
 			},
 			"admin": schema.BoolAttribute{
-				MarkdownDescription: "Whether the user is an admin, holding every capability on everything " +
-					"and the powers no capability grants (acting on other admins and on this flag, the login " +
-					"providers and trusted issuers, paths on the Core host, the app key, the `kms` flag, the " +
-					"supporter key). Creating a user with it, changing it, and any update or delete of an admin " +
-					"need an **admin** key (403 otherwise); the provider sends it on an update only when it " +
-					"changes. Revoking it from the last enabled admin is refused (409). Defaults to `false`: " +
-					"removing it from the configuration demotes the user, an imported admin included.",
+				MarkdownDescription: "If `true`, the user is an admin and has all capabilities. Only admins can " +
+					"change this attribute or change an admin. The default is `false`. Refer to " +
+					"[Admins](https://docs.mogh.tech/cicada/docs/access-control#admins).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"cidr_whitelist": schema.SetAttribute{
-				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +
-					"the user's logins and API calls are accepted. Empty allows all ips.",
+				MarkdownDescription: "The CIDR ranges or IP addresses from which Cicada accepts the logins and " +
+					"requests of the user. An empty set accepts all addresses.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,

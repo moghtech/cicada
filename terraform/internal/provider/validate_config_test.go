@@ -35,7 +35,8 @@ const (
 	testPublicKey     = "MCowBQYDK2VwAyEAAN3B9sZ5v7ussOgISaovUbjsJvIqUBpy+0PmEnC7Cd0="
 	testPublicKeyPem  = "-----BEGIN PUBLIC KEY-----\n" + testPublicKey + "\n-----END PUBLIC KEY-----\n"
 	// The fingerprint of the ML-DSA-65 key derived from it, and its
-	// registration string, as the README's commands print them.
+	// registration string, as the commands of the docs print them
+	// (https://docs.mogh.tech/cicada/docs/integrations/api#signing-keys).
 	testPostQuantum  = "mjqsgd66SfzDoHGibxB/FilA4zrEeTMGPHKiguJwerQ="
 	testRegistration = testPublicKey + "." + testPostQuantum
 )

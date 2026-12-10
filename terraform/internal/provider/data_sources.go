@@ -73,27 +73,36 @@ func (d *filesystemDataSource) Metadata(_ context.Context, req datasource.Metada
 
 func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a filesystem by `id` or `name`.",
+		MarkdownDescription: "Reads a filesystem by `id` or `name`. Refer to " +
+			"[Filesystems](https://docs.mogh.tech/cicada/docs/filesystems).",
 		Attributes: map[string]schema.Attribute{
-			"id":                   lookupString("The filesystem id (`fs_...`)."),
-			"name":                 lookupString("The filesystem name."),
-			"checkpointing":        computedString("Default checkpointing mode."),
-			"interpolation":        computedString("Default interpolation mode."),
-			"encryption_key":       computedString("Default encryption key id."),
-			"unrotated_nodes":      computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each file keeps, if the file and its folders have no value. Null if the files use the Cicada default."),
-			"capabilities":         computedStringList("The capabilities the caller holds on the filesystem (`file:write`, `checkpoint:read`, ...), in catalog order. A sourced filesystem still refuses file writes."),
-			"provider_id":          computedString("The provider (`prov_...`: a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
-			"repo":                 computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
-			"link":                 computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
-			"git_ref":              computedString("The branch / tag synced from (`Git` providers), or null (the remote HEAD)."),
-			"subpath":              computedString("The source subfolder — or single file — the filesystem materializes (empty: the source root)."),
-			"source_environments":  computedStringList("`Cicada` sources: the remote environments the remote Core renders the files with, in order (empty: raw files, interpolated locally)."),
-			"synced_commit":        computedString("Sourced filesystems: the commit (`Git`) or remote revision (`Cicada`) the files were last synced from, or null."),
-			"last_sync":            computedString("Sourced filesystems: when the last sync attempt finished (ISO 8601), or null."),
-			"last_error":           computedString("Sourced filesystems: why the last sync failed, or null when it succeeded."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":   lookupString("The id of the filesystem (`fs_...`)."),
+			"name": lookupString("The name of the filesystem."),
+			"checkpointing": computedString("The checkpoint mode of the files on the filesystem: `Enabled` or " +
+				"`Disabled`."),
+			"interpolation":   computedString("The interpolation mode of the files on the filesystem."),
+			"encryption_key":  computedString("The id of the encryption key of the files on the filesystem."),
+			"unrotated_nodes": computedInt64("The number of nodes that use a key that is not `encryption_key`."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each file keeps, " +
+				"if the file and its folders have no value. It is null if the files use the Cicada default."),
+			"capabilities": computedStringList("The capabilities that the user of the provider has on the " +
+				"filesystem, for example `file:write`."),
+			"provider_id": computedString("The provider (`prov_...`) that is the source of the files, or null."),
+			"repo":        computedString("The source on the provider, or null."),
+			"link":        computedString("The URL of the source, or null."),
+			"git_ref": computedString("For a `Git` source, the branch or tag to sync, or null for the HEAD of the " +
+				"repository."),
+			"subpath": computedString("The folder or file of the source to sync. Empty for the root of the source."),
+			"source_environments": computedStringList("For a `Cicada` source, the environments on the other Cicada " +
+				"that render the files, in sequence."),
+			"synced_commit": computedString("For a filesystem with a source, the commit or the revision of the " +
+				"last sync, or null."),
+			"last_sync": computedString("For a filesystem with a source, the date and time of the last sync (ISO " +
+				"8601), or null."),
+			"last_error": computedString("For a filesystem with a source, the error of the last sync, or null if " +
+				"the last sync had no error."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -172,47 +181,46 @@ func (d *nodeDataSource) Metadata(_ context.Context, req datasource.MetadataRequ
 
 func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a file or folder by `id`, or by `filesystem` + `path`. " +
-			"Set `interpolated = true` to read file contents with secrets interpolated.",
+		MarkdownDescription: "Reads a file or a folder by `id`, or by `filesystem` and `path`. Set `interpolated = " +
+			"true` to read the contents of a file with its secrets. Refer to [Files and " +
+			"folders](https://docs.mogh.tech/cicada/docs/integrations/terraform#files-and-folders).",
 		Attributes: map[string]schema.Attribute{
-			"id": lookupString("The node id (`node_...`)."),
+			"id": lookupString("The id of the node (`node_...`)."),
 			"filesystem": schema.StringAttribute{
-				MarkdownDescription: "The filesystem id (`fs_...`). Required with `path`.",
+				MarkdownDescription: "The id of the filesystem (`fs_...`). It is necessary with `path`.",
 				Optional:            true,
 				Computed:            true,
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "Path of the node within the filesystem, eg. `/config/app.env`.",
+				MarkdownDescription: "The path of the node on the filesystem, for example `/config/app.env`.",
 				Optional:            true,
 			},
 			"interpolated": schema.BoolAttribute{
-				MarkdownDescription: "Interpolate secrets into `data`. Defaults to `false`. A secret the " +
-					"file uses whose encryption key awaits initialization fails the read with 409, naming the " +
-					"key, rather than falling back to an inherited value, a mapping or the `:-` default.",
+				MarkdownDescription: "If `true`, Cicada replaces the placeholders in `data` with the values of the " +
+					"secrets. The default is `false`. Refer to [Interpolation and environment " +
+					"layering](https://docs.mogh.tech/cicada/docs/filesystems#interpolation-and-environment-layering).",
 				Optional: true,
 			},
 			"environments": schema.ListAttribute{
-				MarkdownDescription: "Secret environments to interpolate, by id or path (`app/prod`), applied in " +
-					"order (later wins on name collisions). A child environment brings its ancestors' " +
-					"secrets along beneath its own. Interpolation requests address environments by path, so " +
-					"an id (`env_...`) is resolved to the environment's current path first: unlike a path " +
-					"read from state, it stays valid across a rename or reparent in the same apply.",
+				MarkdownDescription: "The environments (id or path) for the interpolation, in sequence. If two " +
+					"environments have the same secret name, Cicada uses the last environment.",
 				ElementType: types.StringType,
 				Optional:    true,
 			},
-			"parent":               computedInt64("Parent inode number."),
-			"name":                 computedString("The node name."),
-			"kind":                 computedString("`File` or `Folder`."),
-			"perm":                 computedString("Unix permission bits in octal notation, eg. `0644`."),
-			"checkpointing":        computedString("Checkpointing mode."),
-			"interpolation":        computedString("Interpolation mode."),
-			"data":                 schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
-			"encryption_key":       computedString("Encryption key id."),
-			"synced_oid":           computedString("The git blob this node's data was synced from, when the filesystem is sourced from a `Git` provider. Null on hand-managed nodes."),
-			"inode":                computedInt64("The inode number."),
-			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the file keeps (on a folder, the files below it that have no value). Null if the node uses the value of a folder, the filesystem or the Cicada default."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"parent":         computedInt64("The inode number of the parent folder."),
+			"name":           computedString("The name of the node."),
+			"kind":           computedString("The kind of the node: `File` or `Folder`."),
+			"perm":           computedString("The Unix permissions in octal, for example `0644`."),
+			"checkpointing":  computedString("The checkpoint mode."),
+			"interpolation":  computedString("The interpolation mode."),
+			"data":           schema.StringAttribute{MarkdownDescription: "The contents of the file.", Computed: true, Sensitive: true},
+			"encryption_key": computedString("The id of the encryption key of the data."),
+			"synced_oid":     computedString("For a filesystem with a `Git` source, the git blob of the data, or null."),
+			"inode":          computedInt64("The inode number of the node."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the file keeps. " +
+				"On a folder, the value for the files in the folder. It is null if the node uses a different value."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -308,22 +316,22 @@ func (d *secretDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 
 func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret by `id`, or by `name` + `environment`. The lookup is local " +
-			"to the environment: a secret `app/prod` only inherits from `app` is not found there (404). " +
-			"Look it up in the environment that holds it, or read the effective value through " +
-			"`cicada_node` with `interpolated = true` + `environments`.",
+		MarkdownDescription: "Reads a secret by `id`, or by `name` and `environment`. The data source does not " +
+			"find inherited secrets. Refer to [Environments and " +
+			"secrets](https://docs.mogh.tech/cicada/docs/environments).",
 		Attributes: map[string]schema.Attribute{
-			"id":   lookupString("The secret id (`secret_...`)."),
-			"name": lookupString("The secret name. Required with `environment`."),
-			"environment": lookupString("The environment holding the secret, by id or path (`app/prod`); " +
-				"inherited secrets are not found. Required with `name`."),
-			"environment_name":     computedString("The path of the secret's environment (`app/prod`)."),
-			"description":          computedString("The description."),
-			"data":                 schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
-			"encryption_key":       computedString("Encryption key id."),
-			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the secret keeps. Null if the secret uses the value of its environment or the Cicada default."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":   lookupString("The id of the secret (`secret_...`)."),
+			"name": lookupString("The name of the secret. It is necessary with `environment`."),
+			"environment": lookupString("The environment of the secret, by id or path. It is necessary with " +
+				"`name`."),
+			"environment_name": computedString("The path of the environment, for example `app/prod`."),
+			"description":      computedString("The description of the secret."),
+			"data":             schema.StringAttribute{MarkdownDescription: "The value of the secret.", Computed: true, Sensitive: true},
+			"encryption_key":   computedString("The id of the encryption key of the secret."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the secret keeps. " +
+				"It is null if the secret uses a different value."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -408,27 +416,37 @@ type policyDataSourceModel struct {
 
 func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a policy by `id` or `name`.",
+		MarkdownDescription: "Reads a policy by `id` or `name`. Refer to " +
+			"[Policies](https://docs.mogh.tech/cicada/docs/access-control#policies).",
 		Attributes: map[string]schema.Attribute{
-			"id":                     lookupString("The policy id (`policy_...`)."),
-			"name":                   lookupString("The policy name."),
-			"enabled":                computedBool("Whether the policy is active."),
-			"groups":                 computedStringSet("The groups the policy applies to, or `[\"*\"]` for everyone: every user and every device."),
-			"roles":                  computedStringSet("The roles the policy grants: built-in roles by name, custom roles (`cicada_role`) by id."),
-			"role_names":             computedStringSet("The current names of `roles` (a built-in role's is the role itself)."),
-			"capabilities":           computedStringSet("The capabilities (`area:verb`) the policy grants besides its roles'."),
-			"effective_capabilities": computedStringSet("What the policy grants: the capabilities of its roles and its `capabilities`, minus those whose scope the policy lacks."),
-			"environments":           computedStringSet("The secret environment ids (`env_...`) the environment scoped capabilities (`secret:*`, `environment:*`, `mapping:*`) apply to, and the subtree entries (`\"<id>/*\"`, every environment below that one, current and future), or `[\"*\"]` for every environment."),
-			"environment_names":      computedStringSet("The current paths of `environments` (`app/prod`, and `app/*` for a subtree entry), resolved when read so they follow renames and reparenting (`[\"*\"]` for every environment)."),
-			"filesystems":            computedStringSet("The filesystem ids (`fs_...`) the filesystem scoped capabilities (`file:*`, `filesystem:*`) apply to, and the path entries (`\"<id>/<path>\"`, the node at that path; `\"<id>/<path>/*\"`, everything below the folder at the path, current and future, never the folder itself), or `[\"*\"]` for every filesystem."),
-			"filesystem_names":       computedStringSet("The current names of `filesystems`, resolved when read so they follow renames (`[\"*\"]` for every filesystem). A path entry reads `\"<name>/<path>\"`, with `/*` for a folder entry."),
-			"encryption_keys":        computedStringSet("The encryption key ids (`enckey_...`) the key scoped capabilities (`encryption_key:*`; `encryption_key:wrap` is the WrapKey / UnwrapKey api while the key holds the `kms` flag) apply to, or `[\"*\"]` for every key."),
-			"encryption_key_names":   computedStringSet("The current names of `encryption_keys`, resolved when read so they follow renames (`[\"*\"]` for every key)."),
-			"providers":              computedStringSet("The provider ids (`prov_...`) the provider scoped capabilities (`provider:*`) apply to, or `[\"*\"]` for every provider."),
-			"provider_names":         computedStringSet("The current names of `providers`, resolved when read so they follow renames (`[\"*\"]` for every provider)."),
-			"managed_groups":         computedStringSet("The groups the device, onboarding key and user capabilities and the policy writes (`policy:create`, `policy:update`, `policy:delete`) apply within (a principal, or a policy, whose groups all fall within these; never an admin), or `[\"*\"]` for every group."),
-			"created_at":             computedString("Creation time (ISO 8601)."),
-			"updated_at":             computedString("Last update time (ISO 8601)."),
+			"id":      lookupString("The id of the policy (`policy_...`)."),
+			"name":    lookupString("The name of the policy."),
+			"enabled": computedBool("If `true`, the policy gives its access."),
+			"groups": computedStringSet("The groups that get the access of the policy. `[\"*\"]` gives the access " +
+				"to all users and devices."),
+			"roles": computedStringSet("The roles of the policy: a built-in role by its name, or a `cicada_role` " +
+				"by its id."),
+			"role_names": computedStringSet("The names of `roles`."),
+			"capabilities": computedStringSet("More capabilities of the policy, together with the capabilities of " +
+				"`roles`."),
+			"effective_capabilities": computedStringSet("The capabilities that the policy gives: the capabilities " +
+				"of `roles` and `capabilities` that have a scope on the policy."),
+			"environments": computedStringSet("The scope of the environment capabilities: environment ids, subtree " +
+				"entries (`\"<id>/*\"`), or `[\"*\"]` for all environments."),
+			"environment_names": computedStringSet("The paths of `environments`."),
+			"filesystems": computedStringSet("The scope of the file and filesystem capabilities: filesystem ids, " +
+				"path entries (`\"<id>/<path>\"` or `\"<id>/<path>/*\"`), or `[\"*\"]` for all filesystems."),
+			"filesystem_names": computedStringSet("The names of `filesystems`."),
+			"encryption_keys": computedStringSet("The scope of the encryption key capabilities: key ids, or " +
+				"`[\"*\"]` for all keys."),
+			"encryption_key_names": computedStringSet("The names of `encryption_keys`."),
+			"providers": computedStringSet("The scope of the provider capabilities: provider ids, or `[\"*\"]` for " +
+				"all providers."),
+			"provider_names": computedStringSet("The names of `providers`."),
+			"managed_groups": computedStringSet("The scope of the device, onboarding key, user, and policy " +
+				"capabilities: group names, prefix entries (`\"<prefix>/*\"`), or `[\"*\"]` for all groups."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -503,29 +521,27 @@ type roleDataSourceModel struct {
 
 func (d *roleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a role by `id` or `name`: one of Cicada's built-in roles, which policies grant " +
-			"by `name`, or a custom role (`cicada_role`), which they grant by `id`.",
+		MarkdownDescription: "Reads a built-in role or a custom role by `id` or `name`. Refer to " +
+			"[Roles](https://docs.mogh.tech/cicada/docs/access-control#roles).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The role id (`role_...`). Policies grant a custom role by it, a built-in role by " +
-					"its `name` (Core refuses a built-in role granted by id). Look a built-in role up by `name`.",
+				MarkdownDescription: "The id of the role (`role_...`). A policy gives a custom role by its id, and " +
+					"a built-in role by its `name`.",
 				Optional:   true,
 				Computed:   true,
 				Validators: []validator.String{roleId},
 			},
-			"name":        lookupString("The role name, unique among roles. A built-in role's is what policies grant it by."),
-			"description": computedString("What the role is for."),
-			"builtin": computedBool("Whether the role is built into Cicada: policies grant it by `name`, a custom role " +
-				"by `id`."),
-			"auto_update": computedBool("For a built-in role: whether Core keeps it at its built-in definition, " +
-				"`false` once edited (eg. by a `cicada_builtin_role`). Always `false` on a custom role."),
-			"includes": computedStringSet("For a built-in role kept at its definition: the built-in roles whose " +
-				"capabilities it holds as well (already in `capabilities`). Empty otherwise."),
-			"capabilities": computedStringSet("Every capability the role holds (`area:verb`), those of its `includes` " +
-				"included."),
-			"policies":   computedStringSet("The ids of the policies granting the role (`policy_...`)."),
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"name":        lookupString("The name of the role."),
+			"description": computedString("The description of the role."),
+			"builtin":     computedBool("If `true`, the role is a built-in role of Cicada."),
+			"auto_update": computedBool("For a built-in role, if `true`, Cicada keeps the role at its built-in " +
+				"values. It is `false` for a custom role."),
+			"includes": computedStringSet("For a built-in role at its built-in values, the built-in roles that it " +
+				"includes. It is empty for the other roles."),
+			"capabilities": computedStringSet("The capabilities of the role."),
+			"policies":     computedStringSet("The ids of the policies that give the role (`policy_...`)."),
+			"created_at":   computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at":   computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -640,48 +656,56 @@ func (d *deviceDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 
 func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a device by `id`.",
+		MarkdownDescription: "Reads a device by `id`. Refer to [Managing " +
+			"devices](https://docs.mogh.tech/cicada/docs/setup/connect-devices#managing-devices).",
 		Attributes: map[string]schema.Attribute{
-			"id":                           schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
-			"name":                         computedString("The device name."),
-			"public_keys":                  computedStringSet("The public keys the device holds, any of which authenticates it: what `cicada_device` reports as `current_public_keys`."),
-			"enabled":                      computedBool("Whether the device has access."),
-			"groups":                       computedStringSet("The groups the device belongs to."),
-			"cidr_whitelist":               computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
-			"key_max_age_secs":             computedInt64("How long each public key authenticates after it was added to the device, in seconds; `0` means the keys never expire."),
-			"delete_after_disconnect_secs": computedInt64("How long the device may be gone before Core deletes it, in seconds; `0` means it is kept."),
-			"connected":                    computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
-			"periphery_version":            computedString("The version the connected device's agent reported (the Periphery version, or the `agent`'s crate version), or null while disconnected."),
-			"agent":                        computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
-			"last_seen_at":                 computedString("When the device was last seen (ISO 8601): while it holds a websocket, its last inbound frame (flushed periodically, and at connect / disconnect); without one, its latest signed http request (throttled). Null if it was never seen."),
+			"id":          schema.StringAttribute{MarkdownDescription: "The id of the device (`dev_...`).", Required: true},
+			"name":        computedString("The name of the device."),
+			"public_keys": computedStringSet("The public keys of the device at this time."),
+			"enabled":     computedBool("If `true`, the device has access."),
+			"groups":      computedStringSet("The groups of the device."),
+			"cidr_whitelist": computedStringSet("The CIDR ranges or IP addresses from which Cicada accepts the " +
+				"requests of the device. An empty set accepts all addresses."),
+			"key_max_age_secs": computedInt64("The time that each public key of the device can authenticate, in " +
+				"seconds. `0` sets no limit."),
+			"delete_after_disconnect_secs": computedInt64("The time after which Cicada deletes a disconnected " +
+				"device, in seconds. `0` keeps the device."),
+			"connected": computedBool("If `true`, the device has a websocket connection to Cicada at this time."),
+			"periphery_version": computedString("The version of the agent of the device, for example the Periphery " +
+				"version. It is null while the device has no connection."),
+			"agent": computedString("The agent of the device: `cicada_loader` for an application that loads its " +
+				"configuration from Cicada. It is null for Periphery and while the device has no connection."),
+			"last_seen_at": computedString("The last time that Cicada got data from the device (ISO 8601), or null."),
 			"public_key_details": schema.ListNestedAttribute{
-				MarkdownDescription: "The device public keys with their lifetimes: `public_key`, `post_quantum` (the " +
-					"fingerprint of its post-quantum key once it is enrolled), `created_at` (when it was added) and " +
-					"`expires_at` (when it stops authenticating, null when the device's keys never expire).",
-				Computed: true,
+				MarkdownDescription: "The public keys of the device, with their fingerprints and their dates.",
+				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"public_key": computedString("The public key (Ed25519, base64 SPKI)."),
-					"post_quantum": computedString("The fingerprint of the key's post-quantum (ML-DSA-65) key once the key is " +
-						"enrolled (registered as `<public key>.<fingerprint>`, or by its first request signed with both " +
-						"keys), or null. Core then takes its requests only signed with both keys."),
-					"created_at": computedString("When the key was added (ISO 8601)."),
-					"expires_at": computedString("When the key stops authenticating (ISO 8601), or null."),
+					"post_quantum": computedString("The fingerprint of the post-quantum key (ML-DSA-65) after the " +
+						"enrollment of the key, or null."),
+					"created_at": computedString("The date and time that Cicada added the key (ISO 8601)."),
+					"expires_at": computedString("The date and time after which the key cannot authenticate (ISO " +
+						"8601), or null."),
 				}},
 			},
 			"mounts": schema.ListNestedAttribute{
-				MarkdownDescription: "The mounts the connected device declared. Live state, refreshed on every read: " +
-					"empty while disconnected.",
+				MarkdownDescription: "The mounts of the connected device. It is empty while the device has no " +
+					"connection. Refer to [Mounting on " +
+					"devices](https://docs.mogh.tech/cicada/docs/delivery/mounts).",
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"filesystem":   computedString("The mounted filesystem (id or name), or null for an environment mount."),
-					"environments": computedStringList("The environments (id or path, in order) the mount interpolates with, or serves as an env file / secret directory."),
-					"kind":         computedString("`Tmpfs`, `Fuse`, `EnvFile`, `SecretDir`, `KubernetesSecret` or `KubernetesConfigMap` (a Kubernetes Secret or ConfigMap, the mountpoint its `<namespace>/<name>`) or `Loader` (an application holding the content in memory)."),
-					"mountpoint":   computedString("The mountpoint on the device (for a `Loader`: the cicada path, or `.env`)."),
-					"rw":           computedBool("Whether the mount pushes local changes back to Core."),
+					"filesystem": computedString("The filesystem of the mount (id or name), or null for an " +
+						"environment mount."),
+					"environments": computedStringList("The environments of the mount (id or path), in sequence."),
+					"kind": computedString("The kind of the mount: `Tmpfs`, `Fuse`, `EnvFile`, `SecretDir`, " +
+						"`KubernetesSecret`, `KubernetesConfigMap` or `Loader`."),
+					"mountpoint": computedString("The mountpoint on the device. For a `Loader`, the Cicada path or " +
+						"`.env`."),
+					"rw": computedBool("If `true`, the mount sends local changes to Cicada."),
 				}},
 			},
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -767,26 +791,31 @@ func (d *encryptionKeyDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
+		MarkdownDescription: "Reads an encryption key by `id` or `name`. Refer to [Encryption " +
+			"keys](https://docs.mogh.tech/cicada/docs/encryption).",
 		Attributes: map[string]schema.Attribute{
-			"id":                    lookupString("The encryption key id (`enckey_...`)."),
-			"name":                  lookupString("The encryption key name."),
-			"kind":                  computedString("`Memory`, `Disk`, `Database`, `External` (a key living in the KMS of a `cicada_provider`) or `Split` (a key split across `parts`)."),
-			"cipher":                computedString("The AEAD cipher the key encrypts with: `XChaCha20Poly1305` or `Aes256Gcm`. A change re-encrypts everything under the key with it."),
-			"path":                  computedString("`Disk` kind only: path to the key file on the Cicada Core host. Null for `External` keys (the location in the KMS is never returned)."),
-			"provider_id":           computedString("`External` kind only: the provider (`prov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) decides where the key lives."),
-			"key_id":                computedString("`External` kind on an `OvhKms` or `Cicada` provider only: the service key id (UUID), or the remote encryption key (id or name), wrapping the master key."),
-			"parts":                 computedStringList("`Split` kind only: the parts (`enckey_...`) in order, the encryption keys each holding one share of the master key. The key loads only when every part does. Empty for every other kind."),
-			"part_names":            computedStringList("The names of `parts`, in the same order, resolved when read so they follow renames."),
-			"default":               computedBool("Whether the key is the explicit default for newly encrypted data."),
-			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
-			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api to the users a policy grants `encryption_key:wrap` on it (in `capabilities`, scoped by `encryption_keys`): other Cicada Cores (`Cicada` kind providers) wrap their keys under it. Survives the archive."),
-			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
-			"unconverted_items":     computedInt64("While a change of the key's `cipher` is unfinished: the number of items under the key still encrypted with another cipher. Nonzero marks a re-encryption that failed part way, finished by sending the cipher again; 0 once everything under the key uses its cipher."),
-			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use, and `Split` keys from their parts once every part loads). Always true for `Disk` / `Database` keys."),
-			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), and for a `Split` key with such a part, which wait to be initialized (`encryption_key:initialize`). The app key fallback only picks keys which do."),
-			"created_at":            computedString("Creation time (ISO 8601)."),
-			"updated_at":            computedString("Last update time (ISO 8601)."),
+			"id":          lookupString("The id of the encryption key (`enckey_...`)."),
+			"name":        lookupString("The name of the encryption key."),
+			"kind":        computedString("The kind of the key: `Memory`, `Disk`, `Database`, `External`, or `Split`."),
+			"cipher":      computedString("The cipher of the key: `XChaCha20Poly1305` or `Aes256Gcm`."),
+			"path":        computedString("For a `Disk` key, the path of the key file. It is null for an `External` key."),
+			"provider_id": computedString("For an `External` key, the provider that holds the key (`prov_...`)."),
+			"key_id": computedString("For an `External` key on an `OvhKms` or `Cicada` provider, the key that " +
+				"wraps the master key."),
+			"parts": computedStringList("For a `Split` key, the parts (`enckey_...`), in sequence. It is empty for " +
+				"the other kinds."),
+			"part_names": computedStringList("The names of `parts`, in the same sequence."),
+			"default":    computedBool("If `true`, Cicada uses this key for new data without a specified key."),
+			"app":        computedBool("If `true`, this key is the app key."),
+			"kms":        computedBool("If `true`, other Cicada servers can wrap their keys with this key."),
+			"unrotated_app_secrets": computedInt64("On the app key, the number of app secrets that use a different " +
+				"key."),
+			"unconverted_items": computedInt64("The number of items of the key that use a different cipher."),
+			"initialized":       computedBool("If `true`, the key is in the memory of Cicada."),
+			"self_loading": computedBool("If `true`, the key loads automatically after a start of Cicada. It is " +
+				"`false` for a `Memory` key and for the keys that load through a `Memory` key."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -831,19 +860,6 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 // ---------------------------------------------------------------------------
 // cicada_provider
 
-// The descriptions of the Vault settings and the workload identity the
-// provider data source reports (see vaultSettingAttributes).
-const (
-	vaultNamespaceData     = "`Vault` kind only: the Vault namespace (`X-Vault-Namespace`), null for the root namespace."
-	vaultKvMountData       = "`Vault` kind only: the path the KV v2 secrets engine is mounted at, null when the first segment of each KV path names the mount."
-	vaultAuthMountData     = "`Vault` kind only: the path the auth method of the AppRole login (with `credential_id`) or the JWT login (with `jwt_path`) is mounted at, null for `auth/approle` / `auth/kubernetes`."
-	jwtPathData            = "The workload identity token file on the Cicada Core host (a JWT the platform issues and rotates, read on use), when the provider authenticates with it instead of a credential."
-	roleData               = "`Vault` kind, with `jwt_path`: the role of the JWT login."
-	federationIdpData      = "`Barbican` kind, with `jwt_path`: the identity provider id of Keystone's federated login."
-	federationProtocolData = "`Barbican` kind, with `jwt_path`: the federation protocol id, null for `openid`."
-	projectIdData          = "`Barbican` kind, with `jwt_path`: the project id the Keystone token is scoped to."
-)
-
 type providerDataSource struct{ baseDataSource }
 
 func newProviderDataSource() datasource.DataSource { return &providerDataSource{} }
@@ -883,34 +899,49 @@ func (d *providerDataSource) Metadata(_ context.Context, req datasource.Metadata
 
 func (d *providerDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a provider by `id` or `name`.",
+		MarkdownDescription: "Reads a provider by `id` or `name`. Refer to " +
+			"[Providers](https://docs.mogh.tech/cicada/docs/providers).",
 		Attributes: map[string]schema.Attribute{
-			"id":                   lookupString("The provider id (`prov_...`)."),
-			"name":                 lookupString("The provider name."),
-			"kind":                 computedString("`OvhKms`, `Barbican`, `Vault` (also OpenBao), `Cicada` (another Cicada Core) or `Git` (a git host)."),
-			"serves":               computedStringList("The resource types the provider's kind serves, the ones that may be linked to it: `EncryptionKeys`, `Secrets` and / or `Filesystems`."),
-			"endpoint":             computedString("The endpoint: the KMS or secret store, the remote Core's address (`Cicada`), or the base URL repository paths are appended to (`Git`: an https URL, or a local path / `file://` URL on the Cicada Core host)."),
-			"auth_endpoint":        computedString("`Barbican` kind: the Keystone identity endpoint. `OvhKms` kind: the OAuth2 token endpoint of a service account login, null for the default."),
-			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
-			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used). `OvhKms` kind: the OAuth2 client id of a service account (when one logs in). `Cicada` kind: the remote api key (`K_..._K`; null in signing key mode). Null on a workload identity (`jwt_path`), and always for `Git`."),
-			"credential_set":       computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
-			"encryption_key":       computedString("The bootstrap key (any kind) the inline credential is encrypted under, when one is stored."),
-			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
-			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
-			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
-			"jwt_path":             computedString(jwtPathData),
-			"role":                 computedString(roleData),
-			"federation_idp":       computedString(federationIdpData),
-			"federation_protocol":  computedString(federationProtocolData),
-			"project_id":           computedString(projectIdData),
-			"namespace":            computedString(vaultNamespaceData),
-			"kv_mount":             computedString(vaultKvMountData),
-			"auth_mount":           computedString(vaultAuthMountData),
-			"cache_ttl_secs":       computedInt64("How long the values fetched through the provider's mappings are served from the Cicada Core memory cache, in seconds (unused by kinds serving no secrets)."),
-			"poll_interval_secs":   computedInt64("Seconds between automatic syncs of the filesystems sourced from the provider; `0` syncs only on a manual Refresh (unused by kinds serving no filesystems)."),
-			"last_sync":            computedString("When the provider's sourced filesystems last synced (ISO 8601), or null."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":   lookupString("The id of the provider (`prov_...`)."),
+			"name": lookupString("The name of the provider."),
+			"kind": computedString("The kind of the provider: `OvhKms`, `Barbican`, `Vault` (also OpenBao), " +
+				"`Cicada`, or `Git`."),
+			"serves": computedStringList("The resource types that the provider supplies: `EncryptionKeys`, " +
+				"`Secrets`, or `Filesystems`."),
+			"endpoint": computedString("The address of the system that the provider connects to."),
+			"auth_endpoint": computedString("For `Barbican`, the Keystone endpoint. For `OvhKms`, the OAuth2 token " +
+				"endpoint of a service account, or null for the default."),
+			"kms_id": computedString("For `OvhKms` only. The id of the KMS domain (UUID)."),
+			"credential_id": computedString("The id part of the credential, for example the AppRole role id of a " +
+				"`Vault` provider."),
+			"credential_set": computedBool("If `true`, Cicada keeps a credential for the provider. Cicada does not " +
+				"show the credential."),
+			"encryption_key": computedString("The encryption key of the credential, if Cicada keeps the credential."),
+			"token_path":     computedString("The path of the credential file on the Cicada host, or null."),
+			"certificate_path": computedString("For `OvhKms` only. The path of the PEM file of the mTLS access " +
+				"certificate on the Cicada host."),
+			"certificate_key_path": computedString("For `OvhKms` only. The path of the PEM file of the private key " +
+				"of the certificate on the Cicada host."),
+			"jwt_path": computedString("The path of the JWT file of the workload identity on the Cicada host, or " +
+				"null."),
+			"role": computedString("For `Vault` with `jwt_path`, the role of the JWT login."),
+			"federation_idp": computedString("For `Barbican` with `jwt_path`, the id of the Keystone identity " +
+				"provider."),
+			"federation_protocol": computedString("For `Barbican` with `jwt_path`, the id of the federation " +
+				"protocol, or null for `openid`."),
+			"project_id": computedString("For `Barbican` with `jwt_path`, the id of the project for the Keystone " +
+				"token."),
+			"namespace":  computedString("For `Vault` only. The Vault namespace, or null for the root namespace."),
+			"kv_mount":   computedString("For `Vault` only. The path of the KV v2 mount, or null."),
+			"auth_mount": computedString("For `Vault` only. The path of the auth method, or null for the default."),
+			"cache_ttl_secs": computedInt64("The time that Cicada keeps the values of mappings in its cache, in " +
+				"seconds."),
+			"poll_interval_secs": computedInt64("The time between two syncs of the filesystems of the provider, in " +
+				"seconds. `0` syncs only on a manual refresh."),
+			"last_sync": computedString("The date and time of the last sync of the filesystems of the provider " +
+				"(ISO 8601), or null."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -987,26 +1018,23 @@ func (d *secretMappingDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret mapping by `id`, or by `name` (plus `environment` when " +
-			"several environments hold a mapping of that name: names are only unique within an " +
-			"environment, and an ambiguous name is an error).",
+		MarkdownDescription: "Reads a secret mapping by `id`, or by `name` and `environment`. Refer to [External " +
+			"secret providers](https://docs.mogh.tech/cicada/docs/environments#external-secret-providers).",
 		Attributes: map[string]schema.Attribute{
-			"id":   lookupString("The secret mapping id (`secmap_...`)."),
-			"name": lookupString("The secret mapping name, unique within its environment."),
-			"environment": lookupString("The environment the mapping serves. As a lookup key (with `name`), " +
-				"by id or path (`app/prod`), keeping that spelling; otherwise the environment id (`env_...`)."),
-			"environment_name": computedString("The path of the environment the mapping serves (`app/prod`)."),
-			"provider_id":      computedString("The provider (`prov_...`) the mapping resolves through."),
+			"id":               lookupString("The id of the secret mapping (`secmap_...`)."),
+			"name":             lookupString("The name of the mapping."),
+			"environment":      lookupString("The environment of the mapping, by id or path."),
+			"environment_name": computedString("The path of the environment, for example `app/prod`."),
+			"provider_id":      computedString("The provider of the mapping (`prov_...`)."),
 			"position": schema.Int64Attribute{
-				MarkdownDescription: "The mapping's place in the environment's fallback chain.",
+				MarkdownDescription: "The position of the mapping in the sequence of the environment.",
 				Computed:            true,
 			},
-			"mode": computedString("`Map` (one remote secret holds the name -> value map; on a `Cicada` " +
-				"provider, one remote environment) or `Path` (a remote secret per name)."),
-			"path":       computedString("The remote location names resolve under (on a `Cicada` provider, the remote environment, by id or path)."),
-			"field":      computedString("`Vault` providers, `Path` mode only: the key within each fetched KV secret."),
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"mode":       computedString("The mode: `Map` or `Path`."),
+			"path":       computedString("The location in the store."),
+			"field":      computedString("For `Vault` in `Path` mode, the key of the value in each KV secret."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -1094,22 +1122,29 @@ func (d *onboardingKeyDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *onboardingKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up an onboarding key by `id`. The private key is never readable.",
+		MarkdownDescription: "Reads an onboarding key by `id`. Cicada does not show the private key. Refer to " +
+			"[Onboard with an onboarding " +
+			"key](https://docs.mogh.tech/cicada/docs/setup/connect-devices#onboard-with-an-onboarding-key).",
 		Attributes: map[string]schema.Attribute{
-			"id":                                  schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
-			"name":                                computedString("The onboarding key name."),
-			"public_key":                          computedString("The public key; empty for a key bound to a trusted issuer rule."),
-			"post_quantum":                        computedString("The fingerprint of the key's post-quantum (ML-DSA-65) key once it is enrolled (Core enrolls the keys it makes at creation), with `public_key` the key's registration string `<public key>.<fingerprint>`; null for a key which is not, and for a key bound to a trusted issuer rule."),
-			"issuer_id":                           computedString("The trusted issuer a key bound to a rule is presented through (platform tokens); empty for a key pair."),
-			"rule_id":                             computedString("The rule of `issuer_id` the token has to match; empty for a key pair."),
-			"enabled":                             computedBool("Whether the key can onboard devices."),
-			"expires_at":                          computedString("Expiry time (ISO 8601), or null."),
-			"groups":                              computedStringSet("Groups given to onboarded devices."),
-			"cidr_whitelist":                      computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for requests presenting the key; empty allows all ips."),
-			"device_key_max_age_secs":             computedInt64("The `key_max_age_secs` given to devices onboarded with the key; `0` means their keys never expire."),
-			"device_delete_after_disconnect_secs": computedInt64("The `delete_after_disconnect_secs` given to devices onboarded with the key; `0` means they are kept however long they are gone."),
-			"created_at":                          computedString("Creation time (ISO 8601)."),
-			"updated_at":                          computedString("Last update time (ISO 8601)."),
+			"id":         schema.StringAttribute{MarkdownDescription: "The id of the onboarding key (`onbkey_...`).", Required: true},
+			"name":       computedString("The name of the onboarding key."),
+			"public_key": computedString("The public key, or empty for a key with a rule."),
+			"post_quantum": computedString("The fingerprint of the post-quantum key (ML-DSA-65) of the key, or " +
+				"null."),
+			"issuer_id": computedString("For a key with a rule, the trusted issuer of the rule. It is empty for a " +
+				"key pair."),
+			"rule_id":    computedString("The trusted issuer rule of the key. It is empty for a key pair."),
+			"enabled":    computedBool("If `true`, devices can onboard with the key."),
+			"expires_at": computedString("The expiry time (ISO 8601), or null for no expiry."),
+			"groups":     computedStringSet("The groups of the devices that onboard with this key."),
+			"cidr_whitelist": computedStringSet("The CIDR ranges or IP addresses from which Cicada accepts this " +
+				"key. An empty set accepts all addresses."),
+			"device_key_max_age_secs": computedInt64("The `key_max_age_secs` of the devices that onboard with this " +
+				"key. `0` sets no limit."),
+			"device_delete_after_disconnect_secs": computedInt64("The `delete_after_disconnect_secs` of the " +
+				"devices that onboard with this key. `0` keeps the devices."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -1190,43 +1225,46 @@ func (d *userDataSource) Metadata(_ context.Context, req datasource.MetadataRequ
 
 func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a user by `id` or `username`.",
+		MarkdownDescription: "Reads a user by `id` or `username`. Refer to " +
+			"[Users](https://docs.mogh.tech/cicada/docs/access-control#users).",
 		Attributes: map[string]schema.Attribute{
-			"id":                lookupString("The user id (`user_...`)."),
-			"username":          lookupString("The username."),
-			"avatar":            computedString("Avatar URL, or empty."),
-			"enabled":           computedBool("Whether the user is enabled."),
-			"groups":            computedStringSet("The groups the user belongs to."),
-			"admin":             computedBool("Whether the user is an admin, holding every capability on everything and the powers no capability grants."),
-			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the user's logins and API calls; empty allows all ips."),
-			"password_set":      computedBool("Whether the user has a password set."),
-			"totp":              computedBool("Whether the user is enrolled in TOTP 2FA."),
-			"passkey":           computedBool("Whether the user is enrolled in passkey 2FA."),
-			"external_skip_2fa": computedBool("Whether the user's external logins skip 2FA."),
+			"id":       lookupString("The id of the user (`user_...`)."),
+			"username": lookupString("The username."),
+			"avatar":   computedString("The URL of the avatar image, or empty."),
+			"enabled":  computedBool("If `true`, the user can log in and use the API."),
+			"groups":   computedStringSet("The groups of the user."),
+			"admin":    computedBool("If `true`, the user is an admin and has all capabilities."),
+			"cidr_whitelist": computedStringSet("The CIDR ranges or IP addresses from which Cicada accepts the " +
+				"logins and requests of the user. An empty set accepts all addresses."),
+			"password_set":      computedBool("If `true`, the user has a password."),
+			"totp":              computedBool("If `true`, the user has TOTP 2FA."),
+			"passkey":           computedBool("If `true`, the user has passkey 2FA."),
+			"external_skip_2fa": computedBool("If `true`, the external logins of the user do not use 2FA."),
 			"external_logins": schema.ListNestedAttribute{
-				MarkdownDescription: "The login providers linked to the user.",
+				MarkdownDescription: "The login providers of the user.",
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"provider_id": computedString("The auth id of the login provider (a stored provider's, or `oidc` / `github` / `google` for one from the Core config)."),
-					"kind":        computedString("`Oidc`, `Github` or `Google`."),
-					"external_id": computedString("The user's id at the provider (the OIDC subject, the GitHub / Google user id)."),
-					"groups":      computedStringSet("The groups the login mapped onto the user (OIDC group mapping)."),
-					"created_at":  computedString("When the login was linked (ISO 8601)."),
+					"provider_id": computedString("The id of the login provider in the auth API."),
+					"kind":        computedString("The kind of the login provider: `Oidc`, `Github`, or `Google`."),
+					"external_id": computedString("The id of the user at the provider."),
+					"groups":      computedStringSet("The groups that the login gave to the user."),
+					"created_at": computedString("The date and time of the first login with the provider (ISO " +
+						"8601)."),
 				}},
 			},
 			"workload": schema.SingleNestedAttribute{
-				MarkdownDescription: "On the user of a workload identity rule (see `cicada_trusted_issuer`): the " +
-					"`issuer_id`, the `rule_id` and the `last_subject` (the `sub` of the latest token exchanged " +
-					"for the user). Null on every other user.",
+				MarkdownDescription: "For the user of a trusted issuer rule, the issuer, the rule, and the last " +
+					"subject. Refer to [Workload " +
+					"users](https://docs.mogh.tech/cicada/docs/setup/authentication#workload-users).",
 				Computed: true,
 				Attributes: map[string]schema.Attribute{
-					"issuer_id":    computedString("The auth id of the trusted issuer the rule belongs to."),
-					"rule_id":      computedString("The id of the rule within the issuer."),
-					"last_subject": computedString("The subject (`sub`) of the latest token exchanged for the user."),
+					"issuer_id":    computedString("The id of the trusted issuer in the auth API."),
+					"rule_id":      computedString("The id of the rule."),
+					"last_subject": computedString("The subject (`sub`) of the last token of the user."),
 				},
 			},
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -1312,24 +1350,24 @@ func (d *environmentDataSource) Metadata(_ context.Context, req datasource.Metad
 
 func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret environment by `id`, `path` or `name`. Environments form a " +
-			"tree addressed by path (`app/prod`); a child inherits its ancestors' secrets, so interpolation " +
-			"(`cicada_node` with `environments`), mounts and the Vault API reading `app/prod` see `app`'s " +
-			"secrets beneath its own (the `cicada_secret` data source looks a secret up only in the " +
-			"environment that holds it). `name` alone only finds a root environment (a root's path is its " +
-			"name): look nested environments up by `path`.",
+		MarkdownDescription: "Reads an environment by `id`, `path`, or `name`. Refer to " +
+			"[Environments](https://docs.mogh.tech/cicada/docs/environments#environments).",
 		Attributes: map[string]schema.Attribute{
-			"id":                   lookupString("The environment id (`env_...`)."),
-			"path":                 lookupString("The environment path: its ancestors' names and its own joined by `/`, root first (`app/prod`). A root's path is its name."),
-			"name":                 lookupString("The environment's leaf name, unique among siblings. As a lookup key it only finds a root environment (a nested `prod` is `app/prod`, use `path`)."),
-			"parent":               computedString("The parent environment id (`env_...`), or null for a root."),
-			"description":          computedString("The environment description."),
-			"encryption_key":       computedString("The environment-wide encryption key id, or null."),
-			"unrotated_secrets":    computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"capabilities":         computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
-			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each secret in the environment keeps, if the secret has no value. Null if the secrets use the Cicada default."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":   lookupString("The id of the environment (`env_...`)."),
+			"path": lookupString("The path of the environment, for example `app/prod`."),
+			"name": lookupString("The name of the environment. With `name`, the data source finds only a root " +
+				"environment. For a different environment, use `path`."),
+			"parent":            computedString("The id of the parent environment (`env_...`), or null for a root environment."),
+			"description":       computedString("The description of the environment."),
+			"encryption_key":    computedString("The id of the encryption key of the environment, or null."),
+			"unrotated_secrets": computedInt64("The number of secrets that use a key that is not `encryption_key`."),
+			"capabilities": computedStringList("The capabilities that the user of the provider has on the " +
+				"environment, for example `secret:read`."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each secret of " +
+				"the environment keeps, if the secret has no value. It is null if the secrets use the Cicada " +
+				"default."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -1413,22 +1451,25 @@ func (d *environmentsDataSource) Metadata(_ context.Context, req datasource.Meta
 
 func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "List the secret environments, sorted by path so the listing reads as a tree " +
-			"(each parent right above its children).",
+		MarkdownDescription: "Reads all environments, in the sequence of their paths. Refer to " +
+			"[Environments](https://docs.mogh.tech/cicada/docs/environments#environments).",
 		Attributes: map[string]schema.Attribute{
 			"environments": schema.ListNestedAttribute{
 				MarkdownDescription: "The environments.",
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":                computedString("The environment id (`env_...`)."),
-						"name":              computedString("The environment's leaf name, unique among siblings."),
-						"parent":            computedString("The parent environment id (`env_...`), or null for a root."),
-						"path":              computedString("The environment path: ancestor names and its own joined by `/`, root first (`app/prod`)."),
-						"description":       computedString("The environment description."),
-						"encryption_key":    computedString("The environment-wide encryption key id, or null."),
-						"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-						"capabilities":      computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
+						"id":   computedString("The id of the environment (`env_...`)."),
+						"name": computedString("The name of the environment."),
+						"parent": computedString("The id of the parent environment (`env_...`), or null for a root " +
+							"environment."),
+						"path":           computedString("The path of the environment, for example `app/prod`."),
+						"description":    computedString("The description of the environment."),
+						"encryption_key": computedString("The id of the encryption key of the environment, or null."),
+						"unrotated_secrets": computedInt64("The number of secrets that use a key that is not " +
+							"`encryption_key`."),
+						"capabilities": computedStringList("The capabilities that the user of the provider has on " +
+							"the environment, for example `secret:read`."),
 					},
 				},
 			},

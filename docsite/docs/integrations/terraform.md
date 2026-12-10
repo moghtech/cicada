@@ -3,6 +3,14 @@
 The Cicada Terraform/OpenTofu provider is used to manage Cicada resources as code. It covers the majority of Cicada resources, as seen from the examples used throughout the documentation.
 
 ```hcl
+terraform {
+  required_providers {
+    cicada = {
+      source = "moghtech/cicada"
+    }
+  }
+}
+
 provider "cicada" {
   address     = "https://cicada.example.com"
   signing_key = var.cicada_signing_key  # or CICADA_SIGNING_KEY
@@ -59,15 +67,20 @@ output "onboarding_key" {
 
 Each attribute left unset or empty falls back to its environment variable.
 
-| Attribute              | Environment variable          | Notes                            |
-| ---------------------- | ----------------------------- | -------------------------------- |
-| `address`              | `CICADA_ADDRESS`              | `https://cicada.example.com`     |
-| `signing_key`          | `CICADA_SIGNING_KEY`          | The private key of a signing key |
-| `api_key`              | `CICADA_API_KEY`              | The API key `key`                |
-| `api_secret`           | `CICADA_API_SECRET`           | The API key `secret`             |
-| `jwt`                  | `CICADA_JWT`                  | Sent as `Authorization`          |
-| `request_timeout_secs` | `CICADA_REQUEST_TIMEOUT_SECS` | 60 seconds by default            |
-| `token_login`          | `CICADA_TOKEN_LOGIN`          | `false` by default               |
+| Attribute              | Environment variable          | Notes                                                  |
+| ---------------------- | ----------------------------- | ------------------------------------------------------ |
+| `address`              | `CICADA_ADDRESS`              | `https://cicada.example.com`                           |
+| `signing_key`          | `CICADA_SIGNING_KEY`          | The private key of a signing key, PEM or base64 PKCS#8 |
+| `api_key`              | `CICADA_API_KEY`              | The API key `key`                                      |
+| `api_secret`           | `CICADA_API_SECRET`           | The API key `secret`                                   |
+| `jwt`                  | `CICADA_JWT`                  | Sent as `Authorization`                                |
+| `request_timeout_secs` | `CICADA_REQUEST_TIMEOUT_SECS` | 60 seconds by default                                  |
+| `token_login`          | `CICADA_TOKEN_LOGIN`          | `false` by default                                     |
+
+- The provider uses the credential from the `provider` block first. If the block sets one kind of credential, the provider does not read the environment variables of the other kinds. Two kinds in the block, or two kinds only in the environment variables, cause an error.
+- `address` is an `http` or `https` URL without a query or a fragment. A `user:password@` part goes to a proxy as an `Authorization: Basic` header. You cannot use it with `jwt`, because `jwt` also uses this header. If a proxy supplies Cicada with a path prefix, put the prefix in `address`. The proxy must remove the prefix before it sends the request to Cicada. The provider does not follow redirects.
+- The provider uses the trust store of the system to examine the certificate of Cicada. For a private CA on Linux, set `SSL_CERT_FILE=/path/to/ca.pem`.
+- Some writes are slow: a source of a `cicada_filesystem`, a new endpoint or credential of a `cicada_provider`, and a new `encryption_key`. Cicada clones and syncs the repositories, or rotates the data, before it sends the response. For large repositories or many records, increase `request_timeout_secs`. Cicada can make a record after the request timeout. The next apply then gets `409`, because the record is in Cicada. Import the resource to continue.
 
 ## Authentication
 
@@ -75,7 +88,7 @@ The provider authenticates as a user with a [signing key](./api.md#signing-keys)
 
 With a signing key, the provider signs requests with two keys: the Ed25519 key, and the post-quantum (ML-DSA-65) key that it calculates from the private key. Refer to [Post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures). The first request enrolls the signing key for post-quantum signatures. Cicada then accepts the requests of this key only with the two signatures. If `signed_request_post_quantum_signatures` is `required`, you must add the key as `<public key>.<fingerprint>` (refer to [Signing keys](./api.md#signing-keys)).
 
-By default, the provider signs each request, or sends the API key with each request. If you set `token_login = true`, the provider uses the signing key or the API key for one request only. This request gets a [short-lived API token](./api.md#short-lived-api-tokens), and the token authenticates the other requests. The provider gets a new token before the token expires. When Terraform stops the provider, the provider revokes its token. The profile page shows these tokens with the name `Terraform provider`. Use the token login on a slow network, or for a configuration with many resources. With an API key, the token login also sends the secret one time for each token.
+By default, the provider signs each request, or sends the API key with each request. If you set `token_login = true`, the provider uses the signing key or the API key for one request only. This request gets a [short-lived API token](./api.md#short-lived-api-tokens), and the token authenticates the other requests. The provider gets a new token before the token expires. When Terraform stops the provider, the provider revokes its token. The profile page shows these tokens with the name `Terraform provider`. Each signed request contains approximately 7 KB of signatures and keys. Use the token login on a slow network, or for a configuration with many resources. With an API key, the token login also sends the secret one time for each token.
 
 ```hcl
 resource "cicada_policy" "terraform" {
@@ -89,6 +102,22 @@ resource "cicada_policy" "terraform" {
   managed_groups  = ["*"]
 }
 ```
+
+- The provider sends only the attributes that change. Then only the capabilities of the change are necessary for a write, for example `secret:rename` for a new secret name. Refer to [Roles and Capabilities](../access-control/roles-and-capabilities.md).
+- Each refresh reads the resources. For a `cicada_secret` or a `cicada_node` with `data`, `secret:read` or `file:read` is necessary. Without `provider:read` or `encryption_key:read`, Cicada does not show all settings, and the plan shows incorrect changes.
+- With `jwt`, Cicada accepts some writes only after a [recent login](../setup/authentication.mdx#recent-login), for example device keys, onboarding keys, and admin users. A token from a workload identity cannot do these writes. For these resources, use a signing key or an API key.
+
+<details>
+<summary>Signed requests and tokens</summary>
+
+- The host of `address` must agree with the `host` of Cicada, or with an entry of `extra_hosts`. Refer to [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
+- If Cicada rejects the timestamp of a signed request, the provider signs the request again and sends it again. It does this a maximum of 4 times. The error then tells if the clocks or a slow network is the cause. Refer to [Signed request timestamps](../setup/advanced.mdx#signed-request-timestamps).
+- Each token has a life of 15 minutes. The provider gets a new token 1 minute before the token expires. If Cicada rejects a token (`401`), the provider gets a new token and sends the request one more time.
+- If Cicada also rejects the new token, a proxy can be the cause, because a proxy can remove the `X-Api-Token` header. Let the header through, or set `token_login = false`.
+- Terraform starts the provider for each step, for example for the plan and for the apply. Each start gets a token. The audit log shows a `CreateApiToken` record for each token, and a `RevokeApiToken` record for each token that the provider revokes.
+- The token has the permissions of the user. The state of the key, and the source IP whitelists of the key and the user, also apply to the token. `token_login` has no effect with `jwt`.
+
+</details>
 
 ## Resources
 
@@ -114,6 +143,9 @@ resource "cicada_policy" "terraform" {
 | [`cicada_trusted_issuer`](#login-providers-and-trusted-issuers) | A workload identity issuer and its rules. Needs an admin key. Destroy deletes it and all its rules' associated users.              |
 | [`cicada_supporter_key`](#supporter-badge)                      | The Mogh supporter key, which shows the supporter badge in the UI. Needs an admin key. One per Cicada. Destroy removes the key.    |
 | [`cicada_supporter_branding`](#supporter-badge)                 | How the badge of an organization's or sponsor's key is shown. Needs an admin key. One per Cicada. Destroy clears it.               |
+
+- If a user archives a resource in the UI or through the API, the provider does not find it. The next apply then makes the resource again. A data source does not find an archived record.
+- Some optional attributes keep their value when you remove them from the configuration, for example `perm` of a `cicada_node` or `cipher` of a key. To change such a value, set it in the configuration.
 
 ### Secrets and env files
 
@@ -156,6 +188,9 @@ resource "cicada_environment_env_file" "app2" {
 :::warning
 When replacing existing `cicada_secret` resources with an env file, drop them from state first instead of destroying them. Otherwise the destroys may land after the file is written and may end up deleting the secrets it just wrote. The same goes for `cicada_node` resources replaced by a [`cicada_filesystem_folder`](#files-and-folders). Otherwise, a second apply will fix the issue.
 :::
+
+- When you change the name or the parent of a `cicada_environment`, the paths of its child environments change in Cicada. The state shows the new `path` values only after the next refresh. In the configuration, use the `id` of a child environment, not its `path`. To get the new paths, use `tofu apply -refresh-only`.
+- A `cicada_environment_env_file` contains only the secrets of its environment. It does not include the secrets from the parent environments.
 
 ### Files and folders
 
@@ -201,6 +236,11 @@ resource "cicada_filesystem_folder" "site" {
 The file `data` is not marked sensitive, so file diffs stay readable. Wrap it in `sensitive()` when the template itself is secret.
 :::
 
+- A `cicada_filesystem_folder` sends all its files in one request, and a request body can be a maximum of 2 MiB. Use it for configuration text, not for large data. It cannot write to a filesystem with a git or Cicada source.
+- The keys of `permissions` and `interpolation` must be paths in `files`. A file without an entry gets the default values.
+- If a device writes these files through a mount, the next apply writes the contents from the configuration again.
+- In an HCL string, `${...}` is a template. For an `EnvVar` placeholder such as `${SECRET}` in `data`, write `$${SECRET}`. Terraform does not change the text that `file()` reads.
+
 ### Encryption keys and rotation
 
 `cicada_encryption_key` manages encryption keys. Encryption key material is immutable after creation, so versioning keys plus `create_before_destroy` is used to handle key rotation via Terraform resource replacement. A replacement will create the new key, re-point every reference, and archive the old one, exactly the same steps as a manual key rotation. These examples use a version number stored in `terraform_data` to make replacement easy to trigger, just increment the version number.
@@ -228,6 +268,36 @@ resource "cicada_encryption_key" "main" {
 ```
 
 - **`keep_generated_key` is refused on a split key,** since Cicada does not return key material. A state that keeps every part's `generated_key` can be recombined into the whole key.
+- A `Memory` key must have `key` or `keep_generated_key = true`. The state then holds the key material. You must supply it to **Initialize** each time Cicada starts. Keep the state encrypted, and keep a second copy of the material.
+- When you replace the key that has `app = true`, the new key gets the flag and moves the app secrets. If the move stops before it completes, the apply shows a warning, and the previous key stays. Finish the move on the page of the new key. Then apply again.
+- After a destroy, the archived `Disk` key keeps its file, and a new key cannot use this file (`409`). To apply again, change the version in the name. As an alternative, purge the archived key. Then delete its file on the Cicada host. If the file stays, a new key with this name uses the material in the file.
+
+<details>
+<summary>Supply the key material</summary>
+
+`key` is 32 bytes in base64url. To make a key in a shell, use `openssl rand -base64 32 | tr '+/' '-_'`. To make the key in Terraform, use the `random` provider:
+
+```hcl
+resource "random_bytes" "main" {
+  length = 32
+  # New material for each version. The same material in a new key rotates nothing.
+  lifecycle {
+    replace_triggered_by = [terraform_data.main_key_version]
+  }
+}
+
+resource "cicada_encryption_key" "main" {
+  name = "main-v${terraform_data.main_key_version.input}"
+  kind = "Memory"
+  key  = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_") # base64url
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.main_key_version]
+  }
+}
+```
+
+</details>
 
 ### Providers
 
@@ -284,6 +354,10 @@ resource "cicada_filesystem" "synced" {
   subpath     = "apps/web" # optional, defaults to the repo root
 }
 ```
+
+- Cicada does not show the inline credential. The provider sends it only when a part, its `_wo_version`, or the `endpoint` changes. If a user changes the credential in the UI or through the API, the new credential stays until one of these changes.
+- A change of only the `encryption_key` moves the stored credential to the new key. The provider does not send the credential for this change.
+- A change of the endpoint, the credential, `credential_id`, or `jwt_path` syncs all filesystems of the provider during the apply.
 
 ### Policies
 
@@ -387,6 +461,8 @@ resource "cicada_policy" "release" {
 }
 ```
 
+- A destroy of a `cicada_builtin_role` gives the role its built-in capabilities again. To keep its capabilities without Terraform, remove the resource from the state. For example, use a `removed` block with `destroy = false`.
+
 ### Devices and onboarding keys
 
 `cicada_onboarding_key`, `cicada_device`, and `cicada_recovery_key` help manage your fleet.
@@ -438,6 +514,7 @@ output "recovery_key" {
 - A recovery key changes the keys in Cicada. So does a Periphery that [rotates its key pair](../setup/connect-devices.mdx#key-rotation). Later applies keep those keys, and `current_public_keys` shows them.
 - Each value of `public_keys` is a base64 SPKI public key or `<public key>.<fingerprint>`. The value with the fingerprint enrolls the key for [post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures) from the start. `current_post_quantum` gives the fingerprint of each key of the device that is enrolled. Cicada rejects a fingerprint that is different from the fingerprint that it keeps for the key (`409`). To change the fingerprint, apply a different key first and then this key again, or replace the device (`-replace`).
 - Cicada enrolls an onboarding key and a recovery key for post-quantum signatures when it makes their key pair. Cicada also enrolls an onboarding key that you make from a `private_key`. The `post_quantum` attribute of these keys contains the fingerprint.
+- If a user deletes a recovery key in the UI or through the API, the next apply makes a new key. After the device uses its recovery key, remove the `cicada_recovery_key` from the configuration.
 
 ### Users
 
@@ -454,6 +531,8 @@ resource "cicada_user" "deployer" {
 
 - `password` is only sent at creation. Changing it replaces the user, while removing it from the configuration keeps the user and its stored password as is.
 - `password_wo` and `password_wo_version` can be used instead ([Write-only credentials](#write-only-credentials)), which doesn't store the password in Terraform state. Incrementing the version will replace the user.
+- `admin` is `false` by default. If you remove `admin = true` from the configuration, the next apply removes the admin flag from the user.
+- A user without a password cannot log in. An external login does not connect to a user that Cicada has. It makes a new user.
 
 ### Login providers and trusted issuers
 
@@ -526,6 +605,20 @@ resource "cicada_provider" "vault" {
 }
 ```
 
+| Attribute                                                          | Write-only twin                                                   |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `credential` of `cicada_provider`                                  | `credential_wo`, `credential_wo_version`                          |
+| `certificate` / `certificate_key` of an `OvhKms` `cicada_provider` | `certificate_wo` / `certificate_key_wo`, with their `_wo_version` |
+| `client_secret` of `cicada_login_provider`                         | `client_secret_wo`, `client_secret_wo_version`                    |
+| `review_token` of `cicada_trusted_issuer`                          | `review_token_wo`, `review_token_wo_version`                      |
+| `key` of `cicada_supporter_key`                                    | `key_wo`, `key_wo_version`                                        |
+| `password` of `cicada_user`                                        | `password_wo`, `password_wo_version`                              |
+
+- The provider does not compare the value. It compares the version. Change the version each time the value changes, or the provider does not send the new value.
+- Use a twin with its version. Do not use a twin together with the attribute that it replaces. A version of Terraform or OpenTofu without write-only attributes does not accept the twins. With such a version, use the other attributes.
+- A new `password_wo_version` replaces the user. The replacement deletes the keys, tokens, and external logins of the user. If you add a version to a user that Cicada has, for example after an import, the user stays.
+- `key` of a `Memory` key and `private_key` of an onboarding key have no twin, because the state must keep them.
+
 ### Importing existing resources
 
 All resources support `import` by id.
@@ -536,3 +629,30 @@ tofu import cicada_encryption_key.local <id>   # the Local first key, from its p
 tofu import cicada_device.app_server dev_01m0... # an onboarded device, from its page
 tofu import cicada_recovery_key.app_server dev_01m0.../reckey_01m0... # the device's id, then the key's
 ```
+
+- `cicada_builtin_role` also accepts its name. `cicada_filesystem_folder` accepts `<filesystem>` or `<filesystem>:<path>`, and `cicada_environment_env_file` accepts the environment id.
+- An import does not read the `data` of a secret or a file. If the configuration sets `data`, the first apply writes it one time.
+- Cicada does not show credentials, `key`, `password`, or `private_key`. After an import, the plan shows them as new values. A `cicada_provider` then sends its credential again. A new `key`, `password`, or `private_key` replaces the resource. To keep the resource, remove these attributes from the configuration.
+- For an imported device, an attribute that is not in the configuration gets its default value. Copy the groups and settings of the device from its page into the configuration. For an imported admin user, set `admin = true`.
+
+## Data sources
+
+Most resources have a data source with the same name. `cicada_role` also reads built-in roles, and `cicada_environments` lists the environments. A data source finds a record by `id`. Most data sources also find a record by its name or path.
+
+- If a name agrees with more than one record, the data source shows an error. Use the `id`, or add `environment` or `slug`.
+- Only an admin key can read login providers, trusted issuers, and the supporter key with a data source.
+- Some data sources show more than the resource. Examples are the `mounts` of a device, the last sync of a filesystem, and the login methods of a user.
+
+`cicada_node` with `interpolated = true` gives a file with the secret values in it. A different provider can then use the file.
+
+```hcl
+data "cicada_node" "env" {
+  filesystem   = cicada_filesystem.app.id
+  path         = "/app.env"
+  interpolated = true
+  # Ids or paths. A child environment also gives the secrets of its parents.
+  environments = ["app/prod"]
+}
+```
+
+If the encryption key of a secret in the file is not initialized, Cicada rejects the read with `409`.

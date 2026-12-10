@@ -70,114 +70,65 @@ func (r *environmentResource) Metadata(_ context.Context, req resource.MetadataR
 
 func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada secret environment: the container secrets live in — to secrets " +
-			"what filesystems are to files. The environment holds the environment-wide encryption key " +
-			"(every secret in it encrypts under that key) and the secret mappings its unresolved names " +
-			"fall back to.\n\n" +
-			"Environments form a tree. `parent` nests one under another, and a child inherits its " +
-			"ancestors' secrets beneath its own: interpolation (`cicada_node` with `environments`), " +
-			"mounts and the Vault API reading `app/prod` see `app`'s secrets too, so the shared secrets " +
-			"live in the parent and the child holds only what differs (the `cicada_secret` data source " +
-			"looks a secret up only in the environment that holds it). `name` is the leaf name, unique " +
-			"among siblings; the computed `path` (ancestor names joined by `/`, eg. `app/prod`) is how " +
-			"interpolation requests, the Vault compatible API and the data source lookups address the " +
-			"environment, while resources (`parent`, `cicada_secret.environment`, " +
-			"`cicada_secret_mapping.environment`, `cicada_policy.environments`) take its `id`. Renaming " +
-			"or reparenting happens in place (no replacement) and changes the paths of the whole " +
-			"subtree. The group named like an environment's `path` reads it without a policy, so a rename " +
-			"or reparent also changes which groups read the subtree. A reparent also changes which " +
-			"policies reach the subtree through a subtree entry (`\"<id>/*\"` in " +
-			"`cicada_policy.environments`) above it.\n\n" +
-			"~> Renaming or reparenting an environment leaves its descendants' `path` stale in state " +
-			"until the next refresh: they are not part of the apply, so a reference to a child's `path` " +
-			"carries the old value in that apply and the next plan reports it changed outside Terraform. " +
-			"Reference child environments by `id` where the value matters within the apply, and record " +
-			"the new paths with `apply -refresh-only` (or the next apply) after such a change.\n\n" +
-			"A destroy archives the environment (restorable in the Cicada UI). An archived environment " +
-			"reads as gone, so Terraform never deletes it permanently: purge it, with its secrets and " +
-			"mappings, from the Archive page or with a second delete through the API. Cicada refuses " +
-			"(409) to archive an environment that still has active children; the destroy fails and the " +
-			"resource stays in state, so destroy the children first (children referencing this " +
-			"resource's `id` are ordered first by Terraform anyway).",
+		MarkdownDescription: "An environment of secrets. Environments make a tree, and a child environment " +
+			"inherits the secrets of its parent. The environment has the encryption key of its secrets. Destroy " +
+			"archives the environment, if it has no child environments. Refer to " +
+			"[Environments](https://docs.mogh.tech/cicada/docs/environments#environments) and [Secrets and env " +
+			"files](https://docs.mogh.tech/cicada/docs/integrations/terraform#secrets-and-env-files).\n\n~> A " +
+			"change of `name` or `parent` changes the `path` of all environments below it. Their state shows the " +
+			"new `path` after the next refresh.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The environment id (`env_...`).",
+				MarkdownDescription: "The id of the environment (`env_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The leaf name of the environment: unique among the environments " +
-					"sharing its `parent`, not globally. With the parent's path it makes up `path`, so " +
-					"renaming changes the paths of the environment and its whole subtree, in place. A single " +
-					"path component (not empty, not `.` / `..`, no `/` or NUL), without the separators of the " +
-					"environment list / spec grammars (`+`, `,`, `&`, `|`, `;`, `?`, `=`), and without control " +
-					"characters (line breaks, tabs, escapes). At most 255 bytes.",
+				MarkdownDescription: "The name of the environment. Two environments with the same `parent` cannot " +
+					"have the same name. Refer to [Environment name " +
+					"rules](https://docs.mogh.tech/cicada/docs/environments#environment-name-rules).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), environmentNameRules},
 			},
 			"parent": schema.StringAttribute{
-				MarkdownDescription: "The parent environment id (`env_...`), typically " +
-					"`cicada_environment.<parent>.id` or the `cicada_environment` data source's `id`; omit " +
-					"it for a root environment. The child inherits the parent's secrets (and what the " +
-					"parent inherits) beneath its own and lives at `<parent path>/<name>`. Changing it " +
-					"reparents the environment in place, moving its whole subtree; removing it moves the " +
-					"environment back to the root. Must be an id: paths are not accepted here.",
+				MarkdownDescription: "The id of the parent environment (`env_...`). Without a value, the " +
+					"environment is a root environment. A change moves the environment and all environments below " +
+					"it.",
 				Optional:   true,
 				Validators: []validator.String{environmentId},
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "The environment's path: its ancestors' names and its own joined by " +
-					"`/`, root first (`app/prod`); a root's path is its name. Read-only, derived from " +
-					"`name` and `parent`. Interpolation requests (`cicada_node` with `environments`), the " +
-					"`cicada_secret` / `cicada_environment` data sources and the Vault compatible API " +
-					"address environments by path. Renaming or moving an ancestor changes it too, which " +
-					"state only picks up on the next refresh (reference the `id` where that matters). " +
-					"Unknown in the plan of any update of the environment, since an ancestor changed in " +
-					"the same apply changes it.",
+				MarkdownDescription: "The path of the environment: the names of its parent environments and its " +
+					"name, with `/` between them. For example `app/prod`.",
 				// No plan modifier: planned from state, the update answering
 				// the path an ancestor's rename gave it would contradict the
 				// plan. Unchanged, the plan keeps it.
 				Computed: true,
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "An optional description.",
+				MarkdownDescription: "The description of the environment.",
 				Optional:            true,
 				Computed:            true,
 				Default:             stringdefault.StaticString(""),
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Encryption key id (`enckey_...`) every secret in the environment " +
-					"encrypts under. Defaults to the global default encryption key, resolved at creation. " +
-					"Omitting it only orders the environment after the provider itself, so in an apply that " +
-					"also creates the intended default key the environment can be created first and silently " +
-					"land on whatever key exists at that moment; when keys and environments live in one " +
-					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
-					"relying on the default. Changing it rotates every secret in the environment onto the " +
-					"new key. A rotation failing part way (eg. a previous key awaiting initialization) fails " +
-					"the apply with the new key saved, and `unrotated_secrets` counts the rest: the plan then " +
-					"updates the environment to save the key again, so the next apply after fixing the cause " +
-					"finishes it.",
+				MarkdownDescription: "The id of the encryption key (`enckey_...`) of all secrets in the " +
+					"environment. The default is the default key of Cicada. If the same configuration makes the " +
+					"key, set its id here. A change rotates all secrets to the new key.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{encryptionKeyId},
 			},
 			"unrotated_secrets": schema.Int64Attribute{
-				MarkdownDescription: "The number of secrets (archived included) still encrypted under a key " +
-					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation: every plan " +
-					"then updates the environment (with a warning), saving its encryption key again, which " +
-					"rotates the remainder, until the count is back to `0`.",
+				MarkdownDescription: "The number of secrets that use a key that is not `encryption_key`. A value " +
+					"more than `0` shows that a rotation did not complete. The next apply continues the rotation.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
-			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
-				"that each secret in the environment keeps, if the secret has no value (see `cicada_secret`)." +
-				checkpointRetentionRules + " Without a value, the secrets use the Cicada default " +
-				"(`default_checkpoint_retention`, `10` if not set). The environments below this environment do " +
-				"not use its value. If you remove the attribute from the configuration, the environment uses " +
-				"the Cicada default again." + retentionCapability("environment:update",
-				"on the environment (on a create: on every environment, or by a subtree entry at or above "+
-					"its `parent`)")),
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name that " +
+				"each secret of the environment keeps, if the secret has no value. Without a value, the secrets " +
+				"use the Cicada default." + checkpointRetentionRules),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},

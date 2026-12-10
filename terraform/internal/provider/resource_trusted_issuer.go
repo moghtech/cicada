@@ -88,9 +88,7 @@ func (m *trustedIssuerModel) writeOnly() map[string]*types.String {
 }
 
 // The write-only twin of the reviewer token (see writeOnlyTwin).
-var trustedIssuerReviewTokenWo, trustedIssuerReviewTokenWoVersion = writeOnlyTwin("review_token",
-	"Cicada stores it as it stores `review_token`, and an update sends it when the version changes (or on a "+
-		"switch between `review_token` and `review_token_wo`) or with a new `review_url`, and never otherwise")
+var trustedIssuerReviewTokenWo, trustedIssuerReviewTokenWoVersion = writeOnlyTwin("review_token")
 
 // reviewTokenToSend is the reviewer token an update sends: the
 // configured one when it differs from state (a new token, a new twin
@@ -191,92 +189,70 @@ func (r *trustedIssuerResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A token issuer trusted for workload identity: CI jobs, Kubernetes service " +
-			"accounts and the like exchange the token their platform issues them for a short lived " +
-			"Cicada token at `POST /auth/token` (RFC 8693), instead of holding an API key. The first " +
-			"enabled rule whose claims all match decides; every token matching a rule acts as the " +
-			"rule's own user, with the rule's groups. A workload user is never an admin: a rule grants " +
-			"access through its groups and the policies naming them. Stored on the Cicada database " +
-			"next to the issuers from the Core config (read only, no resource).\n\n" +
-			"Managing, and since the listing carries the issuers' configuration also refreshing, trusted " +
-			"issuers needs an **admin** api key or signing key (403 otherwise; the auth api's own " +
-			"requests, which take a key for these alone). Saving the issuer syncs the users of " +
-			"its rules, so rule changes reach the tokens already issued: removing a rule deletes its " +
-			"user, a rule's `groups` apply to its user at once, and disabling a rule or the " +
-			"issuer disables its users (their tokens are refused; enabled again, the same users work " +
-			"again). A workload user's groups and enabled state are its rule's, and cannot " +
-			"be edited on the user: disable the rule to switch its user off. Narrowing a rule's " +
-			"`claims` only stops new exchanges: tokens already issued to workloads it no longer " +
-			"matches keep acting as its user until they expire, so disable or remove the rule to cut " +
-			"them off. Rules keep their identity (and their user) by `name` across updates; renaming " +
-			"a rule replaces its user.",
+		MarkdownDescription: "A trusted issuer of workload tokens, for example a CI system or a Kubernetes " +
+			"cluster. A workload sends its token to Cicada and gets a short-lived Cicada token. The first active " +
+			"rule that agrees with the claims of the token gives the user and its groups. Only admins can use this " +
+			"resource. Destroy deletes the issuer and the users of its rules. Refer to [Trusted " +
+			"issuers](https://docs.mogh.tech/cicada/docs/setup/authentication#trusted-issuers) and [Login " +
+			"providers and trusted " +
+			"issuers](https://docs.mogh.tech/cicada/docs/integrations/terraform#login-providers-and-trusted-issuers).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The issuer id on the auth api (16 characters), the one stored on the " +
-					"users of its rules.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The id of the issuer in the auth API.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"record_id": schema.StringAttribute{
-				MarkdownDescription: "The Cicada record id (`issuer_...`), which the audit log names the " +
-					"issuer by.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The id of the Cicada record (`issuer_...`).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The display name.",
+				MarkdownDescription: "The name of the issuer.",
 				Required:            true,
 				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the issuer's workloads can exchange tokens. Disabled, the users " +
-					"of its rules are disabled too, and the tokens they hold refused. Defaults to `true`.",
+				MarkdownDescription: "If `true`, the workloads of the issuer can get Cicada tokens. The default is " +
+					"`true`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(true),
 			},
 			"issuer_url": schema.StringAttribute{
-				MarkdownDescription: "The issuer url, as the `iss` claim of its tokens spells it, eg. " +
-					"`https://token.actions.githubusercontent.com`.",
+				MarkdownDescription: "The URL of the issuer, as the `iss` claim of its tokens shows it. For " +
+					"example `https://token.actions.githubusercontent.com`.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
 			"keys_source": schema.StringAttribute{
-				MarkdownDescription: "How the issuer's tokens are verified: `Discovery` (the default; " +
-					"`{issuer_url}/.well-known/openid-configuration` points to the key set, which GitHub " +
-					"Actions, GitLab and public clusters support), `JwksUri` (`keys` is the JWKS url), " +
-					"`Static` (`keys` is the JWKS json, for issuers the Cicada Core server cannot reach) or " +
-					"`TokenReview` (a Kubernetes cluster verifies its own tokens through its TokenReview " +
-					"API: no keys are stored, key rotation needs no update, and a token bound to a deleted " +
-					"pod is refused at once; see the `review_*` attributes).",
+				MarkdownDescription: "The source of the issuer keys: `Discovery` (the default), `JwksUri`, " +
+					"`Static`, or `TokenReview`. Refer to [Issuer " +
+					"keys](https://docs.mogh.tech/cicada/docs/setup/authentication#issuer-keys).",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Discovery"),
 				Validators: []validator.String{stringvalidator.OneOf(trustedIssuerKeySources...)},
 			},
 			"keys": schema.StringAttribute{
-				MarkdownDescription: "The JWKS url (`JwksUri`) or the JWKS json (`Static`). Not set for " +
-					"`Discovery` and `TokenReview`.",
-				Optional: true,
+				MarkdownDescription: "The JWKS URL for `JwksUri`, or the JWKS JSON for `Static`.",
+				Optional:            true,
 			},
 			"review_url": schema.StringAttribute{
-				MarkdownDescription: "The cluster api server url a `TokenReview` issuer's reviews go to, eg. " +
-					"`https://10.0.0.1:6443`, with `review_token` presented. Leave unset to review through " +
-					"`review_device` or `review_in_cluster` instead (exactly one of the three).",
+				MarkdownDescription: "For `TokenReview`, the URL of the Kubernetes API server, for example " +
+					"`https://10.0.0.1:6443`. Set one of `review_url`, `review_device`, or `review_in_cluster`. " +
+					"Refer to [Token review](https://docs.mogh.tech/cicada/docs/setup/authentication#token-review).",
 				Optional: true,
 			},
 			"review_ca": schema.StringAttribute{
-				MarkdownDescription: "The PEM bundle the api server's certificate is verified against, with " +
-					"`review_url`. Unset: the system roots. A bundle read with `file()` can keep its final line " +
-					"break: Cicada stores the bundle trimmed, and the state keeps the configured value.",
+				MarkdownDescription: "For `review_url`, the CA certificates (PEM) of the API server. The default " +
+					"is the CA certificates of the system.",
 				Optional: true,
 			},
 			"review_token": schema.StringAttribute{
-				MarkdownDescription: "The bearer credential of a reviewer service account bound to the " +
-					"`system:auth-delegator` cluster role, required with `review_url`. Stored encrypted under " +
-					"the app key (see `cicada_encryption_key`'s `app`; 409 until one is chosen) and never " +
-					"read back; an update sends it only when it changes (or with a new `review_url`, which " +
-					"requires it entered again). `review_token_wo` keeps it out of the Terraform state too.",
+				MarkdownDescription: "For `review_url`, the token of a service account with the " +
+					"`system:auth-delegator` cluster role. Cicada keeps it encrypted with the app key. The state " +
+					"contains the token, but `review_token_wo` keeps it out of the state.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
@@ -286,27 +262,23 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			"review_token_wo":         trustedIssuerReviewTokenWo,
 			"review_token_wo_version": trustedIssuerReviewTokenWoVersion,
 			"review_device": schema.StringAttribute{
-				MarkdownDescription: "The device (periphery) running in the cluster, by id (`dev_...`), whose " +
-					"own service account reviews the tokens of a `TokenReview` issuer: Cicada then stores no " +
-					"cluster credential and needs no reach to the api server. The periphery's service account " +
-					"needs the `system:auth-delegator` cluster role. Only an admin key can change the public " +
-					"keys or the `delete_after_disconnect_secs` of this device, or delete it (`403` for other " +
-					"keys).",
+				MarkdownDescription: "For `TokenReview`, the id of a device (`dev_...`) in the cluster. The " +
+					"service account of this device reviews the tokens. It must have the `system:auth-delegator` " +
+					"cluster role.",
 				Optional:   true,
 				Validators: []validator.String{deviceId},
 			},
 			"review_in_cluster": schema.BoolAttribute{
-				MarkdownDescription: "Review with the cluster Cicada itself runs in: its own mounted service " +
-					"account posts the reviews (it needs the `system:auth-delegator` cluster role), and no " +
-					"credential or CA is stored. For a `TokenReview` issuer deployed alongside Cicada, instead " +
-					"of `review_url` or `review_device`.",
+				MarkdownDescription: "For `TokenReview`, if `true`, the service account of Cicada reviews the " +
+					"tokens in the cluster of Cicada. It must have the `system:auth-delegator` cluster role. Refer " +
+					"to [In cluster](https://docs.mogh.tech/cicada/docs/delivery/kubernetes#in-cluster).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"audiences": schema.SetAttribute{
-				MarkdownDescription: "The audiences (`aud`) the tokens must carry, at least one: use one " +
-					"specific to this Cicada instance, eg. its url.",
+				MarkdownDescription: "The audiences (`aud`) that the tokens must have. Use an audience that " +
+					"identifies this Cicada, for example its URL.",
 				ElementType: types.StringType,
 				Required:    true,
 				Validators: []validator.Set{
@@ -315,68 +287,62 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 			"max_token_age_secs": schema.Int64Attribute{
-				MarkdownDescription: "Only accept tokens issued at most this many seconds ago. `0` (the " +
-					"default) accepts them until they expire.",
+				MarkdownDescription: "The maximum time in seconds after the issuer made the token. `0` (the " +
+					"default) sets no limit.",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"rules": schema.ListNestedAttribute{
-				MarkdownDescription: "The rules, tried in order (at most 64). A token acts as the user of " +
-					"the first enabled rule whose claims all match.",
+				MarkdownDescription: "The rules, in sequence (maximum 64). A token gets the user of the first " +
+					"active rule that agrees with its claims. Refer to [Rule " +
+					"matching](https://docs.mogh.tech/cicada/docs/setup/authentication#rule-matching).",
 				Optional:   true,
 				Validators: []validator.List{listvalidator.SizeAtMost(64)},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{
-							MarkdownDescription: "The rule id on the auth api, assigned at creation.",
+							MarkdownDescription: "The id of the rule in the auth API.",
 							Computed:            true,
 						},
 						"name": schema.StringAttribute{
-							MarkdownDescription: "The rule name, which its user is named after " +
-								"(`workload-{name}`). Unique within the issuer.",
+							MarkdownDescription: "The name of the rule. The name of its user is `workload-{name}`. " +
+								"Two rules of the issuer cannot have the same name.",
 							Required:   true,
 							Validators: []validator.String{noSurroundingSpace},
 						},
 						"enabled": schema.BoolAttribute{
-							MarkdownDescription: "Whether the rule matches. Disabled, its user is disabled " +
-								"(the tokens it holds are refused) and keeps no groups; enabled again, the " +
-								"same user works again. Defaults to `true`.",
-							Optional: true,
-							Computed: true,
-							Default:  booldefault.StaticBool(true),
+							MarkdownDescription: "If `true`, Cicada uses the rule. The default is `true`.",
+							Optional:            true,
+							Computed:            true,
+							Default:             booldefault.StaticBool(true),
 						},
 						"claims": schema.ListNestedAttribute{
-							MarkdownDescription: "The claims a token must carry (at least one), every one " +
-								"matching its pattern (`*` wildcards; a pattern of only `*` is refused). At " +
-								"least one claim must identify the workload (eg. `sub`, `repository` or " +
-								"`repository_id`): claims every accepted token has (`iss`, `aud`, `exp`, " +
-								"`iat`, `nbf`, `jti`) can narrow a rule down, but a rule of only these " +
-								"would accept every token of the issuer and is refused. Narrowing the claims " +
-								"only stops new exchanges: tokens already issued keep acting as the rule's " +
-								"user until they expire.",
+							MarkdownDescription: "The claims that a token must have, each with a pattern. One or " +
+								"more claims must identify the workload, for example `sub` or `repository`.",
 							Required:   true,
 							Validators: []validator.List{listvalidator.SizeAtLeast(1), workloadClaimsValidator{}},
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"claim": schema.StringAttribute{
-										MarkdownDescription: "The claim name; nested claims use a dotted path.",
-										Required:            true,
+										MarkdownDescription: "The name of the claim. A nested claim uses a path " +
+											"with dots.",
+										Required: true,
 										// The auth api trims it.
 										Validators: []validator.String{noSurroundingSpace},
 									},
 									"pattern": schema.StringAttribute{
-										MarkdownDescription: "The value to match, `*` matching any run of characters.",
-										Required:            true,
+										MarkdownDescription: "The pattern for the value of the claim. In the " +
+											"pattern, `*` is a wildcard.",
+										Required: true,
 									},
 								},
 							},
 						},
 						"groups": schema.SetAttribute{
-							MarkdownDescription: "The groups the rule's user has, and with them the access of " +
-								"their policies and read access to the environment and the filesystem named like " +
-								"each group.",
+							MarkdownDescription: "The groups of the user of the rule. The user gets the access of " +
+								"the policies of these groups.",
 							ElementType: types.StringType,
 							Optional:    true,
 							Computed:    true,
@@ -384,8 +350,8 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 							Validators:  principalGroupsValidators(),
 						},
 						"token_ttl_secs": schema.Int64Attribute{
-							MarkdownDescription: "The lifetime of the Cicada tokens issued to the rule's " +
-								"workloads, capped at the instance jwt lifetime. `0` (the default) uses it.",
+							MarkdownDescription: "The time in seconds that a Cicada token of the rule can " +
+								"authenticate. `0` (the default) uses the JWT time limit of Cicada.",
 							Optional:   true,
 							Computed:   true,
 							Default:    int64default.StaticInt64(0),

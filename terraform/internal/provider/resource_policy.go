@@ -78,69 +78,40 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada access policy. A policy grants its groups (of users and devices) " +
-			"capabilities named `area:verb` (`secret:read`, `file:move`, `provider:attach`), through " +
-			"`roles` (Cicada's built-in roles, or custom ones: `cicada_role`) and explicit `capabilities`, " +
-			"over typed scopes: the secret and environment " +
-			"capabilities apply to its `environments`, the file and filesystem capabilities to its " +
-			"`filesystems`, the encryption key capabilities to its `encryption_keys`, the provider " +
-			"capabilities to its `providers`, and the device, onboarding key, user and policy capabilities " +
-			"within its `managed_groups`; " +
-			"the global ones (creating environments, filesystems, keys and providers, " +
-			"`role:*`, `log:read`, ...) need no scope. A scope holds ids, or `[\"*\"]` alone for " +
-			"everything of its kind, current and future. `environments` also takes subtree entries " +
-			"(`\"<id>/*\"`): every environment below that one, current and future. Core refuses (403) a " +
-			"policy granting more than " +
-			"the caller holds, and a write on a policy whose `groups` do not all fall within the caller's " +
-			"`managed_groups`. A group already reads the " +
-			"environment whose `path` is its name and the filesystem of its name " +
-			"without a policy (implied group access, unless the Core config sets " +
-			"`disable_implied_group_access`, or `disable_user_implied_group_access` / " +
-			"`disable_device_implied_group_access` for users or devices alone): a policy grants more, and " +
-			"access to anything named otherwise.\n\n" +
-			"~> `secret:read` (the `reader` role and every role holding it) is a read grant on the secrets' " +
-			"**values**, not only their use in interpolation: the groups can read each secret through the " +
-			"secret reads, env file exports and the Vault compatible API. Implied group access reads the " +
-			"values too.",
+		MarkdownDescription: "A policy gives capabilities to groups of users and devices. The capabilities come " +
+			"from `roles` and `capabilities`, and apply to the scopes of the policy. Destroy deletes the policy. " +
+			"Refer to [Policies](https://docs.mogh.tech/cicada/docs/access-control#policies) and [Policies with " +
+			"Terraform](https://docs.mogh.tech/cicada/docs/integrations/terraform#policies).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The policy id (`policy_...`).",
+				MarkdownDescription: "The id of the policy (`policy_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the policy. Must be unique. At most 255 bytes, without " +
-					"control characters (line breaks, tabs, escapes).",
-				Required:   true,
-				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
+				MarkdownDescription: "The name of the policy. Two policies cannot have the same name.",
+				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the policy is active. Defaults to `true`.",
+				MarkdownDescription: "If `true`, the policy gives its access. The default is `true`.",
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "The groups this policy applies to, or `[\"*\"]` alone for everyone: every user and every device.",
-				ElementType:         types.StringType,
-				Optional:            true,
-				Computed:            true,
-				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          append(groupsValidators(), setvalidator.ValueStringsAre(plainGroupEntry{}), scopeAllAlone{every: "everyone", others: "groups"}),
+				MarkdownDescription: "The groups that get the access of the policy. `[\"*\"]` gives the access to " +
+					"all users and devices.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  append(groupsValidators(), setvalidator.ValueStringsAre(plainGroupEntry{}), scopeAllAlone{every: "everyone", others: "groups"}),
 			},
 			"roles": schema.SetAttribute{
-				MarkdownDescription: "The roles to grant: a built-in role by its name, a custom role " +
-					"(`cicada_role`) by its id (`roles = [\"writer\", cicada_role.release_manager.id]`). The " +
-					"built-in roles are `base` (search, the dashboard, and the archive overview), `reader` " +
-					"(`secret:read`, `file:read`), `editor` (adds the updates), `writer` (adds create, rename, " +
-					"move, archive and restore), `environment-manager`, `filesystem-manager`, `checkpoint-manager`, " +
-					"`data-manager` (`writer` and the three managers), `key-manager`, `provider-manager`, " +
-					"`device-manager`, `user-manager`, `auditor` and `manager` (every capability), as Cicada " +
-					"defines them unless " +
-					"overridden (`cicada_builtin_role`). A role's capabilities apply to the scopes of the policy, " +
-					"and an edit of the role reaches it. Not checked at plan time: Core refuses an unknown role, " +
-					"and a built-in role by its id (400). A custom role's id in capitals is refused at plan time: " +
-					"Core reports it back in lowercase.",
+				MarkdownDescription: "The roles of the policy: a built-in role by its name, or a `cicada_role` by " +
+					"its id. The capabilities of each role apply to the scopes of the policy. Refer to " +
+					"[Roles](https://docs.mogh.tech/cicada/docs/access-control#roles).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -151,21 +122,14 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				},
 			},
 			"role_names": schema.SetAttribute{
-				MarkdownDescription: "The current names of `roles` (a built-in role's is the role itself, a custom " +
-					"role's follows its renames). Read-only.",
-				ElementType: types.StringType,
-				Computed:    true,
+				MarkdownDescription: "The names of `roles`.",
+				ElementType:         types.StringType,
+				Computed:            true,
 			},
 			"capabilities": schema.SetAttribute{
-				MarkdownDescription: "Capabilities to grant besides the roles', named `area:verb` (eg. " +
-					"`secret:purge`) and checked at plan time against Cicada's capability catalog. Each " +
-					"applies to the scope of its kind, which the policy must hold (also checked at plan " +
-					"time): `secret:*` / `environment:*` / `mapping:*` the `environments`, `file:*` / " +
-					"`filesystem:*` the `filesystems`, `checkpoint:*` either, `encryption_key:*` the " +
-					"`encryption_keys`, `provider:*` the `providers`, `device:*` / `onboarding_key:*` / " +
-					"`user:*` / `policy:*` the `managed_groups`. The " +
-					"global ones (the creates of environments, filesystems, keys and providers, " +
-					"`role:*`, `log:read`, ...) need none.",
+				MarkdownDescription: "More capabilities of the policy, together with the capabilities of `roles`. " +
+					"Each capability applies to the scope of its kind. Refer to " +
+					"[Capabilities](https://docs.mogh.tech/cicada/docs/access-control/roles-and-capabilities#capabilities).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -173,24 +137,15 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators:  []validator.Set{setvalidator.ValueStringsAre(knownCapability{})},
 			},
 			"effective_capabilities": schema.SetAttribute{
-				MarkdownDescription: "What the policy grants: the capabilities of its `roles` and its " +
-					"`capabilities`, minus those whose scope the policy lacks (they reach nothing). Read-only, " +
-					"recomputed by Core on every update.",
+				MarkdownDescription: "The capabilities that the policy gives: the capabilities of `roles` and " +
+					"`capabilities` that have a scope on the policy.",
 				ElementType: types.StringType,
 				Computed:    true,
 			},
 			"environments": schema.SetAttribute{
-				MarkdownDescription: "The secret environments the environment scoped capabilities (`secret:*`, " +
-					"`environment:*`, `mapping:*`) apply to: ids (`env_...`, not paths), subtree entries " +
-					"(`\"<id>/*\"`), or `[\"*\"]` alone for every environment, current and future. An id " +
-					"covers that environment, and what it inherits from its ancestors comes along (granting " +
-					"`app/prod` reads `app`'s secrets through it). An id grants nothing below it: granting " +
-					"`app` does not reach `app/prod`. A subtree entry covers every environment below its " +
-					"environment, at any depth, current and future, but not the environment itself. List " +
-					"both to cover both (`environments = [cicada_environment.app.id, " +
-					"\"${cicada_environment.app.id}/*\"]`). Both follow the environment through renames and " +
-					"moves. Granting a subtree takes holding the capabilities over it, over a subtree above " +
-					"it, or over every environment (403 otherwise).",
+				MarkdownDescription: "The scope of the environment capabilities: environment ids, subtree entries " +
+					"(`\"<id>/*\"`), or `[\"*\"]` for all environments. Refer to [Environment subtree " +
+					"entries](https://docs.mogh.tech/cicada/docs/access-control#environment-subtree-entries).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -198,22 +153,10 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators:  environmentScopeValidators(),
 			},
 			"filesystems": schema.SetAttribute{
-				MarkdownDescription: "The filesystems the filesystem scoped capabilities (`file:*`, " +
-					"`filesystem:*`) apply to: ids (`fs_...`), path entries, or `[\"*\"]` alone for every " +
-					"filesystem, current and future. An id covers the whole filesystem. A path entry is a " +
-					"filesystem id followed by `/` and a path inside it: `\"<id>/<path>\"` covers the node at " +
-					"the path (a file, or a folder itself: its modes and settings, not its contents nor its name, which changes everything below it), and " +
-					"`\"<id>/<path>/*\"` everything below the folder at the path, at any depth, current and " +
-					"future, archived nodes included, but not the folder itself. List both to cover both. " +
-					"`filesystems = [\"${cicada_filesystem.tls.id}/certs/*\"]` next to a " +
-					"`cicada_filesystem_folder` syncing `certs/` reads that folder's files alone. The " +
-					"filesystem is held by id and the path by its text, which need not exist yet: a folder " +
-					"renamed or moved away leaves the entry, and one placed at the path takes it. Every " +
-					"`file:*` capability and the file side of the checkpoint capabilities apply through a " +
-					"path entry; `filesystem:*` stays per whole filesystem. Granting a path entry takes " +
-					"holding the capabilities on the filesystem, on the same entry, or on a folder entry " +
-					"above it (403 otherwise). `\"<id>/*\"` is refused (write the id), and so are a trailing " +
-					"slash and an empty, `.`, `..` or `*` component, all at plan time.",
+				MarkdownDescription: "The scope of the file and filesystem capabilities: filesystem ids, path " +
+					"entries (`\"<id>/<path>\"` or `\"<id>/<path>/*\"`), or `[\"*\"]` for all filesystems. Refer " +
+					"to [Filesystem path " +
+					"entries](https://docs.mogh.tech/cicada/docs/access-control#filesystem-path-entries).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -221,11 +164,8 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators:  filesystemScopeValidators(),
 			},
 			"encryption_keys": schema.SetAttribute{
-				MarkdownDescription: "The encryption keys the key scoped capabilities (`encryption_key:*`) " +
-					"apply to: ids (`enckey_...`), or `[\"*\"]` alone for every key, current and future. " +
-					"`encryption_key:wrap` is the WrapKey / UnwrapKey api (this Core as a KMS: other Cicada " +
-					"Cores wrap their keys under it), which a key serves while it holds the `kms` flag, set by " +
-					"an admin on the `cicada_encryption_key`; a grant on an unflagged key waits for the flag.",
+				MarkdownDescription: "The scope of the encryption key capabilities: key ids, or `[\"*\"]` for all " +
+					"keys. Refer to [Scopes](https://docs.mogh.tech/cicada/docs/access-control#scopes).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -233,8 +173,8 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators:  scopeValidators(encryptionKeyId, "every encryption key"),
 			},
 			"providers": schema.SetAttribute{
-				MarkdownDescription: "The providers the provider scoped capabilities (`provider:*`) apply to: " +
-					"ids (`prov_...`), or `[\"*\"]` alone for every provider, current and future.",
+				MarkdownDescription: "The scope of the provider capabilities: provider ids, or `[\"*\"]` for all " +
+					"providers. Refer to [Scopes](https://docs.mogh.tech/cicada/docs/access-control#scopes).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -242,15 +182,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Validators:  scopeValidators(cicadaProviderId, "every provider"),
 			},
 			"managed_groups": schema.SetAttribute{
-				MarkdownDescription: "The groups the device, onboarding key and user capabilities " +
-					"(`device:*`, `onboarding_key:*`, `user:*`) and the policy writes (`policy:create`, " +
-					"`policy:update`, `policy:delete`) apply within. Such a capability reaches a device, " +
-					"onboarding key or user whose groups all fall within these, never an admin; one of no " +
-					"group takes `[\"*\"]`. A policy write reaches the policies whose `groups` all fall within " +
-					"these; a policy for everyone (`groups = [\"*\"]`), or of no group, takes `[\"*\"]`. " +
-					"The role capabilities stay global. Group names, prefix entries (`\"<prefix>/*\"`: every " +
-					"group named `<prefix>/...`, current and future, not `<prefix>` itself), or `[\"*\"]` " +
-					"alone for every group.",
+				MarkdownDescription: "The scope of the device, onboarding key, user, and policy capabilities: " +
+					"group names, prefix entries (`\"<prefix>/*\"`), or `[\"*\"]` for all groups. Refer to [Group " +
+					"prefix entries](https://docs.mogh.tech/cicada/docs/access-control#group-prefix-entries).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,

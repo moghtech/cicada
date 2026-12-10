@@ -209,25 +209,26 @@ func TestWorkloadIdentityRoundTrip(t *testing.T) {
 
 // TestWorkloadIdentityDescriptions pins what the attribute descriptions
 // say about the workload identity and the auth mount: the admin rule
-// of `jwt_path` (a file on the Core host), the custody rule while keys
-// live on the provider, the kinds refusing it, the two logins the
-// mount serves, and the OvhKms service account on `credential_id` /
+// of `jwt_path` (a file on the Cicada host) and its link to the docs,
+// the kind of each companion and which of them `jwt_path` requires,
+// the defaults, and the OvhKms service account on `credential_id` /
 // `auth_endpoint`.
 func TestWorkloadIdentityDescriptions(t *testing.T) {
 	for _, c := range []struct {
 		r          resource.Resource
 		attr, says string
 	}{
-		{&providerResource{}, "jwt_path", "Setting or changing it needs an **admin** key"},
-		{&providerResource{}, "jwt_path", "cannot be combined with the inline credential parts (`credential`, `certificate`, `certificate_key`, or their twins), the credential file paths, `encryption_key` or `credential_id`"},
-		{&providerResource{}, "jwt_path", "Refused for `OvhKms` and `Git`"},
-		{&providerResource{}, "jwt_path", "Changing it needs `encryption_key:custody` on the encryption keys living on the provider"},
-		{&providerResource{}, "auth_mount", "AppRole login (with `credential_id`) or the JWT login (with `jwt_path`)"},
-		{&providerResource{}, "auth_mount", "`auth/approle` for AppRole, `auth/kubernetes` for a JWT"},
-		{&providerResource{}, "role", "`Vault` kind only, with `jwt_path`"},
-		{&providerResource{}, "role", "`encryption_key:custody` on the encryption keys living on the provider"},
-		{&providerResource{}, "federation_protocol", "Unset, `openid`"},
-		{&providerResource{}, "credential_id", "`OvhKms` kind (optional): the OAuth2 client id of a service account"},
+		{&providerResource{}, "jwt_path", "Only admins can set or change it."},
+		{&providerResource{}, "jwt_path", "For the `Vault`, `Barbican`, and `Cicada` kinds."},
+		{&providerResource{}, "jwt_path", "(https://docs.mogh.tech/cicada/docs/providers#credentials)"},
+		{&providerResource{}, "auth_mount", "The default is `auth/approle` for AppRole and `auth/kubernetes` for a JWT."},
+		{&providerResource{}, "role", "For the `Vault` kind only."},
+		{&providerResource{}, "role", "You must set it with `jwt_path`."},
+		{&providerResource{}, "federation_idp", "For the `Barbican` kind only."},
+		{&providerResource{}, "federation_idp", "You must set it with `jwt_path`."},
+		{&providerResource{}, "project_id", "You must set it with `jwt_path`."},
+		{&providerResource{}, "federation_protocol", "The default is `openid`."},
+		{&providerResource{}, "credential_id", "For `OvhKms`, the OAuth2 client id of a service account."},
 		{&providerResource{}, "auth_endpoint", "`https://www.ovh.com/auth/oauth2/token`"},
 	} {
 		attr := resourceSchemaOf(t, c.r).Attributes[c.attr]

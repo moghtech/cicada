@@ -199,6 +199,7 @@ The UI shows which keys are enrolled. When all keys in use are enrolled, set `re
 - Before you set `required`, make sure that all keys in use are enrolled. With `enrolled`, the first request of a key with the two signatures enrolls the key. With `required`, Cicada rejects with `400` a key that you add without its fingerprint.
 - `init_admin_signing_key` also accepts `<public key>.<fingerprint>`, and Cicada then makes the key enrolled. With `required`, Cicada rejects a key without the fingerprint at startup. Cicada then does not make the admin user or the key, and writes the cause to the log.
 - If a proxy removes the `X-API-PQ-PUBLIC-KEY` header, Cicada rejects the request with this error: `X-API-SIGNATURE is not a signature (64 bytes, base64): it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY`.
+- With the two signatures, the `X-API-SIGNATURE` and `X-API-PQ-PUBLIC-KEY` headers are approximately 7 KB together. A proxy in front of Cicada must accept these headers. A proxy with a limit of 8 KB or less for the request headers rejects the request, frequently with `431`.
 
 ## Content Security Policy
 

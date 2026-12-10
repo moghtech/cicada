@@ -327,17 +327,15 @@ func TestVaultRelocationWarning(t *testing.T) {
 		}
 	}
 
-	// The descriptions say what a change does.
-	for _, c := range []struct{ attr, says string }{
-		{"namespace", "relocates every encryption key"},
-		{"namespace", "reinterprets every secret mapping's `path`"},
-		{"kv_mount", "relocates every encryption key"},
-		{"kv_mount", "reinterprets every secret mapping's `path`"},
-		{"auth_mount", "`encryption_key:custody` on the encryption keys living on the provider"},
-	} {
-		attr := resourceSchemaOf(t, &providerResource{}).Attributes[c.attr]
-		if !strings.Contains(attr.GetMarkdownDescription(), c.says) {
-			t.Errorf("%s: description does not say %q", c.attr, c.says)
+	// The descriptions of the namespace and the KV mount say what a
+	// change does, and each Vault setting links to the docs.
+	for attr, relocates := range map[string]bool{"namespace": true, "kv_mount": true, "auth_mount": false} {
+		description := resourceSchemaOf(t, &providerResource{}).Attributes[attr].GetMarkdownDescription()
+		if strings.Contains(description, vaultRelocation) != relocates {
+			t.Errorf("%s: description says the relocation: %v, want %v", attr, !relocates, relocates)
+		}
+		if !strings.HasSuffix(description, vaultSettingsLink) {
+			t.Errorf("%s: description does not end with the link to the docs: %s", attr, description)
 		}
 	}
 }

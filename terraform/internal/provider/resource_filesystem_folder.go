@@ -52,80 +52,43 @@ func (r *filesystemFolderResource) Metadata(_ context.Context, req resource.Meta
 
 func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Bulk manage a filesystem folder's files from a local folder, replacing " +
-			"one `cicada_node` resource per file:\n\n" +
-			"```hcl\n" +
-			"resource \"cicada_filesystem_folder\" \"configs\" {\n" +
-			"  filesystem = cicada_filesystem.main.id\n" +
-			"  files = {\n" +
-			"    for f in fileset(\"${path.module}/configs\", \"**\") :\n" +
-			"    f => file(\"${path.module}/configs/${f}\")\n" +
-			"  }\n" +
-			"}\n" +
-			"```\n\n" +
-			"Each `files` entry is one file, keyed by its slash-joined path inside the target folder " +
-			"(`path`, default: the filesystem root); parent folders are created along the way. " +
-			"Applying only writes (and audit-logs) the files whose contents, permission or " +
-			"interpolation mode actually changed. Nodes in the folder but missing from `files` are " +
-			"left alone unless `delete_unlisted` is set — except a node in the way of a declared " +
-			"path under the other kind (a file where a folder is needed, or the reverse), which is " +
-			"archived and replaced either way. Destroying the resource deletes the declared files " +
-			"(Cicada archives on the first delete) and prunes the folders they implied when empty, " +
-			"never the target folder itself.\n\n" +
-			"File contents are UTF-8 text, stored un-interpolated: reference secrets with " +
-			"`[[SECRET_NAME]]` style placeholders (per the interpolation mode) rather than pasting " +
-			"values, and the contents end up in the Terraform state like any `cicada_node` data. " +
-			"The whole declaration travels in one request, so it must fit Cicada's 2 MiB request " +
-			"body limit — this resource is for trees of config-sized text files, not bulk data.\n\n" +
-			"Devices can write the same files over their mounts: the next apply reverts such edits " +
-			"(checkpointing keeps their history, per the filesystem's mode). Don't manage the same " +
-			"path with both this resource and a `cicada_node` resource — they will fight over the " +
-			"contents. When replacing existing `cicada_node` resources with this one, drop them " +
-			"from state rather than letting Terraform destroy them — a `removed` block with " +
-			"`destroy = false`, or `terraform state rm` — since Terraform orders an unrelated " +
-			"destroy against this resource's create however it likes.\n\n" +
-			"Filesystems sourced from a provider refuse the sync: their files change " +
-			"through the source.",
+		MarkdownDescription: "The files of a folder on a filesystem, from a local folder. Each entry of `files` is " +
+			"a file. Destroy deletes the files of the resource. The state contains the contents of the files. All " +
+			"files together must be less than 2 MiB. Refer to [Files and " +
+			"folders](https://docs.mogh.tech/cicada/docs/integrations/terraform#files-and-folders) and [Mirror " +
+			"local folder](https://docs.mogh.tech/cicada/docs/filesystems#mirror-local-folder).\n\n~> Do not use " +
+			"this resource and a `cicada_node` for the same file.",
 		Attributes: map[string]schema.Attribute{
 			"filesystem": schema.StringAttribute{
-				MarkdownDescription: "The filesystem id (`fs_...`) the folder lives on. Changing it " +
-					"replaces the resource.",
-				Required:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "The id of the filesystem (`fs_...`). A change replaces the resource.",
+				Required:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "The folder the files sync into, as a slash-joined path relative " +
-					"to the filesystem root, eg. `\"configs/app\"`. The folder (and its ancestors) is " +
-					"created when missing, and `delete_unlisted` never archives it. Defaults to `\"\"`, " +
-					"the filesystem root. Changing it replaces the resource.",
+				MarkdownDescription: "The path of the folder on the filesystem, for example `configs/app`. The " +
+					"default is the root of the filesystem. A change replaces the resource.",
 				Optional:      true,
 				Computed:      true,
 				Default:       stringdefault.StaticString(""),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"files": schema.MapAttribute{
-				MarkdownDescription: "The files the folder should hold: path inside the folder → " +
-					"contents, usually built with `fileset()` + `file()` as above. Every path " +
-					"component is held to the node name rule (no `.` / `..` / empty components, no " +
-					"surrounding whitespace, no control characters, no `*` alone, at most 255 bytes), and " +
-					"a path cannot double as a file and a folder of another. The path of a file in the " +
-					"filesystem, with `path` before it, can have a maximum of 4096 bytes.",
+				MarkdownDescription: "The files of the folder: the path of each file in the folder, and its " +
+					"contents. Use `fileset()` and `file()` to read a local folder.",
 				Required:    true,
 				ElementType: types.StringType,
 			},
 			"permissions": schema.MapAttribute{
-				MarkdownDescription: "Unix permission bits per path, in octal notation (3 or 4 digits, at " +
-					"most `7777`), eg. `{ \"run.sh\" = \"0755\" }`. Paths must also be in `files`. Files without an " +
-					"entry get (and are reset to) no perm, which tmpfs mounts deliver as `0600`.",
+				MarkdownDescription: "The Unix permissions of each path, in octal, for example `{ \"run.sh\" = " +
+					"\"0755\" }`. Each path must also be in `files`.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators:  []validator.Map{mapvalidator.ValueStringsAre(permValidator)},
 			},
 			"interpolation": schema.MapAttribute{
-				MarkdownDescription: "Secret interpolation mode per path: `Brackets` (`[[SECRET]]`), " +
-					"`CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. Paths must " +
-					"also be in `files`. Files without an entry get (and are reset to) `Inherit`, the " +
-					"filesystem's mode.",
+				MarkdownDescription: "The interpolation mode of each path: `Brackets`, `CurlyBrackets`, `EnvVar`, " +
+					"or `Disabled`. Each path must also be in `files`. The other files use the mode of the " +
+					"filesystem.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators: []validator.Map{
@@ -136,13 +99,8 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 				},
 			},
 			"delete_unlisted": schema.BoolAttribute{
-				MarkdownDescription: "Also delete nodes in the folder that are missing from `files`, " +
-					"making the declaration authoritative for the whole folder (topmost nodes are " +
-					"archived, subtrees along). Leave `false` (the default) when other nodes in the " +
-					"folder are managed elsewhere, eg. by `cicada_node` resources or by devices. " +
-					"Empty folders cannot be declared (`files` only names files), so a leftover " +
-					"*empty* folder never shows as drift in a plan — the next apply that changes " +
-					"anything archives it.",
+				MarkdownDescription: "If `true`, Cicada also deletes the nodes of the folder that are not in " +
+					"`files`. The default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),

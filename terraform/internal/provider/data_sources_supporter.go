@@ -31,21 +31,21 @@ func (d *supporterKeyDataSource) Metadata(_ context.Context, req datasource.Meta
 
 func (d *supporterKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "What Core says of its supporter key: whether one is stored, and the supporter it " +
-			"names (never the key itself). Takes no arguments, Cicada holds one key per Core. Admin only " +
-			"(the key's own request, `GetSupporterKeyInfo`; 403 otherwise).",
+		MarkdownDescription: "Reads the supporter key of Cicada: the supporter of the key, but not the key. This " +
+			"data source has no arguments. Refer to [Supporter " +
+			"badge](https://docs.mogh.tech/cicada/docs/integrations/terraform#supporter-badge).",
 		Attributes: map[string]schema.Attribute{
 			"id":     computedString("Always `" + supporterKeyId + "`."),
-			"source": computedString("Where the key in use comes from: `Stored` (set on the Supporter settings tab in the UI, or with `cicada_supporter_key`) or `None` (no key: the UI shows *Become a supporter*). Cicada has no config setting for the key, so never `Config`."),
-			"name":   computedString("The supporter's name, from the key. Null without a key."),
-			"tier":   computedString("`individual`, `organization` or `sponsor`. Null without a key."),
-			"since":  computedString("Supporter since, `YYYY-MM-DD`. Null without a key."),
-			"covers": computedString("The last release date the key covers, `YYYY-MM-DD`. Null without a key."),
-			"key_id": computedString("The id of the key (a UUID), from its payload. Null without a key."),
-			"root_key_id": computedString("The id of the Mogh root key which signed the key (hex). Null without a " +
-				"key."),
-			"problem": computedString("Why the key in use does not verify on Core, which then shows no badge for " +
-				"it. Null while it verifies, and without a key."),
+			"source": computedString("The source of the key: `Stored` (Cicada has a key) or `None` (no key)."),
+			"name":   computedString("The name of the supporter, or null without a key."),
+			"tier": computedString("The tier of the key: `individual`, `organization`, or `sponsor`. It is null " +
+				"without a key."),
+			"since":       computedString("The first date of the supporter (`YYYY-MM-DD`), or null."),
+			"covers":      computedString("The last release date that the key includes (`YYYY-MM-DD`), or null."),
+			"key_id":      computedString("The id of the key (UUID), or null."),
+			"root_key_id": computedString("The id of the Mogh root key that signed the key (hex), or null."),
+			"problem": computedString("The problem with the key, if the key is not correct. It is null for a " +
+				"correct key and without a key."),
 		},
 	}
 }
@@ -76,18 +76,17 @@ func (d *supporterBrandingDataSource) Metadata(_ context.Context, req datasource
 
 func (d *supporterBrandingDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "How the UI shows the badge of an organization's or sponsor's supporter key, as Core " +
-			"keeps it (the default while nothing is set). Takes no arguments, Cicada holds one branding per Core. " +
-			"Every user may read it: nothing in it is secret.",
+		MarkdownDescription: "Reads the branding of the supporter badge. This data source has no arguments. Refer " +
+			"to [Supporter badge](https://docs.mogh.tech/cicada/docs/integrations/terraform#supporter-badge).",
 		Attributes: map[string]schema.Attribute{
 			"id":             computedString("Always `" + supporterBrandingId + "`."),
-			"icon":           computedString("The icon shown in place of the heart: an image url, a path on the app, or a `data:` url holding the image. Null for the heart."),
-			"icon_width":     computedInt64("The width the icon is shown at, in pixels. Null: as wide as the image is at its height."),
-			"icon_height":    computedInt64("The height the icon is shown at, in pixels. Null: 20."),
-			"link":           computedString("Where a click on the badge leads. Null: the supporter page of mogh.tech."),
-			"replace_home":   computedBool("Whether icon and name take the place of the UI's home button."),
-			"hide_name":      computedBool("Whether the supporter's name is left out where the brand shows."),
-			"uppercase_name": computedBool("Whether the supporter's name is shown in capital letters."),
+			"icon":           computedString("The icon that replaces the heart, or null for the heart."),
+			"icon_width":     computedInt64("The width of the icon, in pixels, or null."),
+			"icon_height":    computedInt64("The height of the icon, in pixels, or null for `20`."),
+			"link":           computedString("The web address of the badge, or null for the supporter page of mogh.tech."),
+			"replace_home":   computedBool("If `true`, the icon and the name replace the home button."),
+			"hide_name":      computedBool("If `true`, the badge does not show the name of the supporter."),
+			"uppercase_name": computedBool("If `true`, the badge shows the name in capital letters."),
 		},
 	}
 }

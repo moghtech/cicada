@@ -55,86 +55,54 @@ func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 
 func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res *provider.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Manage [Cicada](https://docs.mogh.tech/cicada) filesystems, files, secrets, providers, " +
-			"policies, roles, devices, keys, users, login providers, trusted issuers and the supporter badge through the " +
-			"Cicada Core API.\n\n" +
-			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
-			"page) or a JWT. With `token_login`, the API key pair or the signing key authenticates one request " +
-			"only, which makes a short lived api token for the other requests. Every option can also be set " +
-			"through the environment: `CICADA_ADDRESS`, `CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, " +
-			"`CICADA_SIGNING_KEY`, `CICADA_REQUEST_TIMEOUT_SECS`, `CICADA_TOKEN_LOGIN` " +
-			"(an empty value in the provider block counts as unset). The kind of " +
-			"credential set in the provider block wins over the environment's other kinds (a `CICADA_JWT` in " +
-			"the environment does not replace a configured `api_key`, nor `CICADA_API_KEY` a configured " +
-			"`signing_key`); two kinds from the same place are refused.",
+		MarkdownDescription: "Use this provider to make, change, and delete Cicada resources with Terraform or " +
+			"OpenTofu. The provider authenticates with a signing key, an API key, or a JWT. If you do not set an " +
+			"attribute, the provider uses its environment variable. Refer to [Terraform " +
+			"provider](https://docs.mogh.tech/cicada/docs/integrations/terraform).",
 		Attributes: map[string]schema.Attribute{
 			"address": schema.StringAttribute{
-				MarkdownDescription: "Base address of Cicada Core, eg. `https://cicada.example.com`: an `http(s)` " +
-					"url, without a query or a fragment (a path prefix is fine when a proxy strips it). With a " +
-					"`signing_key`, requests are signed for its host. A `user:password@` in it is sent as " +
-					"`Authorization: Basic`, for a proxy in front of Core which asks for it (Core passes it over next " +
-					"to an api key or a signature), never with a `jwt`, which is sent as that header itself. A redirect " +
-					"is reported, never followed. Env: `CICADA_ADDRESS`.",
+				MarkdownDescription: "The address of Cicada, for example `https://cicada.example.com`. A " +
+					"`user:password@` in the address goes to a proxy as `Authorization: Basic`. The environment " +
+					"variable is `CICADA_ADDRESS`.",
 				Optional: true,
 			},
 			"api_key": schema.StringAttribute{
-				MarkdownDescription: "API key (`X-Api-Key`). Env: `CICADA_API_KEY`.",
+				MarkdownDescription: "The key of an API key. The environment variable is `CICADA_API_KEY`.",
 				Optional:            true,
 				Sensitive:           true,
 			},
 			"api_secret": schema.StringAttribute{
-				MarkdownDescription: "API secret (`X-Api-Secret`). Env: `CICADA_API_SECRET`.",
+				MarkdownDescription: "The secret of an API key. The environment variable is `CICADA_API_SECRET`.",
 				Optional:            true,
 				Sensitive:           true,
 			},
 			"jwt": schema.StringAttribute{
-				MarkdownDescription: "JWT to use instead of an API key pair (not together with one). Env: " +
-					"`CICADA_JWT`, which is ignored while `api_key` / `api_secret` are set (non-empty) in the provider block. " +
-					"With `jwt` authentication, Core refuses some writes unless the login is recent: devices and their " +
-					"keys, onboarding keys, admin users, users with a password, and a change that enables a credential " +
-					"or makes its source IP whitelist larger. A token from a workload identity (for example a token " +
-					"exchange in CI) cannot do these writes at all.",
+				MarkdownDescription: "A JWT to authenticate without a key. For some changes, Cicada accepts only a " +
+					"new login. The environment variable is `CICADA_JWT`.",
 				Optional:  true,
 				Sensitive: true,
 			},
 			"signing_key": schema.StringAttribute{
-				MarkdownDescription: "Private key of a signing key (Ed25519 pkcs8, PEM or base64 der), as shown once " +
-					"when the key is created on the profile page, or of the key pair you generated " +
-					"(`openssl genpkey -algorithm ed25519`, registering its public key, best as its registration " +
-					"string `<public key>.<fingerprint>`: see the provider's README). Each request is signed with it (the " +
-					"key itself is never sent) for the host of `address`, which has to be one Core is configured " +
-					"with (its `host`, or one of its `extra_hosts`), and the clock of the machine running Terraform " +
-					"must be within Core's tolerance (10 seconds by default, `signed_request_timestamp_tolerance_ms`) " +
-					"of Core's. With `token_login`, only the request that makes the api token is signed. Each " +
-					"signed request carries two signatures, Ed25519 and post-quantum ML-DSA-65 " +
-					"(whose key is derived from the private key). Not together with an API " +
-					"key pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
+				MarkdownDescription: "The private key of a signing key, in PEM or base64 DER. The host of " +
+					"`address` must be a host that Cicada knows. The clock of this computer must agree with the " +
+					"clock of Cicada. The environment variable is `CICADA_SIGNING_KEY`. Refer to [Signing " +
+					"keys](https://docs.mogh.tech/cicada/docs/integrations/api#signing-keys).",
 				Optional:  true,
 				Sensitive: true,
 			},
 			"request_timeout_secs": schema.Int64Attribute{
-				MarkdownDescription: "How long a request to Core may take, its response included, in seconds " +
-					"(`0` counts as unset). Defaults to 60. Core answers some writes only after long inline work, " +
-					"so raise it for big repositories or many records: creating a sourced `cicada_filesystem` or " +
-					"changing its source (a clone and a full sync), updating a `cicada_provider`'s endpoint or " +
-					"credential (which resyncs every filesystem it sources), and changing a filesystem's or an " +
-					"environment's `encryption_key` (which rotates every file or secret under it). A request " +
-					"that times out may still complete in Core: a create then leaves a record Terraform did not " +
-					"record, which the next apply's create collides with (`409`), so import it. " +
-					"Env: `CICADA_REQUEST_TIMEOUT_SECS`.",
+				MarkdownDescription: "The maximum time for a request, in seconds. The default is `60`. Increase it " +
+					"for a large sync or a key rotation. If a request to make a record stops at this limit, Cicada " +
+					"can continue to make the record. Then import the record. The environment variable is " +
+					"`CICADA_REQUEST_TIMEOUT_SECS`.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"token_login": schema.BoolAttribute{
-				MarkdownDescription: "Whether the API key pair or the signing key makes a short lived api token, " +
-					"which then authenticates the other requests (`X-Api-Token`). Defaults to `false`: each request " +
-					"carries the API key pair, or is signed. With `true`, the key authenticates one request for each " +
-					"token: the API secret crosses the network one time, and the signing key signs one request. " +
-					"The provider makes a new token before the current one expires (after 14 minutes), and revokes " +
-					"its token when Terraform stops it. The profile page lists the tokens as `Terraform provider`. " +
-					"Turn it on over slow connections and for big workspaces, where the signatures of each request " +
-					"add up, and with an API key pair, to keep its secret off the other requests. No effect with " +
-					"a `jwt`. Env: `CICADA_TOKEN_LOGIN` (`true` or `false`).",
+				MarkdownDescription: "If `true`, the provider uses the key for one request only. This request gets " +
+					"a short-lived API token for the other requests. The default is `false`. The environment " +
+					"variable is `CICADA_TOKEN_LOGIN`. Refer to " +
+					"[Authentication](https://docs.mogh.tech/cicada/docs/integrations/terraform#authentication).",
 				Optional: true,
 			},
 		},

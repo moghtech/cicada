@@ -101,43 +101,32 @@ func (r *roleResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A custom role: a named set of capabilities (`area:verb`), which a `cicada_policy` grants by " +
-			"the role's `id` next to the built-in roles it grants by name (`roles = [\"writer\", " +
-			"cicada_role.release_manager.id]`). The capabilities apply to the scopes of each policy granting the " +
-			"role, like the policy's own `capabilities`: one whose scope a policy lacks reaches nothing there. " +
-			"Creating a role grants nothing. Editing it reaches every policy granting it, so Core refuses (403) an " +
-			"update adding a capability the caller does not hold over the scopes of each such policy, and any " +
-			"update (a narrowing one included) unless the caller's `policy:update` reaches each such policy (its " +
-			"`groups` all within the caller's `managed_groups`). Destroying " +
-			"deletes the role permanently, which Core refuses (409) while a policy grants it: Terraform updates or " +
-			"destroys the `cicada_policy` resources referencing it first. Cicada's built-in roles are overridden " +
-			"with `cicada_builtin_role` instead.",
+		MarkdownDescription: "A custom role: a set of capabilities. A `cicada_policy` gives the role by its `id`. " +
+			"Destroy deletes the role. Cicada does not delete a role that a policy gives. Refer to [Custom " +
+			"roles](https://docs.mogh.tech/cicada/docs/access-control#custom-roles) and [Roles with " +
+			"Terraform](https://docs.mogh.tech/cicada/docs/integrations/terraform#roles).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The role id (`role_...`): what a `cicada_policy` grants the role by, in its `roles`.",
+				MarkdownDescription: "The id of the role (`role_...`). A `cicada_policy` gives the role by this id.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the role. Unique among roles, and none of the built-in roles' " +
-					"(`reader`, `writer`, `manager`, ...: Core refuses those with 400). At most 255 bytes, without " +
-					"control characters (line breaks, tabs, escapes). A rename keeps the policies granting the role, " +
-					"which grant it by id.",
+				MarkdownDescription: "The name of the role. Two roles cannot have the same name. The name of a " +
+					"built-in role is not possible.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "What the role is for. Defaults to `\"\"`.",
+				MarkdownDescription: "The description of the role. The default is `\"\"`.",
 				Optional:            true,
 				Computed:            true,
 				Default:             stringdefault.StaticString(""),
 			},
 			"capabilities": schema.SetAttribute{
-				MarkdownDescription: "The capabilities the role holds, named `area:verb` (eg. `secret:purge`) and " +
-					"checked at plan time against Cicada's capability catalog. Each applies to the scope of its kind " +
-					"on every policy granting the role (`secret:*` its `environments`, `file:*` its `filesystems`, " +
-					"see `cicada_policy`), and reaches nothing on a policy without one. A role holds capabilities " +
-					"alone, never other roles. Defaults to `[]`.",
+				MarkdownDescription: "The capabilities of the role, for example `secret:purge`. Each capability " +
+					"applies to the scope of its kind on the policy. The default is `[]`. Refer to " +
+					"[Capabilities](https://docs.mogh.tech/cicada/docs/access-control/roles-and-capabilities#capabilities).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -145,10 +134,9 @@ func (r *roleResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators:  roleCapabilities(),
 			},
 			"policies": schema.SetAttribute{
-				MarkdownDescription: "The ids of the policies granting the role (`policy_...`), Terraform's or not. " +
-					"Read-only: a policy granting the role changes it, so the state follows on the next refresh.",
-				ElementType: types.StringType,
-				Computed:    true,
+				MarkdownDescription: "The ids of the policies that give the role (`policy_...`).",
+				ElementType:         types.StringType,
+				Computed:            true,
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -297,46 +285,34 @@ func (r *builtinRoleResource) Metadata(_ context.Context, req resource.MetadataR
 
 func (r *builtinRoleResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Overrides one of Cicada's built-in roles (`base`, `reader`, `editor`, `writer`, " +
-			"`environment-manager`, `filesystem-manager`, `checkpoint-manager`, `data-manager`, `key-manager`, " +
-			"`provider-manager`, `device-manager`, `user-manager`, `auditor`, `manager`): its `description` " +
-			"and `capabilities`, which reach every policy " +
-			"granting the role by name. Every built-in role exists already, so creating the resource adopts the role " +
-			"and applies the configured attributes, and an attribute left out keeps the role's current value.\n\n" +
-			"While the resource manages the role, Core no longer keeps it at its built-in definition (`auto_update` " +
-			"is `false`), so a Cicada upgrade changing the definition leaves the role as configured. Destroying the " +
-			"resource resets the role to Cicada's definition and turns `auto_update` back on: to stop managing it and " +
-			"keep the override, drop it from the state instead (a `removed` block with `destroy = false`). Core " +
-			"refuses (403) an override or a reset adding a capability the caller does not hold over the scopes of " +
-			"each policy granting the role, and any override or reset unless the caller's `policy:update` " +
-			"reaches each policy granting the role. Import by name or id.",
+		MarkdownDescription: "Changes the description and the capabilities of a built-in role. A new Cicada " +
+			"version does not change the role while this resource controls it. Destroy sets the role to its " +
+			"built-in values again. Import by name or id. Refer to [Built-in " +
+			"roles](https://docs.mogh.tech/cicada/docs/access-control#built-in-roles).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The role id (`role_...`). Policies grant a built-in role by its `name`: Core " +
-					"refuses (400) one granted by this id.",
+				MarkdownDescription: "The id of the role (`role_...`). A policy gives a built-in role by its " +
+					"`name`, not by this id.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The built-in role to override, by name (eg. `reader`). Checked when applied, " +
-					"against the built-in roles Core knows. Changing it replaces the resource: the previous role is " +
-					"reset, the new one overridden.",
+				MarkdownDescription: "The name of the built-in role, for example `reader`. A change replaces the " +
+					"resource.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{noSurroundingSpace},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "What the role is for. Left out, the role keeps its current description (Cicada's, " +
-					"unless edited before)." + keptWhenRemoved,
-				Optional:      true,
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The description of the role." + keptWhenRemoved,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"capabilities": schema.SetAttribute{
-				MarkdownDescription: "Every capability the role holds, replacing the ones of its definition (where the " +
-					"roles it builds on are flattened in), named `area:verb` and checked at plan time against Cicada's " +
-					"capability catalog. Each applies to the scope of its kind on every policy granting the role. Left " +
-					"out, the role keeps the capabilities it holds." + keptWhenRemoved,
+				MarkdownDescription: "The capabilities of the role. They replace the built-in capabilities." +
+					keptWhenRemoved + " Refer to " +
+					"[Capabilities](https://docs.mogh.tech/cicada/docs/access-control/roles-and-capabilities#capabilities).",
 				ElementType:   types.StringType,
 				Optional:      true,
 				Computed:      true,
@@ -344,10 +320,8 @@ func (r *builtinRoleResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Validators:    roleCapabilities(),
 			},
 			"auto_update": schema.BoolAttribute{
-				MarkdownDescription: "Whether Core keeps the role at its built-in definition, resetting it at startup: " +
-					"`false` while the resource manages the role. A reset outside Terraform (the role's page in the " +
-					"UI) turns it on, as the import of a role not overridden yet finds it, and the next plan turns it " +
-					"off again: the configured attributes applied anew, the rest kept as they are then.",
+				MarkdownDescription: "If `true`, Cicada keeps the role at its built-in values. It is `false` while " +
+					"this resource controls the role.",
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},

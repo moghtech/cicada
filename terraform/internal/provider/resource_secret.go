@@ -88,61 +88,52 @@ func (r *secretResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada secret. Secrets live in an environment and are interpolated into file " +
-			"contents by name, eg. `[[SECRET_NAME]]`. A secret name must be unique within its environment.",
+		MarkdownDescription: "A secret in an environment. A file gets the value of a secret through a placeholder, " +
+			"for example `[[SECRET_NAME]]`. Two secrets in an environment cannot have the same name. Destroy " +
+			"archives the secret. Refer to [Environments and " +
+			"secrets](https://docs.mogh.tech/cicada/docs/environments) and [Secrets and env " +
+			"files](https://docs.mogh.tech/cicada/docs/integrations/terraform#secrets-and-env-files).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The secret id (`secret_...`).",
+				MarkdownDescription: "The id of the secret (`secret_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret, as used in interpolation placeholders. At most 1024 bytes.",
+				MarkdownDescription: "The name of the secret, for the placeholders. Maximum 1024 bytes.",
 				Required:            true,
 				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxSecretNameBytes), secretNameRules},
 			},
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +
-					"`cicada_environment` resource or data source (paths are not accepted here). " +
-					"Changing it moves the secret into the other environment in place.",
+				MarkdownDescription: "The id of the environment (`env_...`). A change moves the secret to the new " +
+					"environment.",
 				Required:   true,
 				Validators: []validator.String{environmentId},
 			},
 			"environment_name": schema.StringAttribute{
-				MarkdownDescription: "The path of the environment the secret belongs to (`app/prod`: " +
-					"ancestor names joined by `/`). Read-only; may be null until the next refresh after " +
-					"a create, and follows a rename / reparent of the environment on refresh. Unknown in " +
-					"the plan of any update of the secret, since the environment may be renamed in the same apply.",
-				Computed: true,
+				MarkdownDescription: "The path of the environment, for example `app/prod`.",
+				Computed:            true,
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "An optional description.",
+				MarkdownDescription: "The description of the secret.",
 				Optional:            true,
 				Computed:            true,
 				Default:             stringdefault.StaticString(""),
 			},
 			"data": schema.StringAttribute{
-				MarkdownDescription: "The secret value. When omitted, the value is not managed by Terraform: " +
-					"it can be set / changed in Cicada without causing a diff, and removing this attribute " +
-					"later leaves the stored value in place. A refresh then never reads the value (it takes " +
-					"`secret:list`, and passes while the value's encryption key awaits initialization). When " +
-					"set, a refresh reads it (`secret:read`), and fails while the key awaits initialization.",
+				MarkdownDescription: "The value of the secret. Without a value, Terraform does not control the " +
+					"value.",
 				Optional:  true,
 				Sensitive: true,
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Encryption key id (`enckey_...`) the secret data is wrapped under. " +
-					"Read-only: the key is environment-wide and set on the environment. Unknown in the plan " +
-					"of any update of the secret, since the environment's key may rotate in the same apply.",
+				MarkdownDescription: "The id of the encryption key (`enckey_...`) of the secret. The environment " +
+					"sets this key.",
 				Computed: true,
 			},
-			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
-				"that the secret keeps. When Cicada writes a checkpoint of the secret, it keeps only this number " +
-				"of the newest checkpoints without a name and deletes the others." + checkpointRetentionRules +
-				" Without a value, the secret uses the value of its environment. If the environment has no " +
-				"value, the secret uses the Cicada default (`default_checkpoint_retention`, `10` if not set). " +
-				"If you remove the attribute from the configuration, the secret uses the value of its " +
-				"environment again." + retentionCapability("secret:update", "on the secret's environment")),
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name that " +
+				"the secret keeps. Without a value, the secret uses the value of its environment." +
+				checkpointRetentionRules),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},

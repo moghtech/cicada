@@ -347,18 +347,11 @@ func TestCheckpointRetentionUpdateBody(t *testing.T) {
 	}
 }
 
-// TestCheckpointRetentionNamesItsCapabilities checks every
-// `checkpoint_retention` says what a change takes (decision C-B-4):
-// `0` the resource's update capability, any other value or the
-// removal `checkpoint:delete` where Core checks the native delete of
-// the target's checkpoints.
-func TestCheckpointRetentionNamesItsCapabilities(t *testing.T) {
-	for typeName, want := range map[string][2]string{
-		"cicada_secret":      {"`secret:update`", "`checkpoint:delete` on the secret's environment"},
-		"cicada_environment": {"`environment:update`", "`checkpoint:delete` on the environment"},
-		"cicada_node":        {"`file:update`", "`checkpoint:delete` on the node's path"},
-		"cicada_filesystem":  {"`filesystem:update`", "`checkpoint:delete` on the whole filesystem"},
-	} {
+// TestCheckpointRetentionDescriptions checks every
+// `checkpoint_retention` ends with the retention rules, whose link
+// leads to the docs: they say what a change takes (decision C-B-4).
+func TestCheckpointRetentionDescriptions(t *testing.T) {
+	for _, typeName := range []string{"cicada_secret", "cicada_environment", "cicada_node", "cicada_filesystem"} {
 		var r resource.Resource
 		for _, c := range retentionCases() {
 			if c.typeName == typeName {
@@ -369,10 +362,8 @@ func TestCheckpointRetentionNamesItsCapabilities(t *testing.T) {
 			t.Fatalf("no retention case for %s", typeName)
 		}
 		description := resourceSchemaOf(t, r).Attributes["checkpoint_retention"].GetMarkdownDescription()
-		for _, text := range want {
-			if !strings.Contains(description, text) {
-				t.Errorf("%s: the description does not name %s: %s", typeName, text, description)
-			}
+		if !strings.HasSuffix(description, checkpointRetentionRules) {
+			t.Errorf("%s: the description does not end with the retention rules: %s", typeName, description)
 		}
 	}
 }

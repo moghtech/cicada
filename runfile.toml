@@ -69,3 +69,43 @@ cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --te
 alias = "e2es"
 description = "runs the Docker Swarm module of the end to end suite against a two-node swarm in docker"
 cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --test swarm -- --ignored --test-threads=1"
+
+[release-terraform-provider]
+alias = "rtp"
+description = "releases the Terraform provider: tests terraform/ at HEAD, checks its docs, then pushes it to the public mirror github.com/moghtech/terraform-provider-cicada with the tag v<version>, which starts the signed release there. The version is cicada_client's, or VERSION=x.y.z"
+cmd = '''
+set -e
+version=${VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' client/rs/Cargo.toml | head -n 1)}
+mirror=${MIRROR:-https://github.com/moghtech/terraform-provider-cicada.git}
+tag="v$version"
+if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "Not a semantic version: '$version'" >&2
+  exit 1
+fi
+if [ -n "$(git status --porcelain -- terraform)" ]; then
+  echo "terraform/ has uncommitted changes. The release takes HEAD: commit them first." >&2
+  exit 1
+fi
+found=0
+git ls-remote --exit-code --tags "$mirror" "refs/tags/$tag" >/dev/null || found=$?
+case $found in
+  0) echo "$tag is already released. A published version is permanent: set VERSION to a new one." >&2; exit 1 ;;
+  2) ;;
+  *) echo "Cannot read the mirror $mirror" >&2; exit 1 ;;
+esac
+(
+  cd terraform
+  go vet ./...
+  go test ./...
+  go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@v0.25.0 generate --provider-name cicada --rendered-provider-name Cicada >/dev/null
+)
+if [ -n "$(git status --porcelain -- terraform)" ]; then
+  echo "terraform/docs is out of date. Review and commit the regenerated docs, then run again." >&2
+  exit 1
+fi
+echo "Splitting terraform/ at $(git log -1 --format='%h %s')"
+split=$(git subtree split -q --prefix=terraform HEAD)
+git push "$mirror" "$split:refs/heads/main"
+git push "$mirror" "$split:refs/tags/$tag"
+echo "Pushed $tag ($split). The release runs at https://github.com/moghtech/terraform-provider-cicada/actions"
+'''

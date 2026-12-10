@@ -85,36 +85,38 @@ func (r *nodeResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A file or folder on a Cicada filesystem.\n\n" +
-			"Nodes are addressed by inode number within a filesystem. The filesystem root is inode `1`. " +
-			"Reference a parent folder with `parent = cicada_node.folder.inode`.\n\n" +
-			"~> Destroying a folder recursively deletes everything inside it.",
+		MarkdownDescription: "A file or a folder on a filesystem of Cicada. Each node has an inode number on its " +
+			"filesystem, and the root folder is inode `1`. For a node in a folder, set `parent = " +
+			"cicada_node.<folder>.inode`. Destroy archives the node. Refer to [Files and " +
+			"folders](https://docs.mogh.tech/cicada/docs/integrations/terraform#files-and-folders).\n\n~> Destroy " +
+			"of a folder also deletes all nodes in the folder.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The node id (`node_...`).",
+				MarkdownDescription: "The id of the node (`node_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"filesystem": schema.StringAttribute{
-				MarkdownDescription: "The filesystem id (`fs_...`) the node belongs to.",
+				MarkdownDescription: "The id of the filesystem (`fs_...`) of the node.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{filesystemId},
 			},
 			"parent": schema.Int64Attribute{
-				MarkdownDescription: "The inode number of the parent folder. Defaults to `1` (the filesystem root).",
+				MarkdownDescription: "The inode number of the parent folder. The default is `1`, the root folder.",
 				Optional:            true,
 				Computed:            true,
 				Default:             int64default.StaticInt64(1),
 				Validators:          []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The file / folder name. Must be unique within the parent folder. At most 255 bytes.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), nodeNameRules},
+				MarkdownDescription: "The name of the file or folder. Two nodes in the same folder cannot have the " +
+					"same name.",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), nodeNameRules},
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`File` or `Folder`. Defaults to `Folder`.",
+				MarkdownDescription: "The kind of the node: `File` or `Folder`. The default is `Folder`.",
 				Optional:            true,
 				Computed:            true,
 				Default:             stringdefault.StaticString("Folder"),
@@ -122,11 +124,8 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators:          []validator.String{stringvalidator.OneOf(nodeKinds...)},
 			},
 			"perm": schema.StringAttribute{
-				MarkdownDescription: "Unix permission bits in octal notation, eg. `\"0644\"` " +
-					"(HCL numbers have no octal form, so a bare `0644` would be decimal): 3 or 4 digits, " +
-					"at most `7777` (the permission bits with setuid / setgid / sticky; Cicada refuses more). " +
-					"Without one, tmpfs mounts deliver folders `0700` and files `0600`, private to the " +
-					"mount's owner." + keptWhenRemoved,
+				MarkdownDescription: "The Unix permissions in octal, as a string, for example `\"0644\"`." +
+					keptWhenRemoved,
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.String{
@@ -136,56 +135,46 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators: []validator.String{permValidator},
 			},
 			"checkpointing": schema.StringAttribute{
-				MarkdownDescription: "Checkpointing mode: `Inherit` (from the filesystem, default), `Enabled` or `Disabled`." +
-					keptWhenRemoved,
+				MarkdownDescription: "The checkpoint mode: `Inherit` (the default), `Enabled`, or `Disabled`. " +
+					"`Inherit` uses the mode of the filesystem." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(checkpointingModes...)},
 			},
-			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
-				"that the file keeps. On a folder, the value of the files below it that have no value. When " +
-				"Cicada writes a checkpoint of the file, it keeps only this number of the newest checkpoints " +
-				"without a name and deletes the others." + checkpointRetentionRules + " Without a value, the " +
-				"node uses the value of the nearest folder above it that has a value. If no folder has a " +
-				"value, the node uses the value of the filesystem. If the filesystem has no value, the node " +
-				"uses the Cicada default (`default_checkpoint_retention`, `10` if not set). If you remove the " +
-				"attribute from the configuration, the node uses the value of the folders or the filesystem again." +
-				retentionCapability("file:update", "on the node's path (a folder's: on it and everything below it)")),
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name that " +
+				"the file keeps. On a folder, the value for the files in the folder that have no value. Without a " +
+				"value, the node uses the value of the folders above it or of the filesystem." +
+				checkpointRetentionRules),
 			"interpolation": schema.StringAttribute{
-				MarkdownDescription: "Secret interpolation mode (files only): `Inherit` (from the filesystem, default), " +
-					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`." +
-					keptWhenRemoved,
+				MarkdownDescription: "For a file only. The interpolation mode: `Inherit` (the default), `Brackets` " +
+					"(`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`), or `Disabled`. " +
+					"`Inherit` uses the mode of the filesystem." + keptWhenRemoved + " Refer to [Interpolation " +
+					"modes](https://docs.mogh.tech/cicada/docs/filesystems#interpolation-modes).",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(interpolationModes...)},
 			},
 			"data": schema.StringAttribute{
-				MarkdownDescription: "File contents (files only), stored un-interpolated. " +
-					"Use `[[SECRET_NAME]]` style placeholders (per the interpolation mode) to reference secrets. " +
-					"When omitted, the contents are not managed by Terraform (eg. files written by devices), " +
-					"and removing this attribute later leaves the stored contents in place. A refresh then never " +
-					"reads the contents (it takes `file:list`, and passes while the file's encryption key awaits " +
-					"initialization). When set, a refresh reads them (`file:read`), and fails while the key awaits " +
-					"initialization.",
+				MarkdownDescription: "For a file only. The contents of the file, without interpolation. Use " +
+					"placeholders, for example `[[SECRET_NAME]]`, for secrets. Without a value, Terraform does not " +
+					"control the contents.",
 				Optional: true,
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Encryption key id (`enckey_...`) the node data is encrypted under. " +
-					"Read-only: the in-use key is filesystem-wide, managed on the `cicada_filesystem` " +
-					"(changing it there rotates every file). Unknown in the plan of any update of the node, " +
-					"since the filesystem's key may rotate in the same apply.",
+				MarkdownDescription: "The id of the encryption key (`enckey_...`) of the data. The " +
+					"`cicada_filesystem` sets this key for all files.",
 				Computed: true,
 			},
 			"synced_oid": schema.StringAttribute{
-				MarkdownDescription: "The git blob this node's data was synced from, when the filesystem " +
-					"is sourced from a `Git` provider. Null on hand-managed nodes.",
+				MarkdownDescription: "For a filesystem with a `Git` source, the git blob of the data. For other " +
+					"filesystems, it is null.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"inode": schema.Int64Attribute{
-				MarkdownDescription: "The inode number of the node within its filesystem.",
+				MarkdownDescription: "The inode number of the node on its filesystem.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},

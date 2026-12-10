@@ -51,46 +51,28 @@ func (r *environmentEnvFileResource) Metadata(_ context.Context, req resource.Me
 
 func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Bulk manage an environment's local secrets from a `.env` file, typically a " +
-			"gitignored file next to the configuration: `env_file = file(\"${path.module}/.env\")`.\n\n" +
-			"Each `NAME=value` line is one secret; `#` comment lines directly above it are its description. " +
-			"Applying only writes (and audit-logs) the secrets whose value or description actually changed. " +
-			"Secrets in the environment but missing from the file are left alone unless `delete_unlisted` is " +
-			"set. Destroying the resource deletes the secrets named in the file (Cicada archives on the " +
-			"first delete).\n\n" +
-			"Only the environment's own secrets are in scope: the resource reads the environment " +
-			"`local_only`, so entries inherited from parent environments (or resolved through secret " +
-			"mappings) are never part of it, and `delete_unlisted` never touches them.\n\n" +
-			"The secret values end up in the Terraform state, like any secret-holding resource: protect the " +
-			"state accordingly. Don't manage the same secret name with both this resource and a " +
-			"`cicada_secret` resource — they will fight over the value.\n\n" +
-			"When replacing existing `cicada_secret` resources with this one, drop them from state rather " +
-			"than letting Terraform destroy them — a `removed` block with `destroy = false`, or " +
-			"`terraform state rm`. Terraform orders an unrelated destroy against this resource's create " +
-			"however it likes, so a destroy landing after the file is written deletes the very secret the " +
-			"file just wrote.",
+		MarkdownDescription: "The secrets of an environment, from the text of a `.env` file. Each `NAME=value` " +
+			"line is a secret, and the `#` comment lines above it are its description. Destroy deletes the secrets " +
+			"of the file. The state contains the values of the secrets. Refer to [Environment " +
+			"files](https://docs.mogh.tech/cicada/docs/environments#environment-files) and [Secrets and env " +
+			"files](https://docs.mogh.tech/cicada/docs/integrations/terraform#secrets-and-env-files).\n\n~> Do not " +
+			"use this resource and a `cicada_secret` for the same secret.",
 		Attributes: map[string]schema.Attribute{
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment (`env_...`) the file manages. Reference a " +
-					"`cicada_environment` resource or data source. Changing it replaces the resource.",
-				Required:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "The id of the environment (`env_...`). A change replaces the resource.",
+				Required:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"env_file": schema.StringAttribute{
-				MarkdownDescription: "The environment's local secrets in `.env` syntax, usually " +
-					"`file(\"${path.module}/.env\")`. A value can be unquoted, single quoted (literal text) or " +
-					"double quoted. A double quoted value can contain the escapes `\\n`, `\\r`, `\\t`, `\\\"`, " +
-					"`\\\\` and `\\uXXXX`. `\\uXXXX` is the character with the four hex digits `XXXX` (for " +
-					"example `\\u2028`). Other escapes are errors. You can put `export ` before a name.",
+				MarkdownDescription: "The secrets in `.env` syntax, for example `file(\"${path.module}/.env\")`. " +
+					"Refer to [Environment " +
+					"files](https://docs.mogh.tech/cicada/docs/environments#environment-files).",
 				Required:  true,
 				Sensitive: true,
 			},
 			"delete_unlisted": schema.BoolAttribute{
-				MarkdownDescription: "Also delete secrets in the environment that are missing from the file, " +
-					"making the file authoritative for the environment's own secrets (inherited entries are " +
-					"out of scope). Leave `false` (the default) " +
-					"when other secrets in the environment are managed elsewhere, eg. by `cicada_secret` " +
-					"resources.",
+				MarkdownDescription: "If `true`, Cicada also deletes the secrets of the environment that are not " +
+					"in the file. The secrets of the parent environments do not change. The default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),

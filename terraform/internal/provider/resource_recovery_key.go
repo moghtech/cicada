@@ -63,64 +63,43 @@ func (r *recoveryKeyResource) Metadata(_ context.Context, req resource.MetadataR
 
 func (r *recoveryKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A single-use recovery key of a device. The device's Periphery (or an application " +
-			"loading its configuration directly), started with the key as `CICADA_RECOVERY_KEY`, generates a key " +
-			"pair and registers it as the device's only key: the first key of a `cicada_device` created without " +
-			"`public_keys`, or a new one for a device whose key expired or was lost. Its machine uses the key, " +
-			"not Terraform: `consumed_at` reports it, and the device's `current_public_keys` the key it holds " +
-			"from then on.\n\n" +
-			"The key works once. A used or expired one stays until the resource is destroyed or replaced " +
-			"(`-replace`, or another `expires`). Nothing of a key changes in place. A key deleted outside " +
-			"Terraform (the device page) reads as gone, so the next apply creates a new, unused one: remove " +
-			"the resource from the configuration once its key has done its work.\n\n" +
-			"The private key is only available at creation time (it is stored in state, marked sensitive, in " +
-			"plain text in the state file): whoever reads the state before the key is used can take the device " +
-			"over, so protect the state and set `expires`.\n\n" +
-			"Creating one needs `device:credential` on the device, whose groups must grant nothing the " +
-			"provider's key lacks, and destroying it `device:credential` on the device (`403` otherwise, and " +
-			"the key stays). Every refresh lists the device's recovery keys, which needs `device:read` on the " +
-			"device: without it the refresh, and so the plan, fails with a `403`. If a `cicada_trusted_issuer` names the " +
-			"device as `review_device`, it needs an admin key. A workload identity cannot create one (`403`): " +
-			"it creates the device, and a user who may create credentials its recovery key.",
+		MarkdownDescription: "A recovery key of a device, for one use. With this key, Periphery makes a new key " +
+			"pair for the device. Use it for a device without `public_keys`, or for a device that cannot use its " +
+			"key. Cicada shows the private key only when it makes the key. After the device used the key, remove " +
+			"the resource from the configuration. Destroy deletes the key. Refer to [Recovery " +
+			"keys](https://docs.mogh.tech/cicada/docs/setup/connect-devices#recovery-keys).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The recovery key id (`reckey_...`).",
+				MarkdownDescription: "The id of the recovery key (`reckey_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"device": schema.StringAttribute{
-				MarkdownDescription: "The id of the device the key recovers (`cicada_device.<name>.id`). Another " +
-					"device replaces the key.",
-				Required:      true,
-				Validators:    []validator.String{deviceId},
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "The id of the device (`cicada_device.<name>.id`). A change replaces the key.",
+				Required:            true,
+				Validators:          []validator.String{deviceId},
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"private_key": schema.StringAttribute{
-				MarkdownDescription: "The recovery private key (`R_..._R`), for the device's `CICADA_RECOVERY_KEY` " +
-					"(or `CICADA_RECOVERY_KEY_FILE`). Cicada generates it and returns it once, at creation: null on an " +
-					"imported key.",
+				MarkdownDescription: "The private key (`R_..._R`). Give it to Periphery as `CICADA_RECOVERY_KEY`. " +
+					"It is null for an imported key.",
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"public_key": schema.StringAttribute{
-				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which the recovery " +
-					"request is verified with.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The public key (Ed25519, base64 SPKI).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"post_quantum": schema.StringAttribute{
-				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
-					"private key. Core enrolls the recovery keys it generates at creation, and then takes the " +
-					"recovery request only signed with both keys, as Periphery signs it.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The fingerprint of the post-quantum key (ML-DSA-65) of the key.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"expires": schema.Int64Attribute{
-				MarkdownDescription: "Expiry as a unix timestamp in milliseconds (kept to the second). `0` " +
-					"(default) means no expiry: the key then works until it is used or deleted. Cannot be changed " +
-					"after creation: a configured different value (`0` included) replaces the key, while leaving it " +
-					"out keeps the stored expiry (eg. on an imported key).",
+				MarkdownDescription: "The expiry time, as a Unix timestamp in milliseconds. `0` (the default) sets " +
+					"no expiry. A change replaces the key.",
 				Optional: true,
 				Computed: true,
 				// No default (an omitted value creates the key without an
@@ -133,13 +112,13 @@ func (r *recoveryKeyResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"expires_at": schema.StringAttribute{
-				MarkdownDescription: "Expiry time (ISO 8601), or null for no expiry.",
+				MarkdownDescription: "The expiry time (ISO 8601), or null for no expiry.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"consumed_at": schema.StringAttribute{
-				MarkdownDescription: "When the key gave its device a key pair (ISO 8601), or null while it is " +
-					"unused. A consumed key cannot be used again.",
+				MarkdownDescription: "The date and time that the device used the key (ISO 8601), or null. You can " +
+					"use a key one time only.",
 				Computed: true,
 			},
 			"created_at": createdAtAttr(),

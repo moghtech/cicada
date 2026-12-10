@@ -40,7 +40,7 @@ const supporterKeyStored = "Stored"
 // singletonIdAttr is the fixed `id` of a singleton resource.
 func singletonIdAttr(id string) schema.StringAttribute {
 	return schema.StringAttribute{
-		MarkdownDescription: "Always `" + id + "`: Cicada holds one per Core. An import takes any id.",
+		MarkdownDescription: "Always `" + id + "`. Cicada has only one of this resource. An import accepts all ids.",
 		Computed:            true,
 		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 	}
@@ -147,9 +147,7 @@ func (m *supporterKeyModel) holdsKey(info *client.SupporterKeyInfo) bool {
 var supporterKeyBlank = notBlank{"paste the key Mogh handed out"}
 
 // The write-only twin of the key (see writeOnlyTwin).
-var supporterKeyWo, supporterKeyWoVersion = writeOnlyTwin("key",
-	"Core stores it as it stores `key`, and the key goes out when the version changes (or on a switch between "+
-		"`key` and `key_wo`), never otherwise", supporterKeyBlank)
+var supporterKeyWo, supporterKeyWoVersion = writeOnlyTwin("key", supporterKeyBlank)
 
 func (r *supporterKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
 	res.TypeName = req.ProviderTypeName + "_supporter_key"
@@ -157,24 +155,15 @@ func (r *supporterKeyResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "The [Mogh supporter key](https://mogh.tech/supporter) of this Cicada Core, which shows " +
-			"the supporter badge in the UI: one per Core, set over Core's `/supporter` api as the Supporter settings tab in " +
-			"the UI sets it. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
-			"The key is an [app secret](https://docs.mogh.tech/cicada/docs/encryption#app-secrets): stored encrypted " +
-			"under the app key, and never read back. `key` is kept in the state (sensitive) to tell when it changes; " +
-			"`key_wo` keeps it out. What Core reads back is the supporter the stored key names (`name`, `tier`, " +
-			"`key_id`, ...), so a key replaced on the Supporter settings tab shows as a resource to create again (the " +
-			"next apply sets the configured key again), and one removed there too; a key whose configured value " +
-			"changes is set in place. Destroying removes the stored key when it is still the one set here: the UI " +
-			"shows *Become a supporter* again. " +
-			"Set `cicada_supporter_branding` for the badge of an organization's or sponsor's key.",
+		MarkdownDescription: "The [Mogh supporter key](https://mogh.tech/supporter) of Cicada. With this key, the " +
+			"UI shows the supporter badge. Cicada has only one supporter key. Only admins can use this resource. " +
+			"Destroy removes the key. Refer to [Supporter " +
+			"badge](https://docs.mogh.tech/cicada/docs/integrations/terraform#supporter-badge).",
 		Attributes: map[string]schema.Attribute{
 			"id": singletonIdAttr(supporterKeyId),
 			"key": schema.StringAttribute{
-				MarkdownDescription: "The supporter key as Mogh handed it out (whitespace in it is ignored). Core " +
-					"refuses with 400, changing nothing, a key which does not parse, is not signed by one of Mogh's " +
-					"root keys for Cicada, or is for another app or format version. Kept in the state (sensitive, in " +
-					"plain text in the state file): `key_wo` keeps it out. Exactly one of `key` / `key_wo`.",
+				MarkdownDescription: "The supporter key from Mogh. The state contains the key, but `key_wo` keeps " +
+					"it out of the state. Set `key` or `key_wo`.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
@@ -185,37 +174,34 @@ func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"key_wo":         supporterKeyWo,
 			"key_wo_version": supporterKeyWoVersion,
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The supporter's name, from the key: what the badge shows.",
+				MarkdownDescription: "The name of the supporter, from the key. The badge shows this name.",
 				Computed:            true,
 			},
 			"tier": schema.StringAttribute{
-				MarkdownDescription: "`individual`, `organization` or `sponsor`. Branding (`cicada_supporter_branding`) " +
-					"is for the keys of organizations and sponsors.",
+				MarkdownDescription: "The tier of the key: `individual`, `organization`, or `sponsor`. The " +
+					"branding (`cicada_supporter_branding`) is for `organization` and `sponsor` keys.",
 				Computed: true,
 			},
 			"since": schema.StringAttribute{
-				MarkdownDescription: "Supporter since, `YYYY-MM-DD`.",
+				MarkdownDescription: "The first date of the supporter (`YYYY-MM-DD`).",
 				Computed:            true,
 			},
 			"covers": schema.StringAttribute{
-				MarkdownDescription: "The last release date the key covers, `YYYY-MM-DD`: the UI shows the badge on " +
-					"a Core release published up to it. The browser checks this, Core does not, so a key whose " +
-					"coverage ended still verifies here (`problem` stays null).",
+				MarkdownDescription: "The last release date that the key includes (`YYYY-MM-DD`). The UI shows the " +
+					"badge for the Cicada releases up to this date.",
 				Computed: true,
 			},
 			"key_id": schema.StringAttribute{
-				MarkdownDescription: "The id of the key (a UUID), from its payload: what tells the configured key " +
-					"from one set on the Supporter settings tab since, which a refresh reports as the resource gone.",
-				Computed: true,
+				MarkdownDescription: "The id of the key (UUID).",
+				Computed:            true,
 			},
 			"root_key_id": schema.StringAttribute{
-				MarkdownDescription: "The id of the Mogh root key which signed the key (hex).",
+				MarkdownDescription: "The id of the Mogh root key that signed the key (hex).",
 				Computed:            true,
 			},
 			"problem": schema.StringAttribute{
-				MarkdownDescription: "Why the stored key does not verify on Core any more, which then shows no badge " +
-					"for it: eg. it was signed by a root key a later Core release stopped trusting. Null while it " +
-					"verifies, as every key Core accepted did when it was set; a refresh warns while it is set.",
+				MarkdownDescription: "The problem with the stored key, if the key is not correct. Then the UI does " +
+					"not show the badge. It is null for a correct key.",
 				Computed: true,
 			},
 		},
@@ -558,67 +544,55 @@ func (r *supporterBrandingResource) Metadata(_ context.Context, req resource.Met
 
 func (r *supporterBrandingResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "How the UI shows the badge of this Core's supporter key (`cicada_supporter_key`) when " +
-			"the key is an organization's or a sponsor's: its icon, the icon's size, where a click leads, and " +
-			"whether icon and name take the place of the home button. One per Core, kept next to the key " +
-			"(unencrypted: every user's browser reads it) and applied by the browser only for a key it verified as " +
-			"an organization's or sponsor's. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
-			"Core takes a branding other than the default (every attribute unset or `false`) only while such a key " +
-			"is in use and verifies (400 otherwise), so set the key first and give this resource a `depends_on` on " +
-			"it; the default is taken for any key, and clears the branding. Core returns the branding as kept, and " +
-			"values it would trim or refuse are refused at plan time, so the state matches the configuration; " +
-			"a branding changed on the Supporter settings tab in the UI shows as drift and is set again. Destroying " +
-			"clears the branding: the heart, as a badge.",
+		MarkdownDescription: "The branding of the supporter badge for an `organization` or a `sponsor` key. It " +
+			"sets the icon, its dimensions, the web address, and the position of the badge. Cicada has only one " +
+			"branding. Only admins can use this resource. Set `depends_on` to the `cicada_supporter_key`. Destroy " +
+			"sets the default branding again. Refer to [Supporter " +
+			"badge](https://docs.mogh.tech/cicada/docs/integrations/terraform#supporter-badge).",
 		Attributes: map[string]schema.Attribute{
 			"id": singletonIdAttr(supporterBrandingId),
 			"icon": schema.StringAttribute{
-				MarkdownDescription: "The organization's icon, shown in place of the heart: an image url (`https://` " +
-					"or `http://`, naming a host), a path on this Core's UI (`/...`, never `//host`), or the image " +
-					"itself as a `data:<type>;base64,<image>` url, eg. " +
-					"`\"data:image/png;base64,${filebase64(\"logo.png\")}\"` (`image/png`, `image/jpeg`, " +
-					"`image/gif`, `image/webp` or `image/svg+xml`; at most 256 KiB of image). A url or path is at most " +
-					"2048 bytes; whitespace and control characters are refused everywhere. Unset: the heart.",
+				MarkdownDescription: "The icon of the organization, which replaces the heart: an image URL, a path " +
+					"on the UI, or a `data:` URL with the image. For example " +
+					"`\"data:image/png;base64,${filebase64(\"logo.png\")}\"`. Maximum 256 KiB of image. Without a " +
+					"value, the UI shows the heart.",
 				Optional:   true,
 				Validators: []validator.String{supporterIcon},
 			},
 			"icon_width": schema.Int64Attribute{
-				MarkdownDescription: "The width the icon is shown at, in pixels: 8 to 240. Unset: as wide as the image " +
-					"is at the height it is shown at (its proportions are kept either way).",
+				MarkdownDescription: "The width of the icon, in pixels: 8 to 240. Without a value, the UI keeps " +
+					"the proportions of the image.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.Between(minIconSize, maxIconWidth)},
 			},
 			"icon_height": schema.Int64Attribute{
-				MarkdownDescription: "The height the icon is shown at, in pixels: 8 to 56, what fits the topbar. " +
-					"Unset: 20.",
-				Optional:   true,
-				Validators: []validator.Int64{int64validator.Between(minIconSize, maxIconHeight)},
+				MarkdownDescription: "The height of the icon, in pixels: 8 to 56. The default is `20`.",
+				Optional:            true,
+				Validators:          []validator.Int64{int64validator.Between(minIconSize, maxIconHeight)},
 			},
 			"link": schema.StringAttribute{
-				MarkdownDescription: "Where a click on the badge leads, opened in a new tab: a web address " +
-					"(`https://` or `http://`, naming a host) of at most 2048 bytes, eg. the organization's own site. " +
-					"No other scheme and no path on the app. Unset: the supporter page of mogh.tech. Not used while " +
-					"`replace_home` is set, since the home button leads home.",
+				MarkdownDescription: "The web address that a click on the badge opens, for example the site of the " +
+					"organization. Without a value, a click opens the supporter page of mogh.tech.",
 				Optional:   true,
 				Validators: []validator.String{supporterLink},
 			},
 			"replace_home": schema.BoolAttribute{
-				MarkdownDescription: "Show the icon and the supporter's name in place of the UI's home button (which " +
-					"still leads to `/`), instead of as a badge. Defaults to `false`.",
+				MarkdownDescription: "If `true`, the icon and the name of the supporter replace the home button of " +
+					"the UI. The default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"hide_name": schema.BoolAttribute{
-				MarkdownDescription: "Leave the supporter's name out where the brand shows (the badge, the home " +
-					"button): for an icon which includes the name. Only with an `icon`, which then stands for the " +
-					"name (refused at plan time otherwise: without one the name always shows). Defaults to `false`.",
+				MarkdownDescription: "If `true`, the badge does not show the name of the supporter. Use it with an " +
+					"`icon` that contains the name. The default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"uppercase_name": schema.BoolAttribute{
-				MarkdownDescription: "Show the supporter's name in capital letters where the brand shows, like the " +
-					"Mogh apps write their own names. The name itself stays as the key has it. Defaults to `false`.",
+				MarkdownDescription: "If `true`, the badge shows the name of the supporter in capital letters. The " +
+					"default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),

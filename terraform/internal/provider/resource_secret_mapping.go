@@ -93,93 +93,71 @@ func (r *secretMappingResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada secret mapping: one resolution rule on a provider serving secrets " +
-			"(`Vault`, `Barbican` or `Cicada` kind) — which remote location (`mode` + `path`) serves the " +
-			"`environment`. The provider carries " +
-			"the connection (endpoint + credential); mappings carry the instance-level config, so one " +
-			"credential serves any number of paths on the same store.\n\n" +
-			"A name interpolated with the environment resolves through its mapping chain in ascending " +
-			"`position` order whenever no local secret in the environment matches first.\n\n" +
-			"Creating the mapping, and changing its `provider_id`, `mode` or `path`, verifies it against " +
-			"the remote store (a failure changes nothing), so the store must be reachable from Cicada Core " +
-			"at apply time then; a rename or a new `environment`, `position` or `field` never contacts it. " +
-			"Everything updates in place. A destroy deletes the mapping " +
-			"permanently; the environment falls back to the remaining chain.",
+		MarkdownDescription: "A secret mapping connects an environment to a secret store through a provider: " +
+			"`Vault`, `Barbican`, or `Cicada`. If an environment has no secret with a name, Cicada finds the name " +
+			"through the mappings, in the sequence of `position`. Destroy deletes the mapping. Refer to [External " +
+			"secret providers](https://docs.mogh.tech/cicada/docs/environments#external-secret-providers) and " +
+			"[Providers with Terraform](https://docs.mogh.tech/cicada/docs/integrations/terraform#providers).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The secret mapping id (`secmap_...`).",
+				MarkdownDescription: "The id of the secret mapping (`secmap_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret mapping. Must be unique within its environment, " +
-					"not empty, without leading / trailing whitespace or control characters (line breaks, " +
-					"tabs, escapes), and at most 255 bytes.",
+				MarkdownDescription: "The name of the mapping. Two mappings in an environment cannot have the same " +
+					"name.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment id (`env_...`) the mapping serves, typically " +
-					"`cicada_environment.<name>.id` (paths are not accepted here). Changing it moves the " +
-					"mapping into another environment in place.",
+				MarkdownDescription: "The id of the environment (`env_...`). A change moves the mapping to the new " +
+					"environment.",
 				Required:   true,
 				Validators: []validator.String{environmentId},
 			},
 			"environment_name": schema.StringAttribute{
-				MarkdownDescription: "The path of the environment the mapping serves (`app/prod`). Read-only; " +
-					"unknown in the plan of any update of the mapping, since the environment may be renamed " +
-					"in the same apply.",
-				Computed: true,
+				MarkdownDescription: "The path of the environment, for example `app/prod`.",
+				Computed:            true,
 			},
 			"position": schema.Int64Attribute{
-				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +
-					"secrets resolve first, then mappings by ascending position (creation order breaks " +
-					"ties), first match wins. `0` or more; defaults to `0`.",
+				MarkdownDescription: "The position of the mapping in the sequence of the environment. Cicada reads " +
+					"the secrets of the environment first, then the mappings from the lowest position. The default " +
+					"is `0`.",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"provider_id": schema.StringAttribute{
-				MarkdownDescription: "The `cicada_provider` (`prov_...`) the mapping resolves through — " +
-					"it carries the store endpoint and credential, and must be of a kind serving secrets " +
-					"(`Vault`, `Barbican` or `Cicada`). Changing it moves the mapping onto another provider " +
-					"in place.",
+				MarkdownDescription: "The `cicada_provider` (`prov_...`) of the mapping: a `Vault`, `Barbican`, or " +
+					"`Cicada` provider.",
 				Required:   true,
 				Validators: []validator.String{cicadaProviderId},
 			},
 			"mode": schema.StringAttribute{
-				MarkdownDescription: "How names map onto the remote store: `Map` (one remote secret holds " +
-					"every name as a key -> value map; for Barbican the payload is a JSON object or " +
-					"`KEY=VALUE` lines; for Cicada it is one remote environment) or `Path` (a remote secret " +
-					"per name under `path`; not for Cicada). Defaults to `Map`.",
+				MarkdownDescription: "The mode: `Map` (the default) or `Path`. In `Map` mode, one secret of the " +
+					"store contains all names. In `Path` mode, each name is a secret below `path`. `Cicada` " +
+					"providers accept only `Map`. Refer to " +
+					"[Modes](https://docs.mogh.tech/cicada/docs/environments#modes).",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Map"),
 				Validators: []validator.String{stringvalidator.OneOf(secretMappingModes...)},
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "`Vault` providers (required): the KV v2 location `mount/sub/path`. In " +
-					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
-					"mode each name is read at `sub/path/{name}` (just the mount is allowed). Under a provider " +
-					"`kv_mount` the path is the location under that mount instead: one segment is enough in " +
-					"`Map` mode, and a `Path` mode mapping may leave it empty (names directly under the mount). " +
-					"`Barbican` providers: the name of the secret holding the map (`Map` mode, required), or " +
-					"the prefix prepended to each name (`Path` mode, may be omitted). " +
-					"`Cicada` providers (required): the remote environment, by id (`env_...`, recommended: a " +
-					"path can be taken over after a rename) or path (`app/prod`). Core stores it without " +
-					"leading / trailing slashes; a configured `/app/prod/` is tolerated and kept as written " +
-					"in state. The mapping serves everything the remote resolves for it (inherited, own and " +
-					"mapped secrets), below the environment's local secrets.",
+				MarkdownDescription: "The location in the store. For `Vault`, the KV v2 location, for example " +
+					"`secret/app`. For `Barbican`, the name of the secret (`Map`) or a prefix (`Path`). For " +
+					"`Cicada`, the id or path of the environment on the other Cicada. Refer to [External secret " +
+					"providers](https://docs.mogh.tech/cicada/docs/environments#external-secret-providers).",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString(""),
 				Validators: []validator.String{emptyOrNoSurroundingSpace},
 			},
 			"field": schema.StringAttribute{
-				MarkdownDescription: "`Vault` providers, `Path` mode only (optional): the key within each " +
-					"fetched KV secret holding the value. Defaults to `value` (omit it rather than " +
-					"setting an empty string).",
+				MarkdownDescription: "For `Vault` in `Path` mode only. The key of the value in each KV secret. The " +
+					"default is `value`.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},

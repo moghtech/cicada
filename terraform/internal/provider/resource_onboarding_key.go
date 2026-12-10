@@ -110,32 +110,28 @@ func (r *onboardingKeyResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada onboarding key. Periphery instances sign their onboarding request with " +
-			"the private key to register themselves as devices, and receive the configured groups.\n\n" +
-			"The private key is only available at creation time (it is stored in state, marked sensitive). " +
-			"Pass it to Periphery as `CICADA_ONBOARDING_KEY`.",
+		MarkdownDescription: "An onboarding key. A new Periphery uses the key to onboard as a device, and the " +
+			"device gets the `groups` of the key. Cicada shows the private key only when it makes the key. Destroy " +
+			"deletes the key. Refer to [Onboard with an onboarding " +
+			"key](https://docs.mogh.tech/cicada/docs/setup/connect-devices#onboard-with-an-onboarding-key) and " +
+			"[Devices and onboarding " +
+			"keys](https://docs.mogh.tech/cicada/docs/integrations/terraform#devices-and-onboarding-keys).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The onboarding key id (`onbkey_...`).",
+				MarkdownDescription: "The id of the onboarding key (`onbkey_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the onboarding key. Must be unique. At most 255 bytes, " +
-					"without control characters (line breaks, tabs, escapes).",
+				MarkdownDescription: "The name of the onboarding key. Two onboarding keys cannot have the same " +
+					"name.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"private_key": schema.StringAttribute{
-				MarkdownDescription: "The onboarding private key, an Ed25519 key. If omitted, Cicada generates one " +
-					"and returns it in its raw form: an `O_..._O` string of 32 characters, which is used as the " +
-					"Ed25519 seed itself (it is not PKCS#8, and is passed on as it is). A key of your own is " +
-					"PKCS#8 of an Ed25519 key (PEM, or base64 DER: `openssl genpkey -algorithm ed25519`), or " +
-					"exactly 32 raw bytes used as the seed as given, like a generated key. Anything else is " +
-					"refused at plan time, as Cicada refuses it (400): a shorter raw value would be zero padded " +
-					"into the seed (a phrase anyone can guess), and a value reading as a key file's path " +
-					"(`/run/secrets/...`, `file:...`, `*.key`) is no key. Cicada stores only the public key. " +
-					"Empty for a key bound to a trusted issuer rule (`issuer_id`), which hands out no key.",
+				MarkdownDescription: "The private key (Ed25519). Without a value, Cicada makes a key (`O_..._O`). " +
+					"Give it to Periphery as `CICADA_ONBOARDING_KEY`. A key that you make must be PKCS#8 (PEM or " +
+					"base64 DER) or a 32-byte seed. It is empty for a key with `rule_id`.",
 				Optional:  true,
 				Computed:  true,
 				Sensitive: true,
@@ -151,31 +147,25 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 			"public_key": schema.StringAttribute{
-				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which onboarding " +
-					"requests are verified with. Empty for a key bound to a trusted issuer rule (`issuer_id`).",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The public key (Ed25519, base64 SPKI). It is empty for a key with `rule_id`.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"post_quantum": schema.StringAttribute{
-				MarkdownDescription: "The fingerprint of the key's post-quantum (ML-DSA-65) key, derived from its " +
-					"private key: `public_key` and it make the key's registration string " +
-					"(`<public key>.<fingerprint>`). Core enrolls the keys it generates or derives from a given " +
-					"private key at creation, and then takes onboarding requests only signed with both keys, as " +
-					"Periphery signs them. Null for a key bound to a trusted issuer rule.",
+				MarkdownDescription: "The fingerprint of the post-quantum key (ML-DSA-65) of the key. It is null " +
+					"for a key with `rule_id`.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the key can onboard devices. Defaults to `true`.",
+				MarkdownDescription: "If `true`, devices can onboard with the key. The default is `true`.",
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(true),
 			},
 			"expires": schema.Int64Attribute{
-				MarkdownDescription: "Expiry as a unix timestamp in milliseconds (kept to the second). " +
-					"`0` (default) means no expiry. Cannot be changed after creation: a configured different " +
-					"value (`0` included) replaces the key, while leaving it out keeps the stored expiry " +
-					"(eg. on an imported key).",
+				MarkdownDescription: "The expiry time, as a Unix timestamp in milliseconds. `0` (the default) sets " +
+					"no expiry. A change replaces the key.",
 				Optional: true,
 				Computed: true,
 				// No default (an omitted value creates the key without an
@@ -188,23 +178,22 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"expires_at": schema.StringAttribute{
-				MarkdownDescription: "Expiry time (ISO 8601), or null for no expiry.",
+				MarkdownDescription: "The expiry time (ISO 8601), or null for no expiry.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Groups given to devices onboarded with this key, and with them the access " +
-					"of the groups' policies and read access to the environment and the filesystem named like each " +
-					"group.",
-				ElementType: types.StringType,
-				Optional:    true,
-				Computed:    true,
-				Default:     setdefault.StaticValue(emptyStringSet()),
-				Validators:  principalGroupsValidators(),
+				MarkdownDescription: "The groups of the devices that onboard with this key.",
+				ElementType:         types.StringType,
+				Optional:            true,
+				Computed:            true,
+				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          principalGroupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
-				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +
-					"requests presenting this key (device onboarding) are accepted; onboarded devices inherit it unless they declare their own. Empty allows all ips.",
+				MarkdownDescription: "The CIDR ranges or IP addresses from which Cicada accepts this key. The " +
+					"devices of the key get this whitelist, if they do not set a different whitelist. An empty set " +
+					"accepts all addresses.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -212,38 +201,38 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators:  cidrWhitelistValidators(),
 			},
 			"device_key_max_age_secs": schema.Int64Attribute{
-				MarkdownDescription: "The `key_max_age_secs` given to devices onboarded with this key (see `cicada_device`): " +
-					"`0` (default) for device keys that never expire, otherwise 3600 (an hour) up to 3153600000 (100 years). " +
-					"Changing it only affects devices onboarded afterwards; devices already onboarded keep theirs.",
+				MarkdownDescription: "The `key_max_age_secs` of the devices that onboard with this key. `0` (the " +
+					"default) sets no limit. A change has no effect on the devices that onboarded before.",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{keyMaxAge{}},
 			},
 			"device_delete_after_disconnect_secs": schema.Int64Attribute{
-				MarkdownDescription: "The `delete_after_disconnect_secs` of the devices the key onboards: `0` (default) keeps them, " +
-					"otherwise 600 (ten minutes) up to 3153600000 (100 years) after which Core deletes a device gone that long (no websocket, no signed request; a disabled device is kept). " +
-					"For the pods of a cluster, each onboarded with a new key: nothing comes back for one. Devices onboarded earlier keep theirs.",
+				MarkdownDescription: "The `delete_after_disconnect_secs` of the devices that onboard with this " +
+					"key. `0` (the default) keeps the devices. A change has no effect on the devices that " +
+					"onboarded before. Refer to [Ephemeral " +
+					"devices](https://docs.mogh.tech/cicada/docs/setup/connect-devices#ephemeral-devices).",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{deleteAfterDisconnect{}},
 			},
 			"issuer_id": schema.StringAttribute{
-				MarkdownDescription: "With `rule_id`: the id of the trusted issuer the rule belongs to (`cicada_trusted_issuer.<name>.id`). " +
-					"Optional: left out, Core takes it from the rule (rule ids are generated, so one is on a single issuer) and it is " +
-					"read back. An `issuer_id` without a `rule_id` is refused at plan time. Empty for a key pair.",
+				MarkdownDescription: "With `rule_id`, the id of the trusted issuer of the rule. Without a value, " +
+					"Cicada gets it from the rule.",
 				Optional:      true,
 				Computed:      true,
 				Validators:    []validator.String{noSurroundingSpace},
 				PlanModifiers: []planmodifier.String{inferredIssuer{}},
 			},
 			"rule_id": schema.StringAttribute{
-				MarkdownDescription: "Bind the key to a trusted issuer rule instead of a key pair: the id of the rule " +
-					"(`cicada_trusted_issuer.<name>.rules[i].id`). Devices then onboard by presenting a platform token the rule accepts, " +
-					"a Kubernetes service account token say (`CICADA_ONBOARDING_TOKEN=file:<projected token>`), and `private_key` and " +
-					"`public_key` stay empty. One key per rule (`409`). A key is a key pair or bound to a rule for good, so adding or " +
-					"removing the rule replaces the key; a bound key moves to another rule in place.",
+				MarkdownDescription: "The id of a trusted issuer rule, for example " +
+					"`cicada_trusted_issuer.<name>.rules[0].id`. With a rule, a device onboards with a platform " +
+					"token, for example a Kubernetes service account token. Then the key has no key pair. A change " +
+					"from a key pair to a rule, or from a rule to a key pair, replaces the key. Refer to [Onboard " +
+					"with a platform " +
+					"token](https://docs.mogh.tech/cicada/docs/setup/connect-devices#onboard-with-a-platform-token).",
 				Optional:      true,
 				Computed:      true,
 				Default:       stringdefault.StaticString(""),

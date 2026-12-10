@@ -15,3 +15,10 @@ alias = "ttpl"
 cmd = """
 go vet ./... && go test ./...
 """
+
+[generate-terraform-docs]
+alias = "gtd"
+description = "writes the registry docs (docs/) from the provider schema and examples/: rerun and commit after a schema or example change"
+cmd = """
+go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@v0.25.0 generate --provider-name cicada --rendered-provider-name Cicada
+"""

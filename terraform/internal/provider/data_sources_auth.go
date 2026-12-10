@@ -31,35 +31,47 @@ func (d *loginProviderDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a stored login provider by `id` (its auth id, or its `loginprov_...` " +
-			"record id), `slug` or `name`. Names are not unique (slugs are): a name several providers " +
-			"share is an error, look those up by `slug`. Providers from the Core config are not stored, " +
-			"and not found here. Admin only (the listing carries the providers' configuration).",
+		MarkdownDescription: "Reads a login provider by `id`, `slug`, or `name`. Refer to [External " +
+			"login](https://docs.mogh.tech/cicada/docs/setup/authentication#external-login).",
 		Attributes: map[string]schema.Attribute{
-			"id":                                lookupString("The provider id on the auth api, or the Cicada record id (`loginprov_...`)."),
-			"record_id":                         computedString("The Cicada record id (`loginprov_...`)."),
-			"name":                              lookupString("The provider name. Not unique: prefer `slug` as a lookup key."),
-			"slug":                              lookupString("The slug naming the provider in its urls, unique among the providers."),
-			"kind":                              computedString("`Oidc`, `Github` or `Google`."),
-			"enabled":                           computedBool("Whether users can log in with the provider: enabled, and configured enough to work (a client id, and for `Oidc` a provider url)."),
-			"registration_disabled":             computedBool("Whether sign ups through the provider are disabled."),
-			"client_id":                         computedString("The client id registered at the provider."),
-			"secret_set":                        computedBool("Whether a client secret is stored (encrypted). The secret itself is never returned."),
-			"provider_url":                      computedString("`Oidc` kind: the issuer address."),
-			"redirect_host":                     computedString("`Oidc` kind: the provider address users are redirected to, when it differs from `provider_url`."),
-			"use_full_email":                    computedBool("`Oidc` kind: whether usernames keep the `@domain`."),
-			"auto_redirect":                     computedBool("`Oidc` kind: whether users are sent straight to the provider."),
-			"additional_audiences":              computedStringSet("`Oidc` kind: audiences accepted on the provider's tokens other than the client id."),
-			"additional_scopes":                 computedStringSet("`Oidc` kind: scopes requested on top of openid, profile and email."),
-			"groups_claim":                      computedString("`Oidc` kind: the claim holding the user's groups."),
-			"allowed_groups":                    computedStringSet("`Oidc` kind: the groups allowed to log in (empty: everyone)."),
-			"token_exchange_enabled":            computedBool("Whether the provider's tokens can be exchanged for Cicada tokens."),
-			"token_exchange_audiences":          computedStringSet("The other client ids whose tokens are accepted for exchange."),
-			"token_exchange_max_token_age_secs": computedInt64("The maximum age of a token accepted for exchange (0: until it expires)."),
-			"encryption_key":                    computedString("The encryption key the client secret rests under, when one is stored: the app key (while none is chosen, the key the secret fell back to)."),
-			"redirect_uri":                      computedString("The redirect / callback URI registered at the provider."),
-			"created_at":                        computedString("Creation time (ISO 8601)."),
-			"updated_at":                        computedString("Last update time (ISO 8601)."),
+			"id": lookupString("The id of the provider in the auth API, or the id of the Cicada record " +
+				"(`loginprov_...`)."),
+			"record_id": computedString("The id of the Cicada record (`loginprov_...`)."),
+			"name": lookupString("The name of the provider. Two providers can have the same name. Use `slug` to " +
+				"find a provider."),
+			"slug":    lookupString("The name of the provider in its URLs. Two providers cannot have the same slug."),
+			"kind":    computedString("The kind of the provider: `Oidc`, `Github`, or `Google`."),
+			"enabled": computedBool("If `true`, users can log in with the provider."),
+			"registration_disabled": computedBool("If `true`, only users that have an account can log in with the " +
+				"provider."),
+			"client_id": computedString("The client id at the provider."),
+			"secret_set": computedBool("If `true`, Cicada keeps a client secret for the provider. Cicada does not " +
+				"show the secret."),
+			"provider_url": computedString("For `Oidc` only. The address of the issuer."),
+			"redirect_host": computedString("For `Oidc` only. The address of the provider for the browser of the " +
+				"user, if it is not `provider_url`."),
+			"use_full_email": computedBool("For `Oidc` only. If `true`, usernames keep the `@domain` of the email."),
+			"auto_redirect": computedBool("For `Oidc` only. If `true`, the login page sends users directly to the " +
+				"provider."),
+			"additional_audiences": computedStringSet("For `Oidc` only. The audiences of the tokens of the " +
+				"provider, other than the client id."),
+			"additional_scopes": computedStringSet("For `Oidc` only. The scopes to request, together with openid, " +
+				"profile, and email."),
+			"groups_claim": computedString("For `Oidc` only. The claim that contains the groups of the user."),
+			"allowed_groups": computedStringSet("For `Oidc` only. Only the members of these groups can log in. An " +
+				"empty set lets all users log in."),
+			"token_exchange_enabled": computedBool("If `true`, a client can send a token of this provider to " +
+				"Cicada and get a Cicada token."),
+			"token_exchange_audiences": computedStringSet("The client ids of other apps at the provider. Cicada " +
+				"also accepts their tokens for the token exchange."),
+			"token_exchange_max_token_age_secs": computedInt64("For the token exchange, the maximum time in " +
+				"seconds after the provider made the token. `0` sets no limit."),
+			"encryption_key": computedString("The encryption key (`enckey_...`) of the client secret, or null if " +
+				"there is no secret."),
+			"redirect_uri": computedString("The redirect URI to set at the provider " +
+				"(`{host}/auth/external/{slug}/callback`)."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }
@@ -154,43 +166,45 @@ func (d *trustedIssuerDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a stored trusted issuer by `id` (its auth id, or its `issuer_...` " +
-			"record id) or `name`. Names are not unique: a name several issuers share is an error, look " +
-			"those up by `id`. Issuers from the Core config are not stored, and not found here. Admin only (the " +
-			"listing carries the issuers' configuration).",
+		MarkdownDescription: "Reads a trusted issuer by `id` or `name`. Refer to [Trusted " +
+			"issuers](https://docs.mogh.tech/cicada/docs/setup/authentication#trusted-issuers).",
 		Attributes: map[string]schema.Attribute{
-			"id":                 lookupString("The issuer id on the auth api, or the Cicada record id (`issuer_...`)."),
-			"record_id":          computedString("The Cicada record id (`issuer_...`)."),
-			"name":               lookupString("The issuer name."),
-			"enabled":            computedBool("Whether the issuer's workloads can exchange tokens (disabled, the users of its rules are disabled too)."),
-			"issuer_url":         computedString("The issuer url (`iss`)."),
-			"keys_source":        computedString("`Discovery`, `JwksUri`, `Static` or `TokenReview`."),
-			"keys":               computedString("The JWKS url (`JwksUri`) or JWKS json (`Static`); empty for `Discovery` and `TokenReview`."),
-			"audiences":          computedStringSet("The audiences the tokens must carry."),
-			"max_token_age_secs": computedInt64("The maximum age of an accepted token (0: until it expires)."),
-			"rule_names":         computedStringList("The names of the issuer's rules, in order."),
+			"id": lookupString("The id of the issuer in the auth API, or the id of the Cicada record " +
+				"(`issuer_...`)."),
+			"record_id":  computedString("The id of the Cicada record (`issuer_...`)."),
+			"name":       lookupString("The name of the issuer."),
+			"enabled":    computedBool("If `true`, the workloads of the issuer can get Cicada tokens."),
+			"issuer_url": computedString("The URL of the issuer (`iss`)."),
+			"keys_source": computedString("The source of the issuer keys: `Discovery`, `JwksUri`, `Static`, or " +
+				"`TokenReview`."),
+			"keys":      computedString("The JWKS URL for `JwksUri`, or the JWKS JSON for `Static`."),
+			"audiences": computedStringSet("The audiences (`aud`) that the tokens must have."),
+			"max_token_age_secs": computedInt64("The maximum time in seconds after the issuer made the token. `0` " +
+				"sets no limit."),
+			"rule_names": computedStringList("The names of the rules, in sequence."),
 			"rules": schema.ListNestedAttribute{
-				MarkdownDescription: "The issuer's rules, in order: `id`, `name`, `enabled`, `claims` (each a `claim` " +
-					"and the `pattern` its value must match), `groups` and `token_ttl_secs`.",
-				Computed: true,
+				MarkdownDescription: "The rules, in sequence.",
+				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"id":      computedString("The rule id (its user follows it)."),
-					"name":    computedString("The rule name."),
-					"enabled": computedBool("Whether the rule's workloads can exchange tokens."),
+					"id":      computedString("The id of the rule in the auth API."),
+					"name":    computedString("The name of the rule."),
+					"enabled": computedBool("If `true`, Cicada uses the rule."),
 					"claims": schema.ListNestedAttribute{
-						MarkdownDescription: "The claims a token must match, every one.",
+						MarkdownDescription: "The claims that a token must have.",
 						Computed:            true,
 						NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-							"claim":   computedString("The claim name; nested claims use a dotted path."),
-							"pattern": computedString("The value to match, `*` matching any run of characters."),
+							"claim": computedString("The name of the claim. A nested claim uses a path with dots."),
+							"pattern": computedString("The pattern for the value of the claim. In the pattern, `*` " +
+								"is a wildcard."),
 						}},
 					},
-					"groups":         computedStringSet("The groups the rule's user has, and with them its access (a workload user is never an admin)."),
-					"token_ttl_secs": computedInt64("The lifetime of the tokens the rule's workloads get, in seconds."),
+					"groups": computedStringSet("The groups of the user of the rule."),
+					"token_ttl_secs": computedInt64("The time in seconds that a Cicada token of the rule can " +
+						"authenticate."),
 				}},
 			},
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"created_at": computedString("The date and time that Cicada made it (ISO 8601)."),
+			"updated_at": computedString("The date and time of the last change (ISO 8601)."),
 		},
 	}
 }

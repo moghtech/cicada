@@ -85,10 +85,7 @@ func (m *loginProviderModel) writeOnly() map[string]*types.String {
 }
 
 // The write-only twin of the client secret (see writeOnlyTwin).
-var loginProviderClientSecretWo, loginProviderClientSecretWoVersion = writeOnlyTwin("client_secret",
-	"Cicada stores it as it stores `client_secret`, and an update sends it when the version changes (or on a "+
-		"switch between `client_secret` and `client_secret_wo`) or with a new `provider_url`, and never otherwise; "+
-		"removing it (with its version) clears the stored secret, as removing `client_secret` does")
+var loginProviderClientSecretWo, loginProviderClientSecretWoVersion = writeOnlyTwin("client_secret")
 
 // fromApi maps Cicada's record of the provider. `enabled` is the
 // configured flag. The resource's `client_secret` (or its twin) is
@@ -131,44 +128,32 @@ func (r *loginProviderResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "An external login provider users log in with: an OIDC provider, or a GitHub " +
-			"or Google OAuth app, stored on the Cicada database next to the ones from the Core config " +
-			"(which are read only and have no resource).\n\n" +
-			"Managing login providers needs an **admin** api key or signing key (403 otherwise; " +
-			"the auth api's own requests, which take a key for these alone): a provider can sign users up. " +
-			"Cicada makes no user an admin through a login: an `Oidc` provider maps the groups its tokens " +
-			"carry (`groups_claim`) onto the user's groups, which grant access through the policies naming " +
-			"them, and `allowed_groups` limits who logs in. The provider's urls name it by " +
-			"`slug`, derived from the name unless set; `redirect_uri` is the callback URI to register at " +
-			"the provider. The client secret is stored encrypted under the app key (see " +
-			"`cicada_encryption_key`'s `app`; never a fallback key, so a secret is refused with 409 until " +
-			"an app key is chosen) and never read back; `client_secret_wo` keeps it out of the Terraform state " +
-			"too. Only `kind` forces a replacement. " +
-			"Destroying deletes the provider and every user's link to it, so users whose only login it " +
-			"was can no longer log in.",
+		MarkdownDescription: "A login provider: an OIDC provider, or a GitHub or Google OAuth app. Users log in to " +
+			"Cicada with it. Only admins can use this resource. Destroy deletes the provider and the connections " +
+			"of all users to it. Refer to [External " +
+			"login](https://docs.mogh.tech/cicada/docs/setup/authentication#external-login) and [Login providers " +
+			"and trusted " +
+			"issuers](https://docs.mogh.tech/cicada/docs/integrations/terraform#login-providers-and-trusted-issuers).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The provider id the auth api generated (16 characters), stored on the " +
-					"users' links. Never reused, and unlike `slug` (which the login urls carry) never changes.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The id of the provider in the auth API. It does not change.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"record_id": schema.StringAttribute{
-				MarkdownDescription: "The Cicada record id (`loginprov_...`), which the audit log and the " +
-					"encryption key requests name the provider by.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The id of the Cicada record (`loginprov_...`).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The display name, eg. shown on the login button.",
+				MarkdownDescription: "The name that the login page shows.",
 				Required:            true,
 				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"slug": schema.StringAttribute{
-				MarkdownDescription: "Names the provider in its login and redirect URIs " +
-					"(`/auth/external/{slug}/callback`): lowercase letters, digits and single hyphens, " +
-					"unique among the providers. Derived from the name when unset (`Company SSO` → " +
-					"`company-sso`), and kept across renames. Changing it changes `redirect_uri`.",
+				MarkdownDescription: "The name of the provider in its URLs: lowercase letters, digits, and " +
+					"hyphens. The default comes from `name`. A change also changes `redirect_uri`. Refer to [URL " +
+					"slug](https://docs.mogh.tech/cicada/docs/setup/authentication#url-slug).",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -178,42 +163,35 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`Oidc`, `Github` or `Google`.",
-				Required:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf(loginProviderKinds...)},
+				MarkdownDescription: "The kind of the provider: `Oidc`, `Github`, or `Google`. A change replaces " +
+					"the provider.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{stringvalidator.OneOf(loginProviderKinds...)},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether users can log in with the provider. Defaults to `true`. " +
-					"`Github` / `Google` providers need a `client_secret` (or `client_secret_wo`) to be enabled.",
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(true),
+				MarkdownDescription: "If `true`, users can log in with the provider. The default is `true`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(true),
 			},
 			"registration_disabled": schema.BoolAttribute{
-				MarkdownDescription: "Only users who already have an account (or a link to the provider) " +
-					"can log in with it: no sign ups. Defaults to `false`.",
+				MarkdownDescription: "If `true`, only users that have an account can log in with the provider. The " +
+					"default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"client_id": schema.StringAttribute{
-				MarkdownDescription: "The client id registered at the provider.",
+				MarkdownDescription: "The client id at the provider.",
 				Required:            true,
 				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"client_secret": schema.StringAttribute{
-				MarkdownDescription: "The client secret, stored on the Cicada database encrypted under " +
-					"the app key (`encryption_key`). Never read back from the API, but kept in the state " +
-					"(sensitive, in plain text in the state file): `client_secret_wo` keeps it out. At most one of " +
-					"`client_secret` / `client_secret_wo`. Optional for " +
-					"`Oidc` providers using PKCE only. Removing it from the config clears the stored secret, " +
-					"while a secret Terraform never held (an imported provider's, or one entered on the " +
-					"provider's page while the config sets none) is kept. " +
-					"An update sends it only when it changes, or with a new `provider_url` (which needs the " +
-					"secret again), so a secret rotated outside Terraform (on the provider's page) is not " +
-					"reverted by unrelated updates; while Cicada cannot decrypt the stored secret (its " +
-					"encryption key unavailable), it refuses an update keeping it (409).",
+				MarkdownDescription: "The client secret. Cicada keeps it encrypted with the app key. The state " +
+					"contains the secret, but `client_secret_wo` keeps it out of the state. Refer to [Client " +
+					"secret " +
+					"encryption](https://docs.mogh.tech/cicada/docs/setup/authentication#client-secret-encryption).",
 				Optional:   true,
 				Sensitive:  true,
 				Validators: []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("client_secret_wo"))},
@@ -221,37 +199,35 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"client_secret_wo":         loginProviderClientSecretWo,
 			"client_secret_wo_version": loginProviderClientSecretWoVersion,
 			"provider_url": schema.StringAttribute{
-				MarkdownDescription: "`Oidc` kind (required): the issuer address, as reachable from the " +
-					"Cicada Core server. It must serve `/.well-known/openid-configuration`. A change keeps " +
-					"every user's link to the provider (users are matched by their subject at the new " +
-					"issuer): only repoint it at the same identity provider at a new address, and create " +
-					"a new provider for another one.",
+				MarkdownDescription: "For `Oidc` only. The address of the issuer. Cicada reads " +
+					"`/.well-known/openid-configuration` from this address.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 			},
 			"redirect_host": schema.StringAttribute{
-				MarkdownDescription: "`Oidc` kind: the provider address users are redirected to in their " +
-					"browser, if it differs from `provider_url`. Host only, without a path.",
+				MarkdownDescription: "For `Oidc` only. The address of the provider for the browser of the user, if " +
+					"it is not `provider_url`.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 			},
 			"use_full_email": schema.BoolAttribute{
-				MarkdownDescription: "`Oidc` kind: keep the `@domain` in usernames. Defaults to `false`.",
-				Optional:            true,
-				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				MarkdownDescription: "For `Oidc` only. If `true`, usernames keep the `@domain` of the email. The " +
+					"default is `false`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
 			},
 			"auto_redirect": schema.BoolAttribute{
-				MarkdownDescription: "`Oidc` kind: send users straight to the provider instead of showing " +
-					"the login page. Defaults to `false`.",
+				MarkdownDescription: "For `Oidc` only. If `true`, the login page sends users directly to the " +
+					"provider. The default is `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"additional_audiences": schema.SetAttribute{
-				MarkdownDescription: "`Oidc` kind: audiences the provider sets on its tokens other than the " +
+				MarkdownDescription: "For `Oidc` only. The audiences of the tokens of the provider, other than the " +
 					"client id.",
 				ElementType: types.StringType,
 				Optional:    true,
@@ -259,41 +235,40 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				Default:     setdefault.StaticValue(emptyStringSet()),
 			},
 			"additional_scopes": schema.SetAttribute{
-				MarkdownDescription: "`Oidc` kind: scopes requested on top of openid, profile and email " +
-					"(the `groups` scope is requested automatically when the provider advertises it).",
+				MarkdownDescription: "For `Oidc` only. The scopes to request, together with openid, profile, and " +
+					"email.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
 			},
 			"groups_claim": schema.StringAttribute{
-				MarkdownDescription: "`Oidc` kind: the claim holding the user's groups, mapped onto the " +
-					"user's groups on every login. Nested claims use a dotted path " +
-					"(`realm_access.roles`). Defaults to `groups` when `allowed_groups` is set.",
+				MarkdownDescription: "For `Oidc` only. The claim that contains the groups of the user, for example " +
+					"`groups` or `realm_access.roles`. Refer to [OIDC group " +
+					"mapping](https://docs.mogh.tech/cicada/docs/setup/authentication#oidc-group-mapping).",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 			},
 			"allowed_groups": schema.SetAttribute{
-				MarkdownDescription: "`Oidc` kind: only members of one of these groups can log in. Empty " +
-					"allows everyone.",
+				MarkdownDescription: "For `Oidc` only. Only the members of these groups can log in. An empty set " +
+					"lets all users log in.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
 			},
 			"token_exchange_enabled": schema.BoolAttribute{
-				MarkdownDescription: "Let clients holding a token of a user from this provider (eg. a CLI) " +
-					"exchange it for a Cicada token at `POST /auth/token`, without a browser. Not " +
-					"available for `Github` providers. Defaults to `false`.",
+				MarkdownDescription: "If `true`, a client can send a token of this provider to Cicada and get a " +
+					"Cicada token. The default is `false`. Refer to [OIDC token " +
+					"exchange](https://docs.mogh.tech/cicada/docs/setup/authentication#oidc-token-exchange).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
 			"token_exchange_audiences": schema.SetAttribute{
-				MarkdownDescription: "Client ids of other apps at the provider whose tokens are accepted " +
-					"for exchange, in addition to `client_id`. Anyone holding a valid token of a user " +
-					"issued to one of them can log in as the user.",
+				MarkdownDescription: "The client ids of other apps at the provider. Cicada also accepts their " +
+					"tokens for the token exchange.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -304,25 +279,23 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 			"token_exchange_max_token_age_secs": schema.Int64Attribute{
-				MarkdownDescription: "Only accept tokens issued at most this many seconds ago for " +
-					"exchange. `0` (the default) accepts them until they expire.",
+				MarkdownDescription: "For the token exchange, the maximum time in seconds after the provider made " +
+					"the token. `0` (the default) sets no limit.",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "The encryption key (`enckey_...`) the client secret rests under: the " +
-					"app key (see `cicada_encryption_key`'s `app`). A new or changed secret is sealed under " +
-					"the app key (while none is chosen, under the default key if it loads by itself, else the " +
-					"oldest active key which does), and choosing an app key moves the secret onto " +
-					"it. Null while no secret is stored.",
+				MarkdownDescription: "The encryption key (`enckey_...`) of the client secret, or null if there is " +
+					"no secret.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{clientSecretKeyModifier{}},
 			},
 			"redirect_uri": schema.StringAttribute{
-				MarkdownDescription: "The redirect / callback URI to register at the provider " +
-					"(`{host}/auth/external/{slug}/callback`).",
+				MarkdownDescription: "The redirect URI to set at the provider " +
+					"(`{host}/auth/external/{slug}/callback`). Refer to [Redirect " +
+					"URI](https://docs.mogh.tech/cicada/docs/setup/authentication#redirect-uri).",
 				Computed: true,
 			},
 			"created_at": createdAtAttr(),

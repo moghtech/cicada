@@ -103,98 +103,73 @@ func (r *filesystemResource) Metadata(_ context.Context, req resource.MetadataRe
 
 func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
-			"and policies grant groups access to it (the group named like the filesystem reads it without a " +
-			"policy). Set `provider_id` + `repo` to populate the filesystem " +
-			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
-			"by hand.\n\n~> Destroying a filesystem archives it " +
-			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
-			"the API), which takes `filesystem:purge`, permanently deletes it and every node on it.",
+		MarkdownDescription: "A filesystem of Cicada. Files and folders (`cicada_node`) are on a filesystem. A " +
+			"filesystem can get its files from a git repository or from a different Cicada (`provider_id` and " +
+			"`repo`). Destroy archives the filesystem. Refer to " +
+			"[Filesystems](https://docs.mogh.tech/cicada/docs/filesystems) and [Files and " +
+			"folders](https://docs.mogh.tech/cicada/docs/integrations/terraform#files-and-folders).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The filesystem id (`fs_...`).",
+				MarkdownDescription: "The id of the filesystem (`fs_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes. Devices mount " +
-					"the filesystem by name, so renaming it moves the mount on every device. A rename takes " +
-					"`filesystem:rename`; an update sends only the changed attributes, so a rename alone needs no " +
-					"`filesystem:update`. A rename also changes which group reads the filesystem without a " +
-					"policy (the group named like it). While implied group access is on, a rename is possible " +
-					"only with the capabilities of implied group access (the `reader` role) on the filesystem. " +
-					"If not, Cicada refuses the rename (`403`).",
+				MarkdownDescription: "The name of the filesystem. Two filesystems cannot have the same name. " +
+					"Devices mount the filesystem by name. A change of the name changes the mounts on the devices.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), filesystemNameRules},
 			},
 			"checkpointing": schema.StringAttribute{
-				MarkdownDescription: "Default checkpointing mode for files on the filesystem: `Enabled` or `Disabled`." +
-					keptWhenRemoved,
+				MarkdownDescription: "The checkpoint mode of the files on the filesystem: `Enabled` or `Disabled`." +
+					keptWhenRemoved + " Refer to " +
+					"[Checkpoints](https://docs.mogh.tech/cicada/docs/checkpoints#checkpoints).",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(explicitCheckpointingModes...)},
 			},
-			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
-				"that each file on the filesystem keeps, if the file and its folders have no value (see " +
-				"`cicada_node`)." + checkpointRetentionRules + " Without a value, the files use the Cicada " +
-				"default (`default_checkpoint_retention`, `10` if not set). If you remove the attribute from " +
-				"the configuration, the filesystem uses the Cicada default again." +
-				retentionCapability("filesystem:update", "on the whole filesystem (on a create: on every filesystem)")),
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name that " +
+				"each file of the filesystem keeps, if the file and its folders have no value. Without a value, " +
+				"the files use the Cicada default." + checkpointRetentionRules),
 			"interpolation": schema.StringAttribute{
-				MarkdownDescription: "Default secret interpolation mode for files on the filesystem: " +
-					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. " +
-					"Omitted on a filesystem created with a `Cicada` source, it defaults to the remote " +
-					"filesystem's mode." + keptWhenRemoved,
+				MarkdownDescription: "The interpolation mode of the files on the filesystem: `Brackets` " +
+					"(`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`), or `Disabled`." +
+					keptWhenRemoved + " Refer to [Interpolation " +
+					"modes](https://docs.mogh.tech/cicada/docs/filesystems#interpolation-modes).",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(explicitInterpolationModes...)},
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "The filesystem-wide encryption key id (`enckey_...`): every file on the " +
-					"filesystem encrypts under it. Defaults to the global default encryption key, resolved at " +
-					"creation. Omitting it only orders the filesystem after the provider itself, so in an apply " +
-					"that also creates the intended default key the filesystem can be created first and silently " +
-					"land on whatever key exists at that moment; when keys and filesystems live in one " +
-					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
-					"relying on the default. Changing it rotates every file (and its checkpoints) on the " +
-					"filesystem onto the new key. A rotation failing part way (eg. a previous key awaiting " +
-					"initialization) fails the apply with the new key saved, and `unrotated_nodes` counts the " +
-					"rest: the plan then updates the filesystem to save the key again, so the next apply after " +
-					"fixing the cause finishes it.",
+				MarkdownDescription: "The id of the encryption key (`enckey_...`) of all files on the filesystem. " +
+					"The default is the default key of Cicada. If the same configuration makes the key, set its id " +
+					"here. A change rotates all files to the new key. Refer to [Encryption " +
+					"key](https://docs.mogh.tech/cicada/docs/filesystems#encryption-key).",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{encryptionKeyId},
 			},
 			"unrotated_nodes": schema.Int64Attribute{
-				MarkdownDescription: "The number of nodes (archived included) still encrypted under a key " +
-					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation: every plan " +
-					"then updates the filesystem (with a warning), saving its encryption key again, which " +
-					"rotates the remainder, until the count is back to `0`.",
+				MarkdownDescription: "The number of nodes that use a key that is not `encryption_key`. A value " +
+					"more than `0` shows that a rotation did not complete. The next apply continues the rotation.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
 			"provider_id": schema.StringAttribute{
-				MarkdownDescription: "The `cicada_provider` (`prov_...`) this filesystem sources its content " +
-					"from: one serving filesystems, a `Git` host or another Cicada Core (`Cicada` kind); " +
-					"requires `repo`. While set, the source is the " +
-					"source of truth: the files change through commits (or on the remote Core), not the " +
-					"API, and node-tree writes are rejected (filesystem-level settings stay editable; on a " +
-					"`Cicada` source the remote also sets the files' interpolation modes). Setting or " +
-					"changing the source verifies it against the remote and syncs immediately, so the " +
-					"remote must be reachable from Cicada Core at apply time. Removing it releases the " +
-					"filesystem back to an ordinary hand-managed one with its current content.",
+				MarkdownDescription: "The `cicada_provider` (`prov_...`) that is the source of the files: a `Git` " +
+					"or a `Cicada` provider. Set it with `repo`. With a source, Cicada does not accept changes to " +
+					"the files from the API. Refer to [External filesystem " +
+					"providers](https://docs.mogh.tech/cicada/docs/filesystems#external-filesystem-providers).",
 				Optional:   true,
 				Validators: []validator.String{cicadaProviderId, stringvalidator.AlsoRequires(path.MatchRoot("repo"))},
 			},
 			"repo": schema.StringAttribute{
-				MarkdownDescription: "The source on the provider, without leading / trailing slashes. `Git` " +
-					"providers: the repository path, appended to the endpoint to form the clone URL, eg. " +
-					"`org/configs` on `https://github.com`. `Cicada` providers: the remote filesystem, by " +
-					"id (`fs_...`, recommended: a name can be taken over after a rename) or name. Requires " +
-					"`provider_id`.",
+				MarkdownDescription: "The source on the provider. For `Git`, the path of the repository, for " +
+					"example `org/configs`. For `Cicada`, the id or name of the filesystem on the other Cicada. " +
+					"Set it with `provider_id`.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
@@ -203,16 +178,13 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"link": schema.StringAttribute{
-				MarkdownDescription: "The full URL of the source repository (the provider's endpoint joined " +
-					"with `repo`), eg. `https://github.com/org/configs`, or for a `Cicada` source the remote " +
-					"filesystem's page on the remote Core. Read-only; null for local filesystems. Unknown in " +
-					"the plan of any update of the filesystem, since the provider's endpoint may change in the " +
-					"same apply.",
+				MarkdownDescription: "The URL of the source, for example `https://github.com/org/configs`. It is " +
+					"null for a filesystem without a source.",
 				Computed: true,
 			},
 			"git_ref": schema.StringAttribute{
-				MarkdownDescription: "`Git` providers only: the branch / tag synced from. Defaults to the " +
-					"remote HEAD (null it rather than setting an empty string).",
+				MarkdownDescription: "For a `Git` source only. The branch or tag to sync. The default is the HEAD " +
+					"of the repository.",
 				Optional: true,
 				Validators: []validator.String{
 					noSurroundingSpace,
@@ -220,9 +192,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"subpath": schema.StringAttribute{
-				MarkdownDescription: "The source subfolder (of the repository, or the remote filesystem) " +
-					"this filesystem materializes, or a single file (materialized as the only file at the " +
-					"filesystem root), without leading / trailing slashes. Defaults to the source root.",
+				MarkdownDescription: "The folder or file of the source to sync. The default is the root of the " +
+					"source.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
@@ -232,15 +203,12 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"source_environments": schema.ListAttribute{
-				MarkdownDescription: "`Cicada` providers only: the remote environments (ids `env_...`, " +
-					"recommended, or paths `app/prod`, without leading / trailing slashes; in order, later " +
-					"wins; at most 32, no duplicates) the remote Core renders the files with. Empty (the " +
-					"default): raw files, synced as stored templates and interpolated locally like any file. " +
-					"The remote user needs secret read on each listed environment (verified when set).\n\n" +
-					"~> Rendered files hold the resolved remote secrets: every secret of the listed " +
-					"environments, their ancestors and their mappings is readable by anyone who can read " +
-					"this filesystem, and anyone who can write the remote filesystem chooses which. Their " +
-					"interpolation mode is `Disabled`, so they never interpolate again locally.",
+				MarkdownDescription: "For a `Cicada` source only. The environments on the other Cicada (id or " +
+					"path) that render the files. Without a value, the files come as templates, and this Cicada " +
+					"interpolates them. Refer to [Raw or rendered " +
+					"contents](https://docs.mogh.tech/cicada/docs/filesystems#raw-or-rendered-contents).\n\n~> The " +
+					"rendered files contain the secrets of these environments. All users that can read this " +
+					"filesystem can read these secrets.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
