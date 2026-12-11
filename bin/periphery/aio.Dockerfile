@@ -1,6 +1,6 @@
 ## All in one, multi stage compile + runtime Docker build for your architecture.
 
-FROM rust:1.100.0-trixie AS builder
+FROM rust:1.100.1-trixie AS builder
 RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
