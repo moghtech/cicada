@@ -115,7 +115,7 @@ describe("CreateSigningKey", () => {
       }),
     );
     expect(await screen.findByLabelText("Private key")).toHaveValue(PRIVATE);
-    expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
+    expect(screen.getByText(/It will not be shown again/)).toBeVisible();
     const snippet = screen.getByTestId("signing-key-snippet");
     expect(snippet).toHaveTextContent(`CICADA_ADDRESS="${CICADA_BASE_URL}"`);
     expect(snippet).toHaveTextContent(`CICADA_SIGNING_KEY="${PRIVATE}"`);
@@ -142,7 +142,7 @@ describe("CreateSigningKey", () => {
       ),
     );
     expect(
-      await screen.findByText(/Core stored your public key/),
+      await screen.findByText(/Cicada stored your public key/),
     ).toBeVisible();
     expect(screen.queryByLabelText("Private key")).not.toBeInTheDocument();
     expect(screen.getByTestId("signing-key-snippet")).toHaveTextContent(
@@ -207,7 +207,7 @@ describe("CreateSigningKey post-quantum key", () => {
       ),
     );
     expect(
-      await screen.findByText(/Core stored your public key/),
+      await screen.findByText(/Cicada stored your public key/),
     ).toBeVisible();
   });
 
@@ -240,7 +240,9 @@ describe("CreateSigningKey post-quantum enrolled", () => {
     mocks.manage.mockResolvedValue({ private_key: PRIVATE });
     await openForm();
     expect(enrolledSwitch()).toBeChecked();
-    expect(screen.getByText(/Core makes the pair/)).toBeVisible();
+    expect(
+      screen.getByText(/^Only disable for clients which cannot sign/),
+    ).toBeVisible();
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
 
@@ -259,7 +261,6 @@ describe("CreateSigningKey post-quantum enrolled", () => {
     await openForm();
     fireEvent.click(enrolledSwitch());
     expect(enrolledSwitch()).not.toBeChecked();
-    expect(screen.getByText(/Your browser makes the pair/)).toBeVisible();
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
 
@@ -276,7 +277,7 @@ describe("CreateSigningKey post-quantum enrolled", () => {
       "Private key",
     )) as HTMLTextAreaElement;
     expect((await signingKeys(shown.value)).publicKey).toBe(params.public_key);
-    expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
+    expect(screen.getByText(/It will not be shown again/)).toBeVisible();
     expect(screen.getByTestId("signing-key-snippet")).toHaveTextContent(
       `CICADA_SIGNING_KEY="${shown.value}"`,
     );
@@ -418,7 +419,7 @@ describe("CreateSigningKey draft", () => {
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
     expect(
-      await screen.findByText(/Core stored your public key/),
+      await screen.findByText(/Cicada stored your public key/),
     ).toBeVisible();
     // Created: the draft is done with.
     expect(localStorage.getItem(DRAFT_KEY)).toBeNull();

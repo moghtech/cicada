@@ -27,7 +27,7 @@ services:
     #     constraints: [node.labels.my-stack == true]
 
   cperiphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     networks:
       - default
       ## The network of the socket proxy. The application is not on

@@ -16,9 +16,6 @@ describe("the ui's package", () => {
     expect(JSON.parse(read("package.json")).license).toBe(license);
     const lock = JSON.parse(read("package-lock.json"));
     expect(lock.packages[""].license).toBe(license);
-    // The TS client, linked from the workspace (`file:../client/ts`).
-    expect(lock.packages["../client/ts"].license).toBe(license);
-    expect(JSON.parse(read("../client/ts/package.json")).license).toBe(license);
 
     const labels = [
       ...read("Dockerfile").matchAll(
@@ -26,5 +23,15 @@ describe("the ui's package", () => {
       ),
     ].map((m) => m[1]);
     expect(labels).toEqual([license]);
+  });
+
+  // The TS client, linked from the workspace (`file:../client/ts`),
+  // has a license of its own: applications embed it.
+  it("links the TS client under the client's license", () => {
+    const license = JSON.parse(read("../client/ts/package.json")).license;
+    expect(license).toBe("MPL-2.0");
+
+    const lock = JSON.parse(read("package-lock.json"));
+    expect(lock.packages["../client/ts"].license).toBe(license);
   });
 });

@@ -43,14 +43,8 @@ versions, with a checksum for each file.
    start if one is different (`VersionMismatch`). To change the
    schema, add a new file.
 
-   Before the first tagged release, this rule is not applicable to
-   `0001_init.sql`. Change that file directly and do not add
-   migrations, because no installation uses the schema at this time.
-   Each change gives the file a new checksum. After a change,
-   manually delete each development database that is from before the
-   change. `ccore` makes the database again at the next start. The
-   change has no effect on the test suite, because it always uses
-   temporary databases.
+   `0001_init.sql` is the migration of release 1.0.0. From that
+   release, this rule is applicable to the file.
 2. **Give each new file the name `<NNNN>_<description>.sql`.**
    `<NNNN>` is the next number in the sequence, with zeros at the
    start, for example `0002_node_symlinks.sql`. The numbers give the

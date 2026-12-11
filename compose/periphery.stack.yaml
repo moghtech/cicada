@@ -7,7 +7,7 @@
 services:
 
   cperiphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     volumes:
       ## This volume contains the key pair that Periphery makes.
       ## Each manager node has a different key pair.

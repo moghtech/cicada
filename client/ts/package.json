@@ -1,15 +1,20 @@
 {
   "name": "cicada_client",
-  "version": "0.31.1",
+  "version": "1.0.0",
   "description": "Cicada client package",
   "homepage": "https://docs.mogh.tech/cicada",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moghtech/cicada.git",
+    "directory": "client/ts"
+  },
   "main": "dist/lib.js",
   "type": "module",
   "files": [
     "dist",
     "src"
   ],
-  "license": "GPL-3.0-or-later",
+  "license": "MPL-2.0",
   "publishConfig": {
     "access": "public"
   },

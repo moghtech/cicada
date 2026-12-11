@@ -184,15 +184,24 @@ fn core_images_read_the_mounted_root_cas() {
   );
 }
 
-/// Every image and the TypeScript client declare the license id the
-/// workspace declares to crates.io (`GPL-3.0-or-later`, D-X1):
-/// SPDX's `GPL-3.0` is the deprecated id, read as "only". Each
-/// Dockerfile under `bin/` labels its image with it, and
-/// client/ts's npm manifest and its lock name it. (The UI's image
-/// and lock are under ui/.)
+/// Each manifest gives the license id of its part of the
+/// repository. The workspace manifest gives `GPL-3.0-or-later`
+/// (D-X1), and each Dockerfile below `bin/` has a label with the
+/// same id. The SPDX id `GPL-3.0` is deprecated, and license
+/// scanners read it as "only". (The image and the lock of the UI
+/// are in ui/.)
+///
+/// Applications use three libraries: the Rust client, the
+/// TypeScript client, and the loader. Their manifests give
+/// `MPL-2.0`, and the lock of the TypeScript client gives it too.
+/// If a library manifest inherits the license of the workspace,
+/// cargo publishes the library as GPL. Each library directory has
+/// a `LICENSE` file with the MPL text. A published package does
+/// not contain the `LICENSE` file of the repository root.
 #[test]
-fn every_manifest_declares_the_workspace_license() {
+fn every_manifest_declares_its_license() {
   const LICENSE: &str = "GPL-3.0-or-later";
+  const LIBRARY_LICENSE: &str = "MPL-2.0";
   let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
   let read = |file: &str| {
     std::fs::read_to_string(root.join(file))
@@ -227,6 +236,15 @@ fn every_manifest_declares_the_workspace_license() {
     }
   }
   assert_eq!(labelled, 8, "the Dockerfiles under bin/");
+  for file in ["client/rs/Cargo.toml", "lib/loader/Cargo.toml"] {
+    assert!(
+      has_line(
+        &read(file),
+        &format!("license = \"{LIBRARY_LICENSE}\"")
+      ),
+      "{file}"
+    );
+  }
   for file in
     ["client/ts/package.json", "client/ts/package-lock.json"]
   {
@@ -236,7 +254,19 @@ fn every_manifest_declares_the_workspace_license() {
     } else {
       &manifest["license"]
     };
-    assert_eq!(declared, LICENSE, "{file}");
+    assert_eq!(declared, LIBRARY_LICENSE, "{file}");
+  }
+  let text = read("client/rs/LICENSE");
+  assert!(
+    text.starts_with("Mozilla Public License Version 2.0\n"),
+    "client/rs/LICENSE is not the MPL text"
+  );
+  for library in ["lib/loader", "client/ts"] {
+    // Not `assert_eq`: an error would print the two texts.
+    assert!(
+      read(&format!("{library}/LICENSE")) == text,
+      "{library}/LICENSE is not the text of client/rs/LICENSE"
+    );
   }
 }
 
@@ -369,8 +399,8 @@ fn compiling_images_pin_their_build_tools() {
       })
     {
       assert!(!base.contains("latest"), "{file}: {base}");
-      // The Rust release of the tag (`rust:1.100.0-trixie`,
-      // `cargo-chef:0.1.78-rust-1.100.0-bookworm`), and the chef's
+      // The Rust release of the tag (`rust:1.100.1-trixie`,
+      // `cargo-chef:0.1.78-rust-1.100.1-bookworm`), and the chef's
       // own release.
       let release = |tag: &str| {
         tag.split('-').next().unwrap_or_default().to_string()

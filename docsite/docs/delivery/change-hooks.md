@@ -188,7 +188,7 @@ By default, Periphery reaches the engine API over its socket. With `container_ho
 ```yaml title="compose.yaml"
 services:
   cicada-periphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
@@ -208,7 +208,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   cicada-periphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     environment:
       CICADA_CONTAINER_HOST: tcp://docker-socket-proxy:2375
       CICADA_HOOKS: "app+prod|container=app"
@@ -238,7 +238,7 @@ podman run -d --name cicada-periphery \
   -v /run/podman/podman.sock:/run/podman/podman.sock:ro \
   --security-opt label=disable \
   -e CICADA_HOOKS="app+prod|container=app" \
-  ghcr.io/moghtech/cicada-periphery:0
+  ghcr.io/moghtech/cicada-periphery:1
 ```
 
 - The `podman-docker` package links `/var/run/docker.sock` to the rootful Podman socket. The Docker instructions above then apply unchanged.

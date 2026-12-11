@@ -1,9 +1,9 @@
 [package]
 name = "cicada_loader"
 description = "Enable apps to load configurations from Cicada"
-version = "0.32.0"
+version = "1.0.0"
 edition.workspace = true
-license.workspace = true
+license = "MPL-2.0"
 repository.workspace = true
 homepage.workspace = true
 

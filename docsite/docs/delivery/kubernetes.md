@@ -394,7 +394,7 @@ spec:
       serviceAccountName: cicada-periphery
       containers:
         - name: cperiphery
-          image: ghcr.io/moghtech/cicada-periphery:0
+          image: ghcr.io/moghtech/cicada-periphery:1
           env:
             - name: CICADA_ADDRESS
               value: https://cicada.example.com
@@ -551,7 +551,7 @@ spec:
   shareProcessNamespace: true # lets the process= hook reach the app's process
   initContainers:
     - name: cperiphery
-      image: ghcr.io/moghtech/cicada-periphery:0
+      image: ghcr.io/moghtech/cicada-periphery:1
       restartPolicy: Always # a sidecar: runs for the pod's lifetime, the app waits for it
       env:
         - name: CICADA_ADDRESS

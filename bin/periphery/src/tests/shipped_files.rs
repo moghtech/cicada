@@ -478,7 +478,7 @@ fn the_volume_stack_file_fits_a_swarm() {
   // not: it has no `networks` of its own.
   assert!(
     active.contains(
-      "  cperiphery:\n    image: ghcr.io/moghtech/cicada-periphery:0\n    networks:\n      - default\n      - swarm-proxy\n"
+      "  cperiphery:\n    image: ghcr.io/moghtech/cicada-periphery:1\n    networks:\n      - default\n      - swarm-proxy\n"
     ) && active.contains("\nnetworks:\n  swarm-proxy:\n")
       && active.matches("    networks:\n").count() == 1,
     "{file}: only Periphery is on the network of the proxy"

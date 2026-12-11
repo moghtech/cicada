@@ -22,9 +22,13 @@ Cicada is an application for managing encrypted secrets and configuration files,
 
 It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](https://docs.mogh.tech/cicada/docs/delivery/systemd), [Kubernetes](https://docs.mogh.tech/cicada/docs/delivery/kubernetes), and [Docker Swarm](https://docs.mogh.tech/cicada/docs/delivery/swarm).
 
+## License
+
+Cicada is licensed under [GPL-3.0-or-later](https://github.com/moghtech/cicada/blob/main/LICENSE). The libraries that applications use are licensed under MPL-2.0: the [Rust client](https://github.com/moghtech/cicada/blob/main/client/rs/LICENSE), the [TypeScript client](https://github.com/moghtech/cicada/blob/main/client/ts/LICENSE), and the [application loader](https://github.com/moghtech/cicada/blob/main/lib/loader/LICENSE).
+
 ## Disclaimer
 
-Warning. This is open source software (GPL-V3), and while we make a best effort to ensure releases are stable and bug-free, there are no warranties. Use at your own risk.
+Warning. This is open source software, and while we make a best effort to ensure releases are stable and bug-free, there are no warranties. Use at your own risk.
 
 ## Links
 

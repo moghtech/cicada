@@ -187,8 +187,9 @@ pub struct WsHello {
   /// [WS_PROTOCOL] the device speaks. Mismatch closes the socket.
   pub protocol: u32,
   /// The connecting agent's version, for visibility. For
-  /// Periphery (no `agent`) it is the periphery version, and skew
-  /// against Core warns (core / periphery release in lockstep).
+  /// Periphery (no `agent`) it is the periphery version. Core
+  /// gives a warning when this version is not on the release line
+  /// (`major.minor`) of the Core version.
   pub version: String,
   /// Which agent holds the connection: `None` is Periphery (older
   /// peripheries send nothing), `cicada_loader` an application

@@ -69,7 +69,7 @@ services:
       GF_SECURITY_SECRET_KEY__FILE: /run/secrets/SECRET_KEY
 
   cperiphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     restart: unless-stopped
     volumes:
       # Authenticate using private key file
@@ -137,7 +137,7 @@ services:
       - metrics:/prometheus
 
   cperiphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     restart: unless-stopped
     volumes:
       # Authenticate using private key file
@@ -196,7 +196,7 @@ services:
       --path /certs run
 
   cperiphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
+    image: ghcr.io/moghtech/cicada-periphery:1
     volumes:
       # Authenticate using private key file
       - keys:/config/keys

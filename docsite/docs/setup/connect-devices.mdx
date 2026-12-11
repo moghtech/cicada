@@ -208,7 +208,7 @@ spec:
   serviceAccountName: cicada-periphery
   containers:
     - name: cperiphery
-      image: ghcr.io/moghtech/cicada-periphery:0
+      image: ghcr.io/moghtech/cicada-periphery:1
       env:
         - name: CICADA_ADDRESS
           value: https://cicada.example.com
@@ -248,7 +248,7 @@ spec:
 
 ## Run the binary directly
 
-Periphery is a single binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file (does not support `cicada://` paths). The annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) lists every option with its env var and default. From here it can be operated through your OS process manager, such as systemd.
+Periphery is a single binary, `cperiphery`. The binary is available from the [GitHub releases](https://github.com/moghtech/cicada/releases) as `cperiphery-x86_64` and `cperiphery-aarch64`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file (does not support `cicada://` paths). The annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) lists every option with its env var and default. From here it can be operated through your OS process manager, such as systemd.
 
 ```toml title="/etc/cicada/periphery.config.toml"
 address = "https://cicada.example.com"

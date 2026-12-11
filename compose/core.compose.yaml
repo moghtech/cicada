@@ -1,7 +1,7 @@
 services:
 
   cicada-core:
-    image: ghcr.io/moghtech/cicada-core:0
+    image: ghcr.io/moghtech/cicada-core:1
     restart: unless-stopped
     depends_on:
       cicada-database:

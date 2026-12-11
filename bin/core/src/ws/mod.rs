@@ -149,6 +149,16 @@ async fn handler(
   }))
 }
 
+/// Gets the release line of a version: the text of its first two
+/// numbers (`1.0` for `1.0.3`). For a version with one number or
+/// two numbers, the release line is the full version.
+fn release_line(version: &str) -> &str {
+  version
+    .match_indices('.')
+    .nth(1)
+    .map_or(version, |(end, _)| &version[..end])
+}
+
 async fn connection(
   socket: WebSocket,
   device: cicada_client::entities::device::DeviceRecord,
@@ -193,10 +203,13 @@ async fn connection(
     );
   }
   match &hello.agent {
-    // Periphery releases in lockstep with Core: skew is worth a
-    // warning.
+    // Cicada and its devices upgrade at their own pace: a Periphery
+    // on another patch release is expected. One on another release
+    // line (`major.minor`) is worth a warning.
     None => {
-      if hello.version != env!("CARGO_PKG_VERSION") {
+      if release_line(&hello.version)
+        != release_line(env!("CARGO_PKG_VERSION"))
+      {
         warn!(
           "DEVICE WS | {} | periphery v{} does not match core v{}",
           DeviceLabel(&device),
@@ -1265,6 +1278,24 @@ mod tests {
       mounts: Vec::new(),
       seq: None,
     })
+  }
+
+  /// Cicada gives a warning for a Periphery on a different release
+  /// line. A different patch release has the same release line, and
+  /// gives no warning.
+  #[test]
+  fn release_lines_are_major_minor() {
+    assert_eq!(release_line("1.0.3"), "1.0");
+    assert_eq!(release_line("1.0.0-dev"), "1.0");
+    assert_eq!(release_line("1.0"), "1.0");
+    assert_eq!(release_line("1"), "1");
+    assert_eq!(release_line(""), "");
+    assert_eq!(release_line("1.0.3"), release_line("1.0.0"));
+    assert_ne!(release_line("1.1.0"), release_line("1.0.9"));
+    assert_ne!(release_line("2.0.0"), release_line("1.0.0"));
+    // The version of a Hello is text from the device.
+    assert_eq!(release_line("1.é.3"), "1.é");
+    assert_eq!(release_line("..."), ".");
   }
 
   /// A repeat Hello which comes too soon after the last one applied

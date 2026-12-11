@@ -67,7 +67,7 @@ spec:
       securityContext: { fsGroup: 65532 }
       containers:
         - name: ccore
-          image: ghcr.io/moghtech/cicada-core:0
+          image: ghcr.io/moghtech/cicada-core:1
           ports: [{ containerPort: 9220 }]
           env:
             - { name: CICADA_HOST, value: https://cicada.example.com }
@@ -125,7 +125,7 @@ docker stack deploy -c core.stack.yaml cicada-core
 ```yaml title="core.stack.yaml"
 services:
   cicada-core:
-    image: ghcr.io/moghtech/cicada-core:0
+    image: ghcr.io/moghtech/cicada-core:1
     ports:
       # The node publishes this port directly. Cicada then sees the addresses of the clients.
       - target: 9220
