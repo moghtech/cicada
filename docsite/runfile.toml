@@ -13,7 +13,3 @@ alias = "sd"
 description = "builds and serves the built documentation site"
 after = ["build-docsite"]
 cmd = "npm run serve"
-
-[publish-docsite]
-description = "publishes the documentation site to github pages"
-cmd = "npm i && npm run deploy"
